@@ -923,3 +923,19 @@ class TestDocumentAttachmentColumns:
         assert old_row["fr_doc_num"] is None
         new_row = merged.filter(pl.col("document_id") == "ACF-2025-0038-0001").row(0, named=True)
         assert new_row["fr_doc_num"] == "2025-13790"
+
+
+def test_partition_sort_memory_limit_stays_under_runner_ram(monkeypatch) -> None:
+    """The per-agency sort must not claim the whole 16GB runner (it used to set
+    16GB, which starved the box instead of spilling), and it follows the same
+    MIRROR_DUCKDB_MEMORY_LIMIT override as the catalog export."""
+    import importlib
+
+    pc = importlib.import_module("spicy_regs.transforms.partition_comments")
+
+    monkeypatch.delenv("MIRROR_DUCKDB_MEMORY_LIMIT", raising=False)
+    default = pc._sort_memory_limit()
+    assert default.endswith("GB") and int(default[:-2]) < 16
+
+    monkeypatch.setenv("MIRROR_DUCKDB_MEMORY_LIMIT", "3GB")
+    assert pc._sort_memory_limit() == "3GB"

@@ -1,11 +1,27 @@
 """Transform: partition the monolithic comments.parquet by agency_code."""
 
+from os import getenv
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute
 import pyarrow.parquet as pq
 from loguru import logger
+
+# DuckDB cap for the per-agency sort pass (pass 2). It used to be 16GB, which is
+# the *whole* 16GB ubuntu-latest runner, so DuckDB had no reason to spill before
+# the box itself ran out of RAM. When that happens GitHub only reports "The hosted
+# runner lost communication with the server" and the job log is lost (mirror runs
+# 46192243625 and 46312891785). A cap well under the runner's RAM makes the sort
+# spill to disk and leaves headroom for Python, pyarrow and the runner agent.
+# MIRROR_DUCKDB_MEMORY_LIMIT overrides it, as it does for the catalog export.
+_SORT_MEMORY_LIMIT = "8GB"
+_SORT_THREADS = 2
+
+
+def _sort_memory_limit() -> str:
+    """The pass-2 DuckDB memory cap: ``MIRROR_DUCKDB_MEMORY_LIMIT`` or the default."""
+    return getenv("MIRROR_DUCKDB_MEMORY_LIMIT") or _SORT_MEMORY_LIMIT
 
 
 def partition_comments(output_dir: Path) -> Path:
@@ -94,6 +110,8 @@ def partition_comments(output_dir: Path) -> Path:
     # so temp files land on the same volume as the output.
     spill_dir = partition_dir / ".duckdb_tmp"
     spill_dir.mkdir(exist_ok=True)
+    memory_limit = _sort_memory_limit()
+    logger.info("Sorting with memory_limit={} threads={}", memory_limit, _SORT_THREADS)
 
     for agency in sorted(agency_row_counts):
         part_path = partition_dir / f"agency_code={agency}" / "part-0.parquet"
@@ -103,9 +121,9 @@ def partition_comments(output_dir: Path) -> Path:
         # string columns are decompressed).
         con = duckdb.connect()
         try:
-            con.execute("SET memory_limit='16GB'")
+            con.execute("SET memory_limit=?", [memory_limit])
             con.execute("SET preserve_insertion_order=false")
-            con.execute("SET threads=2")
+            con.execute(f"SET threads={_SORT_THREADS}")
             con.execute(f"SET temp_directory='{spill_dir}'")
             # ROW_GROUP_SIZE is small on purpose. These per-agency files are the
             # browser UI's read surface for *scoped* queries — it reads one
