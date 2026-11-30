@@ -96,3 +96,36 @@ def test_comment_coverage_accept_rebaselines():
     state = _baseline({"EPA": 1_000, "GONE": 5_000})
     assert evaluate_comment_coverage({"EPA": 1_000}, state, date(2026, 9, 9), accept=True) == []
     assert state["comments_coverage"]["agencies"] == {"EPA": 1_000}
+
+
+def test_mirror_age_flags_the_two_night_stall():
+    """Nov 28-29, 2026: the public comments sat at the Nov 27 publish for two nights."""
+    from datetime import datetime, timezone
+
+    from scripts.check_rollup_freshness import evaluate_mirror_age
+
+    now = datetime(2026, 11, 29, 23, 50, tzinfo=timezone.utc)
+    failures = evaluate_mirror_age("Fri, 27 Nov 2026 21:50:00 GMT", now)
+    assert len(failures) == 1
+    assert "comments mirror" in failures[0]
+
+
+def test_mirror_age_passes_after_a_normal_publish():
+    from datetime import datetime, timezone
+
+    from scripts.check_rollup_freshness import evaluate_mirror_age
+
+    now = datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc)
+    assert evaluate_mirror_age("Mon, 30 Nov 2026 21:55:00 GMT", now) == []
+    # One missed night stays within budget, so a late or retried publish doesn't page.
+    assert evaluate_mirror_age("Sun, 29 Nov 2026 21:55:00 GMT", now) == []
+
+
+def test_mirror_age_flags_a_missing_header():
+    from datetime import datetime, timezone
+
+    from scripts.check_rollup_freshness import evaluate_mirror_age
+
+    now = datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc)
+    assert evaluate_mirror_age(None, now)
+    assert evaluate_mirror_age("not a date", now)
