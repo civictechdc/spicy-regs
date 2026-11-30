@@ -55,6 +55,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # The export stages the monolith, its per-agency buckets, the partition tree
+      # and DuckDB spill files on local disk at once. When the runner runs out of
+      # disk or RAM, GitHub reports only "The hosted runner lost communication"
+      # and drops the log (runs 46192243625, 46312891785, after the runner image
+      # moved to 20261122). Drop preinstalled SDKs this job never uses, and print
+      # the headroom so a future failure can be compared against a good run.
+      - name: Free runner disk and show headroom
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          df -h /
+          free -m
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
