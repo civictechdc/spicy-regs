@@ -11,6 +11,11 @@ name: Check published table freshness
 # file. check-comments-freshness only compares agencies present on both sides, so
 # it stayed green through #197 while 76 agencies were missing from both. After a
 # deliberate removal, dispatch once with accept_comment_coverage to rebaseline.
+#
+# And it watches the public comments mirror: the age of comments.parquet's last
+# publish. When publish-comments-mirror died two nights running (Nov 28 and 29,
+# 2026), every other check stayed green, because the catalog and the index kept
+# updating while the public files the UI and MCP read did not.
 
 on:
   schedule:

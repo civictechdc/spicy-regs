@@ -10,7 +10,9 @@ count last changed.
 
 The comment corpus gets a coverage check instead of a date watermark: per-agency
 row counts from ``comments_index.parquet``, compared with the last known-good
-counts in the state file (see :func:`evaluate_comment_coverage`).
+counts in the state file (see :func:`evaluate_comment_coverage`). The public
+comments mirror also gets an age check on its last publish (see
+:func:`evaluate_mirror_age`).
 """
 
 from __future__ import annotations
@@ -21,10 +23,12 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import duckdb
+import httpx
 
 DEFAULT_BASE_URL = "https://data.spicy-regs.dev"
 FreshnessRow = tuple[str, str, str | None, int]
@@ -188,6 +192,51 @@ def evaluate_comment_coverage(
     return failures
 
 
+# Public comments mirror age. The comment rows land in the Iceberg catalog, and
+# publish-comments-mirror.yml copies them nightly into the public comments.parquet
+# the UI and the MCP read. When that publish died on Nov 28 and 29, 2026 (the
+# runner ran out of memory), the catalog kept growing, so check-comments-freshness
+# stayed green while the public comments sat at Nov 27 for two days. Nothing
+# above notices either: its comment checks read comments_index.parquet, which the
+# ETL republishes on its own. So read the monolith's Last-Modified directly. The
+# publish runs daily at 21:30 UTC and this check at 23:50 UTC, so 36 hours rides
+# out one late or retried publish and fails on the second missed night.
+MIRROR_FILE = "comments.parquet"
+MIRROR_BUDGET_HOURS = 36
+
+
+def _mirror_last_modified(base_url: str) -> str | None:
+    """HEAD the public comments monolith and return its Last-Modified header."""
+    with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+        response = client.head(f"{base_url}/{MIRROR_FILE}")
+        response.raise_for_status()
+        return response.headers.get("last-modified")
+
+
+def evaluate_mirror_age(raw_last_modified: str | None, now: datetime) -> list[str]:
+    """Flag the public comments mirror when its last publish is older than the budget."""
+    try:
+        published = parsedate_to_datetime(raw_last_modified) if raw_last_modified else None
+    except (TypeError, ValueError):
+        published = None
+    if published is None:
+        return [f"comments mirror: no parseable Last-Modified on {MIRROR_FILE} ({raw_last_modified!r})"]
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    age_hours = (now - published).total_seconds() / 3600
+    status = "OK" if age_hours <= MIRROR_BUDGET_HOURS else "STALE"
+    print(
+        f"{status}: comments mirror ({MIRROR_FILE}) published={published.isoformat()} "
+        f"age={age_hours:.1f}h budget={MIRROR_BUDGET_HOURS}h"
+    )
+    if age_hours > MIRROR_BUDGET_HOURS:
+        return [
+            f"comments mirror ({MIRROR_FILE}) last published {age_hours:.0f}h ago "
+            f"(budget {MIRROR_BUDGET_HOURS}h); check publish-comments-mirror.yml"
+        ]
+    return []
+
+
 def _parse_latest(raw: str | None) -> date | None:
     if not raw:
         return None
@@ -274,9 +323,16 @@ def main() -> int:
     finally:
         con.close()
 
+    try:
+        mirror_last_modified = _mirror_last_modified(args.base_url)
+        mirror_failures = evaluate_mirror_age(mirror_last_modified, datetime.now(timezone.utc))
+    except httpx.HTTPError as exc:
+        mirror_failures = [f"comments mirror: could not read {MIRROR_FILE} ({type(exc).__name__}: {exc})"]
+
     failures = evaluate_date_rows(rows, args.today)
     failures.extend(evaluate_row_changes(rows, state, args.today))
     failures.extend(evaluate_comment_coverage(comment_counts, state, args.today, args.accept_comment_coverage))
+    failures.extend(mirror_failures)
     args.state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
 
     for table, reason in SKIPPED.items():
