@@ -16,4 +16,7 @@ jobs:
     secrets: inherit
     with:
       command: run-rollup-cfr-sections
+      # Runs take 11 to 27 minutes, so the 30-minute default cut it off twice in a
+      # week (Nov 28 and Dec 1, 2026) with nothing wrong but a slow day.
+      timeout_minutes: 60
       skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
