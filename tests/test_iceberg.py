@@ -942,12 +942,36 @@ def test_is_transient_catalog_error_ignores_non_http_errors() -> None:
     assert not iceberg._is_transient_catalog_error(duckdb.CatalogException("HTTP 500 in a table name"))
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        # The two 2026-12-03 ETL failures, verbatim.
+        "Invalid Input Error: Cannot read file header: Cannot read map key: Cannot allocate buffer for string value",
+        "Invalid Input Error: Cannot read file header: Cannot read bytes value: Cannot allocate buffer for bytes value",
+    ],
+)
+def test_is_transient_catalog_error_retries_a_garbled_metadata_read(message) -> None:
+    assert iceberg._is_transient_catalog_error(duckdb.InvalidInputException(message))
+
+
+def test_is_transient_catalog_error_ignores_other_invalid_input() -> None:
+    assert not iceberg._is_transient_catalog_error(
+        duckdb.InvalidInputException("Invalid Input Error: Could not convert string 'x' to INT32")
+    )
+
+
 class _FailFirstMerges:
     """Hand out local-catalog connections whose first ``n`` uses fail the way
     R2's 500 did mid-MERGE, after the staging read."""
 
-    def __init__(self, con, n: int, message: str = "HTTP Error: GET error on 'm0.avro' (HTTP 500)") -> None:
-        self._con, self._remaining, self._message = con, n, message
+    def __init__(
+        self,
+        con,
+        n: int,
+        message: str = "HTTP Error: GET error on 'm0.avro' (HTTP 500)",
+        error: type[Exception] = duckdb.HTTPException,
+    ) -> None:
+        self._con, self._remaining, self._message, self._error = con, n, message, error
         self.connects = 0
 
     def connect(self):
@@ -958,7 +982,7 @@ class _FailFirstMerges:
             def execute(self, sql: str, *args):
                 if outer._remaining and "LEFT JOIN" in sql:
                     outer._remaining -= 1
-                    raise duckdb.HTTPException(outer._message)
+                    raise outer._error(outer._message)
                 return outer._con.execute(sql, *args)
 
             def close(self) -> None:  # the fixture owns the real connection
@@ -978,6 +1002,25 @@ def test_merge_and_export_retries_a_transient_catalog_error(tmp_path, local_cata
 
     assert out is not None and out.exists()
     assert flaky.connects == 3
+    assert local_catalog.execute(f"SELECT count(*) FROM {iceberg._qualified(DOCKET)}").fetchone()[0] == 1
+
+
+def test_merge_and_export_retries_a_garbled_metadata_read(tmp_path, local_catalog, monkeypatch) -> None:
+    monkeypatch.setattr(iceberg.time, "sleep", lambda _s: None)
+    flaky = _FailFirstMerges(
+        local_catalog,
+        n=1,
+        message="Invalid Input Error: Cannot read file header: Cannot read map key: Cannot allocate buffer for string value",
+        error=duckdb.InvalidInputException,
+    )
+    monkeypatch.setattr(iceberg, "_connect", flaky.connect)
+    staging = tmp_path / "staging"
+    _write_staging(staging, "EPA", [_docket("EPA-1", "EPA", "First", "2025-01-01")])
+
+    out = iceberg.merge_and_export(staging, tmp_path / "out", DOCKET)
+
+    assert out is not None and out.exists()
+    assert flaky.connects == 2
     assert local_catalog.execute(f"SELECT count(*) FROM {iceberg._qualified(DOCKET)}").fetchone()[0] == 1
 
 

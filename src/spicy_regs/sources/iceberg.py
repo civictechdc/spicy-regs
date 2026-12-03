@@ -122,13 +122,23 @@ _CATALOG_MAX_ATTEMPTS = 12
 _CATALOG_MAX_BACKOFF_S = 60
 # DuckDB reports the status as "... (HTTP 500)" or "... (HTTP code 502)".
 _TRANSIENT_HTTP_STATUS = re.compile(r"\bHTTP (?:code )?(?:5\d\d|429)\b")
+# A garbled read of an Iceberg metadata file (Avro manifest) surfaces as an
+# InvalidInputException, not an HTTP error: R2 hands back a short or mangled body
+# and DuckDB's Avro reader trips over the header, e.g. "Cannot read file header:
+# Cannot read map key: Cannot allocate buffer for string value". On 2026-12-03 it
+# killed one ETL batch in each of two sweeps (runs 46942510715, 47052918416) in
+# the dockets MERGE, while the batches just before and after merged the same
+# table cleanly, so the file itself was fine and a fresh read succeeds.
+_GARBLED_METADATA_READ = "Cannot read file header"
 
 
 def _is_transient_catalog_error(exc: BaseException) -> bool:
-    """True for a DuckDB HTTP error carrying a 5xx/429 status."""
+    """True for a DuckDB HTTP error carrying a 5xx/429 status, or a garbled metadata read."""
     import duckdb
 
-    return isinstance(exc, duckdb.HTTPException) and bool(_TRANSIENT_HTTP_STATUS.search(str(exc)))
+    if isinstance(exc, duckdb.HTTPException):
+        return bool(_TRANSIENT_HTTP_STATUS.search(str(exc)))
+    return isinstance(exc, duckdb.InvalidInputException) and _GARBLED_METADATA_READ in str(exc)
 
 
 def _with_catalog_retry(what: str, work: Callable[[Any], _T]) -> _T:
