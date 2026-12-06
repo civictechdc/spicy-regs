@@ -17,12 +17,15 @@ name: Dedupe comments catalog
 # rebuild writes a deduped sibling per agency and swaps it in by DROP + CREATE +
 # per-agency INSERT (never DELETE, never a whole-table single write); the sibling
 # is kept until the rebuilt row count is verified, so an interrupted swap is
-# resumable. After an apply this workflow republishes the public comments mirror
-# so the UI's files reflect the cleaned catalog.
+# resumable. This workflow does not republish the public comments mirror: the
+# nightly publish-comments-mirror.yml (21:30 UTC) rebuilds it from the catalog the
+# same day. After a manual apply, dispatch that workflow if the mirror can't wait.
+# Running the republish here, on the runner the rebuild had just used, killed the
+# runner partway through (run 47631395357, Dec 6 2026) where the standalone publish
+# passes nightly.
 #
 # Requires: R2_CATALOG_URI, R2_CATALOG_WAREHOUSE, R2_CATALOG_TOKEN (+ optional
-# R2_CATALOG_NAMESPACE) to read/write the catalog; plus R2_ACCESS_KEY_ID,
-# R2_SECRET_ACCESS_KEY, R2_ENDPOINT, R2_BUCKET_NAME, R2_PUBLIC_URL for the mirror.
+# R2_CATALOG_NAMESPACE) to read/write the catalog.
 on:
   schedule:
     - cron: '0 9 * * 0'  # weekly compaction, Sunday 09:00 UTC
@@ -52,8 +55,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # The mirror republish below needs the same disk headroom as
-      # publish-comments-mirror.yml; see the note on this step there.
+      # The rebuild spills per-agency dedup windows to local disk; drop SDKs this
+      # job never uses and print the headroom so a failure can be compared.
       - name: Free runner disk and show headroom
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
@@ -87,29 +90,3 @@ jobs:
           fi
           echo "Running: uv run python scripts/dedupe_comments_catalog.py $ARGS"
           uv run python scripts/dedupe_comments_catalog.py $ARGS
-
-      # After an apply the catalog is clean but the public mirror the UI reads is
-      # still the pre-dedupe export, so refresh it. Skipped on an audit-only
-      # dispatch (apply=false), where nothing changed.
-      - name: Republish the public comments mirror
-        if: ${{ github.event_name == 'schedule' || inputs.apply == true }}
-        env:
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
-          # Cloudflare edge-cache purge after publish (best-effort; no-op if unset).
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-          # Re-exporting from the catalog re-sorts + re-compresses, so a partition
-          # can shrink on disk while holding more rows; the script enforces a
-          # row-count floor instead of the byte-size shrink guard.
-          R2_ALLOW_SHRINK: '1'
-          R2_CATALOG_URI: ${{ secrets.R2_CATALOG_URI }}
-          R2_CATALOG_WAREHOUSE: ${{ secrets.R2_CATALOG_WAREHOUSE }}
-          R2_CATALOG_TOKEN: ${{ secrets.R2_CATALOG_TOKEN }}
-          R2_CATALOG_NAMESPACE: ${{ secrets.R2_CATALOG_NAMESPACE }}
-        run: |
-          echo "Running: uv run python scripts/publish_comments_mirror.py"
-          uv run python scripts/publish_comments_mirror.py
