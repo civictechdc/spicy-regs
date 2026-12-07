@@ -10,7 +10,7 @@ dependencies = [
     "pyarrow",
     "tqdm",
     "httpx",
-    "duckdb>=1.4", # >=1.4 required to ATTACH an Iceberg REST catalog and MERGE INTO it
+    "duckdb>=1.5.5,<2", # >=1.5.5,<2 required for atomic Iceberg REST catalog MERGE INTO (MOR positional deletes)
     "pandas",
     "cyclopts",
     "loguru",

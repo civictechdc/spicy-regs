@@ -19,7 +19,7 @@ WORKDIR /app
 
 # Runtime deps only. Pins match mcp-server/requirements.txt (the <2 mcp bound is
 # load-bearing — mcp 2.0 removed mcp.server.fastmcp). uvicorn serves the ASGI app.
-RUN pip install "mcp>=1.27.1,<2" "duckdb>=1.2.0,<2" "uvicorn[standard]>=0.30"
+RUN pip install "mcp>=1.27.1,<2" "duckdb>=1.5.5,<2" "uvicorn[standard]>=0.30"
 
 # Install the package code without its declared (ETL) dependencies. mcp_server
 # imports only the local _icon module plus mcp/duckdb, so this is sufficient and

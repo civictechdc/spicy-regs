@@ -6,7 +6,8 @@ project already publishes Parquet to, so no separate metastore (Glue/Nessie/
 Postgres) has to be stood up.
 
 Everything is driven through DuckDB's ``iceberg`` + ``httpfs`` extensions:
-DuckDB >= 1.4 can ``ATTACH`` a REST catalog and run ``MERGE INTO``, which lets
+DuckDB >= 1.5.5 can ``ATTACH`` a REST catalog and run atomic ``MERGE INTO``
+(Merge-on-Read positional deletes on unsorted Iceberg v2 tables), which lets
 us reuse the exact DuckDB merge idiom already proven in
 :mod:`spicy_regs.transforms.merge_staging_files` (dedup by primary key, keep the
 row with the most recent ``modify_date``) — only now it's a *row-level* upsert
@@ -95,20 +96,24 @@ def _connect():
     token = getenv("R2_CATALOG_TOKEN", "")
 
     con = duckdb.connect()
-    # avro is installed explicitly before iceberg: DuckDB 1.5's iceberg extension
+    # avro is installed explicitly before iceberg: DuckDB's iceberg extension
     # pulls in `avro` to read Iceberg manifests and otherwise auto-installs it
     # lazily during LOAD, a nested install that fails in sandboxes without a
     # writable home directory. Provisioning it on the top-level path avoids that.
-    # Best-effort: older DuckDB (<1.5) has no separate avro extension, so ignore
-    # the error there and let iceberg use its bundled Avro path.
+    # Best-effort: if separate avro provisioning fails (e.g. an offline or
+    # restricted extension cache), log and let iceberg fall back to its own load path.
     try:
-        con.execute("INSTALL avro; LOAD avro;")
-    except duckdb.Error as avro_exc:
-        logger.info("avro not separately provisioned ({}); using iceberg's bundled path", avro_exc)
-    con.execute("INSTALL iceberg; LOAD iceberg;")
-    con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
-    con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+        try:
+            con.execute("INSTALL avro; LOAD avro;")
+        except duckdb.Error as avro_exc:
+            logger.info("avro not separately provisioned ({}); falling back to iceberg extension load", avro_exc)
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        con.execute("INSTALL httpfs; LOAD httpfs;")
+        con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
+        con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
@@ -219,37 +224,29 @@ def _transaction(con) -> Iterator[None]:
     con.execute("COMMIT;")
 
 
-def _merge(con, staging_files: list[Path], record_type: RecordType) -> None:
-    """Row-level upsert of the staged rows into the Iceberg table.
+def _drop_temp_tables(con, *names: str) -> None:
+    """Best-effort cleanup of local temp tables without masking caller errors."""
+    for name in names:
+        try:
+            con.execute(f"DROP TABLE IF EXISTS {name};")
+        except Exception as cleanup_exc:
+            logger.warning("iceberg: failed to drop temp table {}: {}", name, cleanup_exc)
 
-    Expressed as ``DELETE`` + ``INSERT`` rather than ``MERGE INTO``: the R2 Data
-    Catalog is an Iceberg table, and DuckDB's iceberg engine raises
-    ``NotImplementedException`` for ``MERGE INTO``/``ON CONFLICT`` — only plain
-    ``DELETE``/``INSERT`` are supported (the same DML :func:`seed_comments_from_parquet`
-    uses).
+
+def _merge(con, staging_files: list[Path], record_type: RecordType) -> None:
+    """Row-level upsert of staged rows via atomic ``MERGE INTO`` (DuckDB >= 1.5.5).
 
     Mirrors the dedup semantics of ``transforms.merge_staging_files``: collapse
-    the staging rows to one per key (latest ``modify_date`` wins), keep only the
-    keys whose incoming row is brand-new or strictly newer than the table's, then
-    replace exactly those keys. Deleting by key (not by agency) is essential — a
-    since-year-filtered run stages only a slice, so an agency-wide delete would
-    drop the rows it isn't re-inserting. ``modify_date`` is an ISO-8601 string,
-    so the lexical ``>`` comparison orders chronologically.
-
-    CAVEAT — the ``DELETE`` does not reliably remove prior rows on the R2 Data
-    Catalog (the same limitation that made the one-time seed duplicate rows and
-    that :func:`dedupe_table` works around by never deleting). So a key that is
-    *re-merged* — an existing comment whose ``modify_date`` advanced, or a key the
-    redundant daily sweep re-stages — can be left behind next to its replacement,
-    growing physical duplicate ``comment_id`` rows over time. Brand-new keys are
-    unaffected (nothing to delete). This is why the read surface dedups on read
-    (``mcp_server`` wraps the ``comments`` view in a per-``comment_id`` QUALIFY)
-    and physical duplicates are reclaimed out-of-band by ``dedupe_table``; a
-    delete-free incremental upsert is not possible here because the only reliable
-    removal primitive on this catalog is a whole-table ``DROP`` + rebuild.
+    staging to one row per key (latest ``modify_date`` wins), aggregate existing
+    target rows by key (``MAX(modify_date)``) so pre-existing duplicates cannot
+    fan out ``winners`` or regress a newer row, keep only brand-new or strictly
+    newer keys, and skip ``MERGE INTO`` when nothing changed. ``modify_date`` is
+    ISO-8601, so lexical ``>`` orders chronologically. Pre-existing legacy
+    duplicate rows for a matched key are updated in place until reclaimed by
+    :func:`dedupe_table`.
 
     Safe to re-run after a failure (which :func:`_with_catalog_retry` relies
-    on): the DELETE + INSERT is one commit, and if that commit landed despite
+    on): ``MERGE INTO`` is one commit, and if that commit landed despite
     an error, the re-run's winners exclude those keys because their incoming
     ``modify_date`` is no longer strictly newer than the table's.
     """
@@ -264,6 +261,8 @@ def _merge(con, staging_files: list[Path], record_type: RecordType) -> None:
     files_sql = ", ".join(f"'{_sql_str(str(p))}'" for p in staging_files)
     col_select = ", ".join(f'CAST("{c}" AS VARCHAR) AS "{c}"' for c in cols)
     col_list = ", ".join(f'"{c}"' for c in cols)
+    update_set = ", ".join(f'"{c}" = s."{c}"' for c in cols if c != key)
+    source_vals = ", ".join(f's."{c}"' for c in cols)
 
     # 1. Collapse staging to one row per key (latest modify_date wins).
     con.execute(
@@ -277,27 +276,44 @@ def _merge(con, staging_files: list[Path], record_type: RecordType) -> None:
         ) = 1;
         """
     )
-    # 2. Keep only rows that should win over the table: a new key, or one whose
-    #    incoming modify_date is strictly newer (matching the old MERGE guard).
-    con.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE {winners} AS
-        SELECT s.*
-        FROM {staged} s
-        LEFT JOIN {tbl} t ON t."{key}" = s."{key}"
-        WHERE t."{key}" IS NULL
-           OR t.modify_date IS NULL
-           OR s.modify_date > t.modify_date;
-        """
-    )
-    # 3. Upsert = delete exactly the winning keys, then insert their rows, as one
-    #    commit so an interrupted run can't leave the keys deleted.
-    with _transaction(con):
-        con.execute(f'DELETE FROM {tbl} WHERE "{key}" IN (SELECT "{key}" FROM {winners});')
-        con.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {winners};")
-
-    con.execute(f"DROP TABLE IF EXISTS {staged};")
-    con.execute(f"DROP TABLE IF EXISTS {winners};")
+    try:
+        # 2. Keep only new or strictly newer rows; aggregate existing rows by key so
+        #    pre-existing duplicates cannot fan out winners or regress a newer date.
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE {winners} AS
+            WITH existing AS (
+                SELECT "{key}", MAX(modify_date) AS modify_date
+                FROM {tbl}
+                WHERE "{key}" IN (SELECT "{key}" FROM {staged})
+                GROUP BY "{key}"
+            )
+            SELECT s.*
+            FROM {staged} s
+            LEFT JOIN existing t ON t."{key}" = s."{key}"
+            WHERE t."{key}" IS NULL
+               OR (t.modify_date IS NULL AND s.modify_date IS NOT NULL)
+               OR s.modify_date > t.modify_date;
+            """
+        )
+        # 3. Atomic row-level upsert via MERGE INTO (skip empty commits).
+        n_winners = con.execute(f"SELECT count(*) FROM {winners}").fetchone()[0]
+        if n_winners == 0:
+            logger.info("iceberg: 0 new/newer rows for {}; skipping MERGE INTO", record_type.name)
+            return
+        logger.info("iceberg: merging {:,} row(s) into {}", n_winners, tbl)
+        with _transaction(con):
+            con.execute(
+                f"""
+                MERGE INTO {tbl} AS t
+                USING {winners} AS s
+                ON t."{key}" = s."{key}"
+                WHEN MATCHED THEN UPDATE SET {update_set}
+                WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({source_vals});
+                """
+            )
+    finally:
+        _drop_temp_tables(con, staged, winners)
 
 
 def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
@@ -611,57 +627,76 @@ def upsert_comment_text(con, record_type: RecordType, agency: str, updates) -> N
     the agency's rows gets ``text_content`` / ``text_extraction_status`` refreshed
     (``COALESCE`` keeps the existing value when the incoming column is NULL). The
     upsert is scoped to a single ``agency_code`` so it never touches the whole
-    tens-of-millions-row table, and is expressed as DELETE+INSERT because DuckDB's
-    Iceberg engine has no ``MERGE INTO`` (see :func:`_merge`). No-ops on an empty
-    frame; the caller is expected to have handled that case already.
+    tens-of-millions-row table, and runs as an atomic scoped ``MERGE INTO`` (see
+    :func:`_merge`), skipping the commit if no target rows matched. No-ops on an
+    empty frame; the caller is expected to have handled that case already.
 
-    CRITICAL — self-contained temp table: the INSERT reads from an independent
-    ``_uct_replacement`` temp table (a full snapshot of the affected rows with the
-    two columns overridden in place), **never** from a projection over the live
-    catalog table. An earlier version projected the overrides straight off
-    ``{tbl} t JOIN updates`` in the INSERT's SELECT; on the R2 Data Catalog that
-    dropped column writes — ``text_content`` landed but ``text_extraction_status``
-    came back NULL, so incremental re-runs kept re-selecting already-filled rows.
-    Snapshotting into a self-contained temp table removes the live-table reference
-    from the write path and fixes it (see PR #117). Plain DuckDB does not reproduce
-    the catalog behavior, so this invariant is verified by a scoped catalog run,
-    not the unit test — keep the ``_uct_replacement`` indirection intact.
+    CRITICAL — self-contained temp table: ``MERGE INTO`` reads from an independent
+    ``_uct_replacement`` temp table (a deduped snapshot of affected keys and text
+    columns with the two columns overridden in place), **never** from a
+    projection over the live catalog table. An earlier version projected the
+    overrides straight off ``{tbl} t JOIN updates`` in the INSERT's SELECT; on
+    the R2 Data Catalog that dropped column writes — ``text_content`` landed but
+    ``text_extraction_status`` came back NULL, so incremental re-runs kept
+    re-selecting already-filled rows. Snapshotting into a self-contained temp
+    table removes the live-table reference from the write path and fixes it
+    (see PR #117). Plain DuckDB does not reproduce the catalog behavior, so this
+    invariant is verified by a scoped catalog run, not the unit test — keep the
+    ``_uct_replacement`` indirection intact.
     """
     if updates.is_empty():
         return
 
     tbl = _qualified(record_type)
     ag = _sql_str(agency)
-    col_list = ", ".join(f'"{c}"' for c in record_type.schema)
 
     con.register("_uct_updates_src", updates.to_arrow())
     try:
         con.execute("CREATE OR REPLACE TEMP TABLE _uct_updates AS SELECT * FROM _uct_updates_src;")
     finally:
         con.unregister("_uct_updates_src")
-    con.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE _uct_replacement AS
-        SELECT {col_list} FROM {tbl}
-        WHERE agency_code = '{ag}' AND comment_id IN (SELECT comment_id FROM _uct_updates);
-        """
-    )
-    con.execute(
-        """
-        UPDATE _uct_replacement AS r
-        SET text_content = COALESCE(u._new_text, r.text_content),
-            text_extraction_status = COALESCE(u._new_status, r.text_extraction_status)
-        FROM _uct_updates u
-        WHERE r.comment_id = u.comment_id;
-        """
-    )
-    with _transaction(con):
+    try:
         con.execute(
-            f"DELETE FROM {tbl} WHERE agency_code = '{ag}' AND comment_id IN (SELECT comment_id FROM _uct_replacement);"
+            f"""
+            CREATE OR REPLACE TEMP TABLE _uct_replacement AS
+            SELECT comment_id, modify_date, text_content, text_extraction_status
+            FROM {tbl}
+            WHERE agency_code = '{ag}' AND comment_id IN (SELECT comment_id FROM _uct_updates)
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY comment_id
+                ORDER BY modify_date DESC NULLS LAST,
+                         text_content IS NOT NULL DESC,
+                         text_extraction_status IS NOT NULL DESC
+            ) = 1;
+            """
         )
-        con.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM _uct_replacement;")
-    con.execute("DROP TABLE IF EXISTS _uct_updates;")
-    con.execute("DROP TABLE IF EXISTS _uct_replacement;")
+        con.execute(
+            """
+            UPDATE _uct_replacement AS r
+            SET text_content = COALESCE(u._new_text, r.text_content),
+                text_extraction_status = COALESCE(u._new_status, r.text_extraction_status)
+            FROM _uct_updates u
+            WHERE r.comment_id = u.comment_id;
+            """
+        )
+        n_matched = con.execute("SELECT count(*) FROM _uct_replacement").fetchone()[0]
+        if n_matched == 0:
+            logger.info("iceberg: 0 matching {} rows for agency={}; skipping MERGE INTO", record_type.name, agency)
+            return
+        logger.info("iceberg: updating text for {:,} {} row(s) in agency={}", n_matched, record_type.name, agency)
+        with _transaction(con):
+            con.execute(
+                f"""
+                MERGE INTO {tbl} AS t
+                USING _uct_replacement AS s
+                ON t.agency_code = '{ag}' AND t.comment_id = s.comment_id
+                WHEN MATCHED THEN UPDATE SET
+                    "text_content" = s."text_content",
+                    "text_extraction_status" = s."text_extraction_status";
+                """
+            )
+    finally:
+        _drop_temp_tables(con, "_uct_updates", "_uct_replacement")
 
 
 def merge_comments(staging_dir: Path, output_dir: Path, record_type: RecordType) -> Path | None:
