@@ -515,6 +515,10 @@ def main() -> None:
         if args.upload and changed:
             from spicy_regs.sources.r2 import upload_comment_partitions
 
+            logger.warning(
+                "Uploading partial legacy partitions directly without updating comments/agency/manifest.json; "
+                "use --use-iceberg followed by publish-comments-mirror for durable manifest-backed publishes."
+            )
             upload_comment_partitions(args.output_dir, changed)
     else:
         backfill_comments_parquet(
@@ -525,9 +529,9 @@ def main() -> None:
             discover_from_derived=args.discover_from_derived,
         )
         if args.upload:
-            from spicy_regs.sources.r2 import upload_file
+            from spicy_regs.sources import immutable_publish
 
-            upload_file(args.output_dir / "comments.parquet")
+            immutable_publish.publish_table_generation(args.output_dir / "comments.parquet", "comments")
 
 
 if __name__ == "__main__":

@@ -40,8 +40,19 @@ resource "cloudflare_r2_data_catalog" "corpus" {
 # DuckDB's concurrent byte-range reads (utf-8/ETag failures at scale; see
 # sources/r2.py, which serves parquet no-cache). Kept as a resource (rather than
 # deleted) so Terraform owns the disabled state and a future apply can't silently
-# re-enable it. To cache only the UI's non-parquet MiniSearch json.gz, narrow the
-# expression to that suffix and flip enabled back on — never match .parquet.
+# re-enable it. Once immutable content-addressed publishing is live, a follow-up
+# can narrow and enable this rule ONLY for immutable Parquet paths (excluding
+# `manifest.json` and legacy mutable `*.parquet` aliases). Note: Cloudflare's
+# regex `matches` operator requires Business/Enterprise plans; on Free/Pro zones
+# use prefix/suffix predicates instead:
+#   (http.host eq "data.spicy-regs.dev" and (
+#     (starts_with(http.request.uri.path, "/generations/") and ends_with(http.request.uri.path, ".parquet"))
+#     or (
+#       starts_with(http.request.uri.path, "/comments/agency/agency_code=")
+#       and ends_with(http.request.uri.path, ".parquet")
+#       and not ends_with(http.request.uri.path, "/part-0.parquet")
+#     )
+#   ))
 resource "cloudflare_ruleset" "r2_cache" {
   zone_id = var.cloudflare_zone_id
   name    = "default"
