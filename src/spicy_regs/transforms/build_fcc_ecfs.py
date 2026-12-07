@@ -198,6 +198,8 @@ def _merge_incremental(
     """Union prior + freshly fetched rows, dedup on ``key`` preferring fresh."""
     import duckdb
 
+    from spicy_regs.parquet_layout import write_query
+
     out_file = output_dir / output
     new_file = output_dir / f"{scratch_prefix}_new.parquet"
     table = pa.Table.from_pylist(rows, schema=schema) if rows else schema.empty_table()
@@ -205,12 +207,6 @@ def _merge_incremental(
 
     spill_dir = output_dir / ".duckdb_tmp"
     spill_dir.mkdir(exist_ok=True)
-    con = duckdb.connect()
-    con.execute("SET memory_limit='4GB'")
-    con.execute("SET preserve_insertion_order=false")
-    con.execute("SET threads=2")
-    con.execute(f"SET temp_directory='{spill_dir}'")
-
     cols = ", ".join(columns)
     if have_prior:
         union = (
@@ -221,9 +217,14 @@ def _merge_incremental(
     else:
         union = f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
 
-    con.execute(
-        f"""
-        COPY (
+    con = duckdb.connect()
+    try:
+        con.execute("SET memory_limit='4GB'")
+        con.execute("SET preserve_insertion_order=false")
+        con.execute("SET threads=2")
+        con.execute(f"SET temp_directory='{spill_dir}'")
+        rel = con.sql(
+            f"""
             SELECT {cols} FROM (
                 SELECT {cols}, ROW_NUMBER() OVER (
                     PARTITION BY {key} ORDER BY _src DESC
@@ -233,10 +234,11 @@ def _merge_incremental(
             )
             WHERE _rn = 1
             ORDER BY {order_by} DESC, {key}
-        ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
-        """
-    )
-    con.close()
+            """
+        )
+        write_query(rel, out_file, row_group_size=50_000)
+    finally:
+        con.close()
 
     for scratch in (prior_file, new_file):
         scratch.unlink(missing_ok=True)

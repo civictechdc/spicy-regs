@@ -290,6 +290,8 @@ def _merge(output_dir: Path, kind: str, rows: list[dict], prior: Path | None) ->
     """Write ``rows`` merged over ``prior`` (newest row wins per key) to the table's output file."""
     import duckdb
 
+    from spicy_regs.parquet_layout import write_query
+
     name, schema, key, order = _TABLES[kind]
     out_file = output_dir / name
     new_file = output_dir / f"_new_{name}"
@@ -297,27 +299,27 @@ def _merge(output_dir: Path, kind: str, rows: list[dict], prior: Path | None) ->
 
     spill_dir = output_dir / ".duckdb_tmp"
     spill_dir.mkdir(exist_ok=True)
-    con = duckdb.connect()
-    con.execute("SET memory_limit='4GB'")
-    con.execute("SET threads=2")
-    con.execute(f"SET temp_directory='{spill_dir}'")
-
     cols = ", ".join(schema.names)
     sources = [f"SELECT {cols}, 1 AS _src, row_number() OVER () AS _ord FROM read_parquet('{new_file}')"]
     if prior is not None:
         sources.append(f"SELECT {cols}, 0 AS _src, 0 AS _ord FROM read_parquet('{prior}')")
     union = " UNION ALL BY NAME ".join(sources)
     tmp = output_dir / f"_merged_{name}"
-    con.execute(
-        f"""
-        COPY (
+    con = duckdb.connect()
+    try:
+        con.execute("SET memory_limit='4GB'")
+        con.execute("SET threads=2")
+        con.execute(f"SET temp_directory='{spill_dir}'")
+        rel = con.sql(
+            f"""
             SELECT {cols} FROM ({union})
             QUALIFY row_number() OVER (PARTITION BY {", ".join(key)} ORDER BY _src DESC, _ord DESC) = 1
             ORDER BY {order}
-        ) TO '{tmp}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)
-        """
-    )
-    con.close()
+            """
+        )
+        write_query(rel, tmp, row_group_size=50_000)
+    finally:
+        con.close()
     tmp.replace(out_file)
     new_file.unlink()
     if prior is not None and prior != out_file and prior.name.startswith("_prior_"):
