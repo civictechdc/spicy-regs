@@ -53,6 +53,15 @@ _CATALOG_ALIAS = "reg_catalog"
 # Required environment variables for the catalog connection.
 _REQUIRED_ENV = ("R2_CATALOG_URI", "R2_CATALOG_WAREHOUSE", "R2_CATALOG_TOKEN")
 
+# DuckDB 1.5 rejects writes to partitioned Iceberg tables carrying
+# write.target-file-size-bytes or write.parquet.row-group-size-bytes unless
+# these settings are on; harmless on unpartitioned tables, skipped on versions
+# without them.
+_PARTITIONED_WRITE_GUARDS = (
+    "ignore_target_file_size_for_partitioned_tables",
+    "ignore_row_group_size_for_partitioned_tables",
+)
+
 
 def is_configured() -> bool:
     """True when every credential needed to reach the catalog is present."""
@@ -95,20 +104,32 @@ def _connect():
     token = getenv("R2_CATALOG_TOKEN", "")
 
     con = duckdb.connect()
-    # avro is installed explicitly before iceberg: DuckDB 1.5's iceberg extension
-    # pulls in `avro` to read Iceberg manifests and otherwise auto-installs it
-    # lazily during LOAD, a nested install that fails in sandboxes without a
-    # writable home directory. Provisioning it on the top-level path avoids that.
-    # Best-effort: older DuckDB (<1.5) has no separate avro extension, so ignore
-    # the error there and let iceberg use its bundled Avro path.
     try:
-        con.execute("INSTALL avro; LOAD avro;")
-    except duckdb.Error as avro_exc:
-        logger.info("avro not separately provisioned ({}); using iceberg's bundled path", avro_exc)
-    con.execute("INSTALL iceberg; LOAD iceberg;")
-    con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
-    con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+        # avro is installed explicitly before iceberg: DuckDB 1.5's iceberg extension
+        # pulls in `avro` to read Iceberg manifests and otherwise auto-installs it
+        # lazily during LOAD, a nested install that fails in sandboxes without a
+        # writable home directory. Provisioning it on the top-level path avoids that.
+        # Best-effort: older DuckDB (<1.5) has no separate avro extension, so ignore
+        # the error there and let iceberg use its bundled Avro path.
+        try:
+            con.execute("INSTALL avro; LOAD avro;")
+        except duckdb.Error as avro_exc:
+            logger.info("avro not separately provisioned ({}); using iceberg's bundled path", avro_exc)
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        con.execute("INSTALL httpfs; LOAD httpfs;")
+        for setting in _PARTITIONED_WRITE_GUARDS:
+            try:
+                con.execute(f"SET {setting} = true;")
+            except (duckdb.CatalogException, duckdb.InvalidInputException) as exc:
+                msg = str(exc).lower()
+                if "unrecognized configuration parameter" not in msg and "unknown configuration parameter" not in msg:
+                    raise
+                logger.debug("iceberg: skipping unsupported DuckDB setting {} ({})", setting, exc)
+        con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
+        con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
