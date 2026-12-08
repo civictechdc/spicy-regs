@@ -35,7 +35,7 @@ from spicy_regs.manifest import Manifest, save_failed_keys
 from spicy_regs.pipelines.base import Pipeline
 from spicy_regs.pipelines.staging import stage_agencies
 from spicy_regs.schemas import RECORD_TYPES, RecordType
-from spicy_regs.sources import iceberg, mirrulations, r2
+from spicy_regs.sources import iceberg, immutable_publish, mirrulations, r2
 from spicy_regs.sources.derived_text import DerivedCommentText
 from spicy_regs.transforms import (
     Chain,
@@ -184,7 +184,7 @@ class RegulationsPipeline(Pipeline):
                 index_file = output_dir / "comments_index.parquet"
                 if index_file.exists():
                     logger.info("Uploading refreshed comments index (Iceberg path)...")
-                    r2.upload_file(index_file, remote_key="comments_index.parquet")
+                    immutable_publish.publish_table_generation(index_file, "comments_index")
 
         logger.info("Done!")
 

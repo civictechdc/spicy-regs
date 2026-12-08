@@ -30,7 +30,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from spicy_regs.pipelines.base import Pipeline
-from spicy_regs.sources import r2
+from spicy_regs.sources import immutable_publish, r2
 
 
 class RollupPipeline(Pipeline):
@@ -64,7 +64,13 @@ class RollupPipeline(Pipeline):
             logger.info("skip_upload=True — {} left in {}", self.output, output_dir)
         else:
             logger.info("Uploading {} to R2...", self.output)
-            r2.upload_file(out_path, remote_key=self.output, ingested_at=datetime.now(timezone.utc).isoformat())
+            ingested_at = datetime.now(timezone.utc).isoformat()
+            if self.output.endswith(".parquet"):
+                immutable_publish.publish_table_generation(
+                    out_path, self.output.removesuffix(".parquet"), ingested_at=ingested_at
+                )
+            else:
+                r2.upload_file(out_path, remote_key=self.output, ingested_at=ingested_at)
 
         logger.info("Done!")
 

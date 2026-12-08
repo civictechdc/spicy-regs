@@ -22,8 +22,8 @@ catalog-write lock the ETL waits on:
   subtypes with ``coalesce(published, harvested)``, rewrites the file with the
   same layout ``merge_staging_files`` produces (``ORDER BY docket_id``, ZSTD,
   100k-row groups), checks that only ``subtype`` changed, and uploads it once
-  through :func:`spicy_regs.sources.r2.upload_file`, which keeps the shrink
-  guard.
+  through :func:`spicy_regs.sources.immutable_publish.publish_table_generation`,
+  which keeps the shrink guard and updates ``generations/documents/manifest.json``.
 
 Why not ``run-pipeline --full-refresh`` or a re-merge: see #221. In short, a
 full refresh rebuilds the manifest and documents file from one batch and drops
@@ -52,7 +52,7 @@ from cyclopts import App, Parameter
 from dotenv import load_dotenv
 from loguru import logger
 
-from spicy_regs.sources import mirrulations, r2
+from spicy_regs.sources import immutable_publish, mirrulations, r2
 
 DOCUMENTS_KEY = "documents.parquet"
 MANIFEST_KEY = "manifest.parquet"
@@ -466,7 +466,7 @@ def apply(
 
     if version is not None and _remote_version(DOCUMENTS_KEY) != version:
         raise RuntimeError("documents.parquet was republished while the backfill ran; re-run apply")
-    r2.upload_file(documents_path, remote_key=DOCUMENTS_KEY)
+    immutable_publish.publish_table_generation(documents_path, DOCUMENTS_KEY.removesuffix(".parquet"))
 
 
 def main(argv: Iterable[str] | None = None) -> None:

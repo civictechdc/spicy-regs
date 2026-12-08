@@ -139,8 +139,8 @@ def download(remote_key: str, local_path: Path) -> bool:
 
 
 def get_r2_client():
-    """Create a boto3 client configured for R2."""
-    return boto3.client(
+    """Create a thread-safe boto3 client configured for R2."""
+    return boto3.session.Session().client(
         "s3",
         endpoint_url=getenv("R2_ENDPOINT"),
         aws_access_key_id=getenv("R2_ACCESS_KEY_ID"),
@@ -202,7 +202,17 @@ def _assert_upload_safe(
         )
 
 
-def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at: str | None = None) -> None:
+def upload_file(
+    local_path: Path,
+    remote_key: str | None = None,
+    *,
+    ingested_at: str | None = None,
+    cache_control: str | None = None,
+    purge: bool = True,
+    extra_metadata: dict[str, str] | None = None,
+    client: Any = None,
+    check_shrink: bool = True,
+) -> None:
     """Publish a single file to R2 (remote key defaults to the filename).
 
     Before overwriting an existing remote object, checks the current
@@ -210,6 +220,11 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     :func:`_assert_upload_safe`). This guards against the failure mode
     where an upstream error produces a near-empty local file that
     would otherwise silently wipe production data.
+
+    Pass ``cache_control`` (overrides ``R2_CACHE_CONTROL``), ``purge=False``,
+    ``extra_metadata``, a reusable ``client``, and ``check_shrink=False``
+    (when the caller already validated shrink guards) for batch or
+    content-addressed immutable publishing.
     """
     bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
 
@@ -220,14 +235,16 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     if remote_key is None:
         remote_key = local_path.name
 
-    client = get_r2_client()
+    if client is None:
+        client = get_r2_client()
 
     local_size_bytes = local_path.stat().st_size
     file_size = local_size_bytes / (1024 * 1024)
     logger.info("Uploading {} ({:.1f} MB) to R2...", local_path.name, file_size)
 
-    remote_size = _get_remote_size(client, bucket, remote_key)
-    _assert_upload_safe(local_size_bytes, remote_size, remote_key)
+    if check_shrink:
+        remote_size = _get_remote_size(client, bucket, remote_key)
+        _assert_upload_safe(local_size_bytes, remote_size, remote_key)
 
     # Cache-Control policy. Parquet MUST NOT be edge-cached: DuckDB (both the MCP
     # server and the browser DuckDB-WASM UI) reads each file via many byte-range
@@ -237,15 +254,19 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     # `no-cache` originally; a caching experiment reintroduced the corruption and
     # was reverted.) Non-parquet artifacts (e.g. the UI MiniSearch json.gz, which
     # is not read by DuckDB) may still be edge-cached. `R2_CACHE_CONTROL` overrides.
-    configured_cache_control = getenv("R2_CACHE_CONTROL")
-    cache_control = configured_cache_control or (
-        "public, no-cache, must-revalidate"
-        if remote_key.endswith(".parquet")
-        else "public, max-age=3600, stale-while-revalidate=86400"
-    )
+    # Explicit `cache_control` (used for immutable objects) overrides both.
+    if cache_control is None:
+        cache_control = getenv("R2_CACHE_CONTROL") or (
+            "public, no-cache, must-revalidate"
+            if remote_key.endswith(".parquet")
+            else "public, max-age=3600, stale-while-revalidate=86400"
+        )
     extra_args: dict[str, Any] = {"ContentType": "application/octet-stream", "CacheControl": cache_control}
+    metadata = dict(extra_metadata) if extra_metadata else {}
     if ingested_at is not None:
-        extra_args["Metadata"] = {"ingested-at": ingested_at}
+        metadata["ingested-at"] = ingested_at
+    if metadata:
+        extra_args["Metadata"] = metadata
     client.upload_file(
         str(local_path),
         bucket,
@@ -259,7 +280,7 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     # Invalidate the edge cache for exactly this object so the fresh version is
     # visible immediately. Best-effort and a no-op without Cloudflare creds; it
     # must never fail a publish that already wrote the data (see cloudflare.py).
-    if public_url:
+    if purge and public_url:
         purge_urls([f"{public_url.rstrip('/')}/{remote_key}"])
 
 
@@ -303,6 +324,8 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
     Failures are collected rather than raised on the first one, so a broken table
     can never hide a second broken table behind it.
     """
+    from spicy_regs.sources import immutable_publish
+
     files_to_upload = []
     for data_type in data_types:
         pf = output_dir / f"{data_type}.parquet"
@@ -319,9 +342,15 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
         logger.warning("upload_dataset: no files to publish in {}", output_dir)
         return
 
+    def _publish(pf: Path) -> None:
+        if pf.name == "manifest.parquet":
+            upload_file(pf)
+        else:
+            immutable_publish.publish_table_generation(pf, pf.stem)
+
     failures: list[tuple[Path, BaseException]] = []
     with ThreadPoolExecutor(max_workers=len(files_to_upload)) as executor:
-        futures = {executor.submit(upload_file, pf): pf for pf in files_to_upload}
+        futures = {executor.submit(_publish, pf): pf for pf in files_to_upload}
         for future in as_completed(futures):
             if (error := future.exception()) is not None:
                 failures.append((futures[future], error))

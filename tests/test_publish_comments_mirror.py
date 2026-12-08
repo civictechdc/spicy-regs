@@ -71,3 +71,49 @@ def test_check_agencies_allows_growth(tmp_path, monkeypatch):
 def test_check_agencies_passes_without_a_published_index(tmp_path, monkeypatch):
     _serve(monkeypatch, None)
     assert mirror.check_agencies(_index(tmp_path / "new.parquet", {"EPA": 10}), set(), set()) is True
+
+
+def test_main_publishes_index_and_shards_before_comments_heartbeat(tmp_path, monkeypatch):
+    comments_path = tmp_path / "comments.parquet"
+    pq.write_table(pa.table({"comment_id": ["C-1", "C-2"], "agency_code": ["EPA", "FDA"]}), comments_path)
+    index_path = _index(tmp_path / "comments_index.parquet", {"EPA": 1, "FDA": 1})
+    partition_dir = tmp_path / "comments" / "agency"
+    agency_parts = [partition_dir / f"agency_code={code}" / "part-0.parquet" for code in ("EPA", "FDA")]
+    for part_path, comment_id in zip(agency_parts, ("C-1", "C-2")):
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"comment_id": [comment_id]}), part_path)
+
+    monkeypatch.setattr(mirror.iceberg, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        mirror.iceberg, "export_public_comments", lambda *_: {"comments": comments_path, "index": index_path}
+    )
+    monkeypatch.setattr(mirror, "MIN_EXPECTED_ROWS", 1)
+    monkeypatch.setattr(mirror, "check_agencies", lambda *a, **k: True)
+    monkeypatch.setattr(mirror, "partition_comments", lambda *_: partition_dir)
+
+    calls: list[tuple] = []
+
+    def fake_publish_table(path, table_name, **kwargs):
+        calls.append(("generation", path, table_name, kwargs))
+
+    def fake_publish_shards(output_dir, files, **kwargs):
+        calls.append(("shards", output_dir, list(files), kwargs))
+
+    monkeypatch.setattr(mirror.immutable_publish, "publish_table_generation", fake_publish_table)
+    monkeypatch.setattr(mirror.immutable_publish, "publish_agency_shards", fake_publish_shards)
+
+    monkeypatch.setattr("sys.argv", ["publish_comments_mirror.py", "--output-dir", str(tmp_path)])
+    assert mirror.main() == 0
+    assert [call[:3] for call in calls] == [
+        ("generation", index_path, "comments_index"),
+        ("shards", tmp_path, agency_parts),
+        ("generation", comments_path, "comments"),
+    ]
+    assert calls[2][3]["touch_manifest_on_noop"] is True
+    assert calls[0][3]["ingested_at"] == calls[1][3]["ingested_at"]
+    assert calls[1][3]["ingested_at"] == calls[2][3]["ingested_at"]
+
+    calls.clear()
+    monkeypatch.setattr("sys.argv", ["publish_comments_mirror.py", "--output-dir", str(tmp_path), "--skip-upload"])
+    assert mirror.main() == 0
+    assert calls == []

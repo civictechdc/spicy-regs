@@ -650,6 +650,11 @@ def test_rollup_uploads_tables_then_state_then_raises_on_error(tmp_path, monkeyp
     )
     uploads = []
     monkeypatch.setattr(rollup.VaTownHallRollup, "build_all", lambda self, _d: result)
+    monkeypatch.setattr(
+        rollup.immutable_publish,
+        "publish_table_generation",
+        lambda path, table_name, **_k: uploads.append(f"{table_name}.parquet"),
+    )
     monkeypatch.setattr(rollup.r2, "upload_file", lambda path, remote_key, **_k: uploads.append(remote_key))
 
     with pytest.raises(RuntimeError, match="boom"):

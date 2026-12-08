@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from spicy_regs.schemas import COMMENT
-from spicy_regs.sources import iceberg, r2
+from spicy_regs.sources import iceberg, immutable_publish
 
 
 def _agencies(con, bucket: str, only: str | None) -> list[str]:
@@ -147,7 +147,7 @@ def main() -> int:
 
     if args.upload_index:
         logger.info("Uploading rebuilt comments index to R2...")
-        r2.upload_file(index_file, remote_key="comments_index.parquet")
+        immutable_publish.publish_table_generation(index_file, "comments_index")
 
     logger.info("Done. Verify with: uv run python scripts/check_comments_freshness.py")
     return 0
