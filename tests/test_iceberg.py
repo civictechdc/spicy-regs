@@ -1152,3 +1152,121 @@ def test_export_parquet_by_agency_many_buckets_multi_file(tmp_path, local_catalo
     keys = got.select("agency_code", "modify_date").rows()
     assert len(keys) == 120
     assert keys == sorted(keys)
+
+
+# --- whole-table rebuild (dockets compaction) --------------------------------
+
+
+class _RecordingCon:
+    """Proxy a DuckDB connection and keep every statement it runs."""
+
+    def __init__(self, con) -> None:
+        self._con, self.sql = con, []
+
+    def execute(self, sql: str, *args):
+        self.sql.append(sql)
+        return self._con.execute(sql, *args)
+
+
+def _seed_dockets(tmp_path, con, rows: list[dict], name: str = "seed") -> None:
+    iceberg._ensure_table(con, DOCKET)
+    path = tmp_path / f"{name}.parquet"
+    pl.DataFrame(rows, schema=DOCKET.schema).write_parquet(path)
+    iceberg.seed_comments_from_parquet(con, str(path), DOCKET)
+
+
+def _inserts_into(rec: _RecordingCon, ident: str) -> int:
+    return sum(1 for s in rec.sql if s.lstrip().startswith(f"INSERT INTO {ident} ("))
+
+
+def test_dedupe_table_whole_table_rebuilds_in_one_commit_each(tmp_path, local_catalog) -> None:
+    """whole_table dedups like the per-agency path but writes the sibling and the
+    rebuilt live table with one INSERT each, whatever the number of agencies."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "Old", "2025-01-01T00:00:00Z"),
+        _docket("EPA-2", "EPA", "Two", "2025-01-02T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+        _docket("FWS-1", "FWS", "One", "2025-02-02T00:00:00Z"),
+    ]
+    _seed_dockets(tmp_path, con, rows)
+    _seed_dockets(tmp_path, con, rows)  # every row twice
+    _seed_dockets(tmp_path, con, [_docket("EPA-1", "EPA", "New", "2025-03-09T00:00:00Z")], name="newer")
+
+    rec = _RecordingCon(con)
+    before, after = iceberg.dedupe_table(rec, DOCKET, whole_table=True)
+
+    assert (before, after) == (9, 4)
+    tbl = iceberg._qualified(DOCKET)
+    assert _inserts_into(rec, f'{iceberg._schema_ref()}."dockets_dedup"') == 1
+    assert _inserts_into(rec, tbl) == 1
+    assert iceberg.audit_duplicates(con, DOCKET) == []
+    kept = con.execute(f"SELECT title, modify_date FROM {tbl} WHERE docket_id = 'EPA-1'").fetchone()
+    assert kept == ("New", "2025-03-09T00:00:00Z")
+    # Sibling and marker are gone, and the local copy was dropped.
+    for leftover in ("dockets_dedup", "dockets_dedup_swap"):
+        with pytest.raises(duckdb.Error):
+            con.execute(f'SELECT 1 FROM {iceberg._schema_ref()}."{leftover}" LIMIT 1')
+    with pytest.raises(duckdb.Error):
+        con.execute("SELECT 1 FROM _compact_dockets LIMIT 1")
+
+
+def test_dedupe_table_whole_table_compacts_a_clean_table(tmp_path, local_catalog) -> None:
+    """With no duplicates the rebuild still runs (that is the compaction) and keeps every row."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+        _docket(None, None, "Keyless", "2025-02-03T00:00:00Z"),
+    ]
+    _seed_dockets(tmp_path, con, rows)
+
+    before, after = iceberg.dedupe_table(con, DOCKET, whole_table=True)
+
+    assert (before, after) == (3, 3)
+    got = con.execute(
+        f"SELECT docket_id, title FROM {iceberg._qualified(DOCKET)} ORDER BY docket_id NULLS FIRST"
+    ).fetchall()
+    assert got == [(None, "Keyless"), ("EPA-1", "One"), ("OMB-1", "One")]
+
+
+def test_dedupe_table_whole_table_resumes_a_partly_refilled_swap(tmp_path, local_catalog) -> None:
+    """A whole-table swap that died after the DROP is resumed from the sibling."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+    ]
+    _seed_dockets(tmp_path, con, rows)
+    tbl = iceberg._qualified(DOCKET)
+    dedup_tbl = f'{iceberg._schema_ref()}."dockets_dedup"'
+    marker = f'{iceberg._schema_ref()}."dockets_dedup_swap"'
+    col_defs = ", ".join(f'"{c}" VARCHAR' for c in DOCKET.schema)
+    con.execute(f"CREATE TABLE {dedup_tbl} ({col_defs});")
+    con.execute(f"INSERT INTO {dedup_tbl} SELECT * FROM {tbl};")
+    con.execute(f"CREATE TABLE {marker} (expected_rows BIGINT);")
+    con.execute(f"INSERT INTO {marker} VALUES (2);")
+    con.execute(f"DELETE FROM {tbl} WHERE agency_code = 'OMB';")  # partly refilled
+
+    before, after = iceberg.dedupe_table(con, DOCKET, whole_table=True)
+
+    assert (before, after) == (2, 2)
+    assert con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] == 2
+    with pytest.raises(duckdb.Error):
+        con.execute(f"SELECT 1 FROM {marker} LIMIT 1")
+
+
+def test_merge_and_export_refuses_while_a_swap_is_pending(tmp_path, local_catalog, monkeypatch) -> None:
+    """A merge during an unfinished swap would recreate the live table empty and
+    export only the new rows over the public snapshot; it must stop instead."""
+    con = local_catalog
+    _seed_dockets(tmp_path, con, [_docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z")])
+    con.execute(f'CREATE TABLE {iceberg._schema_ref()}."dockets_dedup_swap" (expected_rows BIGINT);')
+    con.execute(f"DROP TABLE {iceberg._qualified(DOCKET)};")
+    monkeypatch.setattr(iceberg, "_connect", _FailFirstMerges(con, n=0).connect)
+    staging = tmp_path / "staging"
+    _write_staging(staging, "OMB", [_docket("OMB-1", "OMB", "New", "2025-03-01T00:00:00Z")])
+
+    with pytest.raises(RuntimeError, match="interrupted rebuild of dockets"):
+        iceberg.merge_and_export(staging, tmp_path / "out", DOCKET)
+    assert not (tmp_path / "out" / "dockets.parquet").exists()
