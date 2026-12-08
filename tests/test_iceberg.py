@@ -1217,7 +1217,7 @@ def test_dedupe_table_whole_table_compacts_a_clean_table(tmp_path, local_catalog
     rows = [
         _docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z"),
         _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
-        _docket(None, None, "Keyless", "2025-02-03T00:00:00Z"),
+        {**_docket("", "", "Keyless", "2025-02-03T00:00:00Z"), "docket_id": None, "agency_code": None},
     ]
     _seed_dockets(tmp_path, con, rows)
 
