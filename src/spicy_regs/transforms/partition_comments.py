@@ -29,7 +29,7 @@ def partition_comments(output_dir: Path) -> Path:
 
     Streams the file in batches, groups each batch by agency_code, and
     appends to per-agency Parquet files.  After all batches, each file is
-    re-read, sorted by (docket_id, posted_date), and rewritten.
+    re-read, sorted by (docket_id, posted_date, comment_id), and rewritten.
 
     Peak memory ≈ batch_size rows + largest single-agency file during the
     final sort pass, rather than the full 24.7M-row table.
@@ -90,7 +90,7 @@ def partition_comments(output_dir: Path) -> Path:
         w.close()
     writers.clear()
 
-    # --- Pass 2: Sort each per-agency file by (docket_id, posted_date) ---
+    # --- Pass 2: Sort each per-agency file by (docket_id, posted_date, comment_id) ---
     #
     # Uses DuckDB (not PyArrow) because PyArrow's default ``string`` type
     # has 32-bit offsets — concatenating chunks during ``take()`` over a
@@ -98,6 +98,8 @@ def partition_comments(output_dir: Path) -> Path:
     # 2 GB per-column limit (``offset overflow while concatenating``).
     # DuckDB handles variable-width strings without that cap.
     import duckdb
+
+    from spicy_regs.parquet_layout import write_query
 
     logger.info("Sorting {} agency partitions...", len(agency_row_counts))
     # Column list without agency_code — we pass this explicitly to the
@@ -125,25 +127,14 @@ def partition_comments(output_dir: Path) -> Path:
             con.execute("SET preserve_insertion_order=false")
             con.execute(f"SET threads={_SORT_THREADS}")
             con.execute(f"SET temp_directory='{spill_dir}'")
-            # ROW_GROUP_SIZE is small on purpose. These per-agency files are the
-            # browser UI's read surface for *scoped* queries — it reads one
-            # docket's comments at a time (WHERE docket_id = ?) over HTTP range
-            # requests. Since rows are sorted by docket_id, a docket lands in a
-            # contiguous span of row groups, and the row group is the granularity
-            # at which DuckDB(-WASM) fetches column chunks. A large row group
-            # (e.g. 500k) forced a per-docket read to pull the whole group's
-            # comment/text_content chunks — seconds over the network even for a
-            # handful of matching rows. 20k rows/group prunes far tighter (a
-            # small docket reads ~one group) at negligible file-size cost
-            # (measured <1% larger, since zstd + the column data dominate). Full
-            # scans (the monolith comments.parquet) are unaffected — that file is
-            # exported separately.
-            con.execute(f"""
-            COPY (
-                SELECT {select_cols} FROM read_parquet('{part_path}', hive_partitioning=false)
-                ORDER BY docket_id, posted_date
-            ) TO '{tmp_path}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 20000);
-            """)
+            # Scoped browser reads filter by docket_id over HTTP ranges; sorting by
+            # (docket_id, posted_date, comment_id) with 20k-row / 32 MiB row groups
+            # and page indexes lets DuckDB(-WASM) prune straight to matching pages.
+            rel = con.sql(
+                f"SELECT {select_cols} FROM read_parquet('{part_path}', hive_partitioning=false) "
+                "ORDER BY docket_id, posted_date, comment_id"
+            )
+            write_query(rel, tmp_path, row_group_size=20_000)
         finally:
             con.close()
         tmp_path.replace(part_path)

@@ -304,24 +304,22 @@ def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
     """Write the full table back out as the public ``{name}.parquet`` snapshot.
 
     Reuses the published layout's sort + compression (zstd, sorted by
-    ``agency_code, modify_date`` for dockets) so downstream consumers — the CLI
-    ``download`` and the anonymous MCP server — see byte-for-byte the same shape
+    ``agency_code, modify_date`` plus the dedup key) with page indexes so downstream
+    consumers — the CLI ``download`` and the anonymous MCP server — see the same shape
     they do today. This is what makes the "dual model" work: Iceberg is the
     system of record, public Parquet is the read mirror.
     """
+    from spicy_regs.parquet_layout import write_query
+
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"{record_type.name}.parquet"
 
     sort_cols = [c for c in ("agency_code", "modify_date") if c in record_type.schema]
-    order_by = f"ORDER BY {', '.join(sort_cols)}" if sort_cols else ""
+    if record_type.dedup_key in record_type.schema and record_type.dedup_key not in sort_cols:
+        sort_cols.append(record_type.dedup_key)
+    order_by = f"ORDER BY {', '.join(f'"{c}"' for c in sort_cols)}" if sort_cols else ""
 
-    con.execute(
-        f"""
-        COPY (SELECT * FROM {_qualified(record_type)} {order_by})
-        TO '{_sql_str(str(out_file))}'
-        (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
-        """
-    )
+    write_query(con.sql(f"SELECT * FROM {_qualified(record_type)} {order_by}"), out_file, row_group_size=100_000)
     return out_file
 
 
@@ -329,25 +327,25 @@ def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
 # flushes it. DuckDB's default (524,288) is sized for narrow rows; with comment
 # text and ~180 agencies open at once that buffering alone can exhaust the runner.
 _BUCKET_FLUSH_ROWS = 50_000
-# Rows per batch streamed from each agency's sort into the monolith writer; also
-# the monolith's row-group size, matching _export_parquet.
-_MONOLITH_BATCH_ROWS = 100_000
+# Stream small chunks into BufferedParquetWriter; row groups stay capped at 100k rows / 32 MiB.
+_MONOLITH_BATCH_ROWS = 4_096
+_MONOLITH_GROUP_ROWS = 100_000
 
 
 def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) -> Path:
     """Write ``{name}.parquet`` sorted by ``agency_code, modify_date`` without a global sort.
 
     Produces the same file as :func:`_export_parquet` (same columns, zstd, rows
-    ordered by agency_code with NULLs last, then modify_date) but bounds memory by
-    the largest agency rather than the whole table, which is what OOM'd the comments
-    mirror once the table passed ~27M rows:
+    ordered by agency_code with NULLs last, then modify_date and dedup key) but
+    bounds memory by the largest agency rather than the whole table, which is what
+    OOM'd the comments mirror once the table passed ~27M rows:
 
     1. One scan of the catalog table, bucketed to local Parquet by agency rank
        (``PARTITION_BY``). Ranks come from the same statement's ``DISTINCT``, so
        they match the rows written. The Iceberg table is unpartitioned, so scanning
        it once beats one filtered scan per agency.
-    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``
-       (spilling as needed) and stream them into a single ``ParquetWriter``. Each
+    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``,
+       then dedup key (spilling as needed) and stream them via ``write_queries``. Each
        bucket is deleted once appended, so local disk peaks at about twice the
        compressed table.
 
@@ -356,19 +354,18 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     """
     import shutil
 
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    from spicy_regs.parquet_layout import write_queries
 
     if "agency_code" not in record_type.schema or "modify_date" not in record_type.schema:
         return _export_parquet(con, record_type, output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"{record_type.name}.parquet"
-    tmp_file = out_file.with_suffix(".tmp.parquet")
     buckets_dir = output_dir / f".{record_type.name}_by_agency"
     shutil.rmtree(buckets_dir, ignore_errors=True)
 
     tbl = _qualified(record_type)
+    key = record_type.dedup_key
     col_list = ", ".join(f'"{c}"' for c in record_type.schema)
     con.execute(f"SET partitioned_write_flush_threshold={_BUCKET_FLUSH_ROWS}")
     try:
@@ -397,27 +394,21 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
             return _export_parquet(con, record_type, output_dir)
 
         logger.info("iceberg: writing {} sorted by agency across {} bucket(s)", out_file.name, len(buckets))
-        writer = None
-        try:
+
+        def _bucket_queries():
             for bucket in buckets:
                 glob = _sql_str(str(bucket / "*.parquet"))
-                reader = con.execute(
-                    f"SELECT {col_list} FROM read_parquet('{glob}', hive_partitioning=false) ORDER BY modify_date"
-                ).fetch_record_batch(_MONOLITH_BATCH_ROWS)
-                for batch in reader:
-                    if writer is None:
-                        writer = pq.ParquetWriter(tmp_file, batch.schema, compression="zstd")
-                    writer.write_table(pa.Table.from_batches([batch]), row_group_size=_MONOLITH_BATCH_ROWS)
+                yield con.sql(
+                    f"SELECT {col_list} FROM read_parquet('{glob}', hive_partitioning=false) "
+                    f'ORDER BY modify_date, "{key}"'
+                )
                 shutil.rmtree(bucket)
-        finally:
-            if writer is not None:
-                writer.close()
-        tmp_file.replace(out_file)
+
+        write_queries(_bucket_queries(), out_file, row_group_size=_MONOLITH_GROUP_ROWS, batch_size=_MONOLITH_BATCH_ROWS)
         return out_file
     finally:
         con.execute("RESET partitioned_write_flush_threshold")
         shutil.rmtree(buckets_dir, ignore_errors=True)
-        tmp_file.unlink(missing_ok=True)
 
 
 def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
@@ -436,12 +427,13 @@ def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Pat
     reason. Written atomically via a temp file so a crashed rebuild can't leave a
     half-written index in place.
     """
+    from spicy_regs.parquet_layout import write_query
+
     index_file = output_dir / "comments_index.parquet"
-    tmp_file = index_file.with_suffix(".tmp.parquet")
     output_dir.mkdir(parents=True, exist_ok=True)
-    con.execute(
-        f"""
-        COPY (
+    write_query(
+        con.sql(
+            f"""
             SELECT
                 agency_code,
                 TRIM(docket_id, '"') AS docket_id,
@@ -453,10 +445,10 @@ def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Pat
               AND agency_code IS NOT NULL
               AND docket_id IS NOT NULL
             GROUP BY 1, 2, 3, 4
-        ) TO '{_sql_str(str(tmp_file))}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """
+            """
+        ),
+        index_file,
     )
-    tmp_file.replace(index_file)
     return index_file
 
 

@@ -597,6 +597,14 @@ def test_build_writes_three_tables_and_state(tmp_path, no_r2):
     assert state["cursors"] == {FORUM_STAGE: 0, FORUM_GENERAL_NOTICE: 0, FORUM_PETITION: 0}
     assert state["backfill_complete"] is True
 
+    comments_rg = pq.read_metadata(tmp_path / COMMENTS_OUTPUT).row_group(0)
+    cols = {comments_rg.column(i).path_in_schema: comments_rg.column(i) for i in range(comments_rg.num_columns)}
+    assert all(c.has_offset_index for c in cols.values())
+    for col_name in ("forum_id", "stage_id", "comment_id", "url"):
+        assert cols[col_name].is_stats_set, col_name
+        assert cols[col_name].has_column_index, col_name
+    assert not cols["comment"].is_stats_set
+
 
 def test_build_merges_over_prior_tables_newest_row_wins(tmp_path, no_r2):
     full = {FORUM_STAGE: 0, FORUM_GENERAL_NOTICE: 0, FORUM_PETITION: 0}
