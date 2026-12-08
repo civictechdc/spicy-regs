@@ -13,6 +13,7 @@ filters by agency and slices its own samples/percentiles client-side):
   (``final_date``/``days`` NULL). The UI derives ``days_open`` from
   ``proposed_date`` live and applies its own age-window + tier sampling.
 
+Documents without a docket ID cannot identify a lifecycle and are excluded.
 Bounded to ``proposed_date >= 2010`` (matching the browser floor); otherwise
 date-independent, so it does not need a daily rebuild for correctness.
 """
@@ -52,12 +53,14 @@ def build_rulemaking_lifecycles(output_dir: Path) -> Path:
                    MIN(TRY_CAST(posted_date AS DATE)) AS proposed_date
             FROM read_parquet('{documents_file}')
             WHERE document_type = 'Proposed Rule'
+              AND regexp_matches(docket_id, '[^[:space:]]')
             GROUP BY 1, 2
         ),
         finals AS (
             SELECT docket_id, MIN(TRY_CAST(posted_date AS DATE)) AS final_date
             FROM read_parquet('{documents_file}')
             WHERE document_type = 'Rule'
+              AND regexp_matches(docket_id, '[^[:space:]]')
             GROUP BY 1
         ),
         pairs AS (
