@@ -92,6 +92,71 @@ def test_connect_raises_when_unconfigured(monkeypatch) -> None:
         iceberg._connect()
 
 
+class _GuardProbeCon:
+    """Fake DuckDB connection that records SQL and optionally fails guard SETs."""
+
+    def __init__(self, on_guard: Exception | None = None) -> None:
+        self.on_guard = on_guard
+        self.executed: list[str] = []
+        self.closed = False
+
+    def execute(self, sql: str, *args):
+        self.executed.append(sql)
+        if self.on_guard is not None and sql.startswith("SET ignore_"):
+            raise self.on_guard
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _set_catalog_env(monkeypatch) -> None:
+    monkeypatch.setenv("R2_CATALOG_URI", "https://catalog.cloudflarestorage.com/a/b")
+    monkeypatch.setenv("R2_CATALOG_WAREHOUSE", "w")
+    monkeypatch.setenv("R2_CATALOG_TOKEN", "t")
+
+
+def test_connect_sets_partitioned_write_guards_before_attach(monkeypatch) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon()
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    con = iceberg._connect()
+    assert con is probe
+    assert probe.closed is False
+
+    httpfs_i = probe.executed.index("INSTALL httpfs; LOAD httpfs;")
+    attach_i = next(i for i, sql in enumerate(probe.executed) if sql.startswith("ATTACH "))
+    for setting in iceberg._PARTITIONED_WRITE_GUARDS:
+        assert httpfs_i < probe.executed.index(f"SET {setting} = true;") < attach_i
+
+
+@pytest.mark.parametrize("exc_cls", [duckdb.CatalogException, duckdb.InvalidInputException])
+@pytest.mark.parametrize("message", ["unrecognized configuration parameter", "unknown configuration parameter"])
+def test_connect_tolerates_unsupported_write_guards(monkeypatch, exc_cls, message: str) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon(on_guard=exc_cls(message))
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    iceberg._connect()
+    assert any(sql.startswith("ATTACH ") for sql in probe.executed)
+    assert probe.closed is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [duckdb.CatalogException("boom"), duckdb.InvalidInputException("bad"), duckdb.IOException("disk full")],
+)
+def test_connect_propagates_unexpected_guard_errors_and_closes(monkeypatch, exc: Exception) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon(on_guard=exc)
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    with pytest.raises(type(exc)):
+        iceberg._connect()
+    assert probe.closed is True
+
+
 def test_merge_inserts_then_dedups(tmp_path, local_catalog) -> None:
     con = local_catalog
     iceberg._ensure_table(con, DOCKET)
