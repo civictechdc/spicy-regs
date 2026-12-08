@@ -11,6 +11,7 @@ A genuinely end-to-end run against R2 is covered by the manual
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import duckdb
 import polars as pl
@@ -59,7 +60,7 @@ def local_catalog():
         con.close()
 
 
-def _docket(docket_id: str, agency: str, title: str, modify_date: str) -> dict:
+def _docket(docket_id: str, agency: str, title: str, modify_date: str | None) -> dict:
     row = {col: None for col in DOCKET.schema}
     row.update(docket_id=docket_id, agency_code=agency, title=title, modify_date=modify_date)
     return row
@@ -90,6 +91,61 @@ def test_connect_raises_when_unconfigured(monkeypatch) -> None:
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(RuntimeError, match="R2_CATALOG_URI"):
         iceberg._connect()
+
+
+def _stub_connect(monkeypatch, on_execute=None) -> tuple[SimpleNamespace, list[str], list[bool]]:
+    for var in iceberg._REQUIRED_ENV:
+        monkeypatch.setenv(var, "https://example.invalid")
+    executed: list[str] = []
+    closed: list[bool] = []
+
+    def _exec(sql: str, *args):
+        executed.append(sql)
+        if on_execute is not None:
+            on_execute(sql)
+
+    stub = SimpleNamespace(execute=_exec, close=lambda: closed.append(True))
+    monkeypatch.setattr(duckdb, "connect", lambda: stub)
+    return stub, executed, closed
+
+
+@pytest.mark.parametrize("exc", [duckdb.HTTPException("HTTP 503"), KeyboardInterrupt()])
+def test_connect_closes_connection_on_attach_failure(monkeypatch, exc) -> None:
+    """Failed ATTACH (including BaseException) closes the connection; avro loads before iceberg."""
+
+    def _fail_attach(sql: str) -> None:
+        if sql.startswith("ATTACH "):
+            raise exc
+
+    _, executed, closed = _stub_connect(monkeypatch, _fail_attach)
+
+    with pytest.raises(type(exc)):
+        iceberg._connect()
+
+    assert closed == [True]
+    assert "INSTALL avro; LOAD avro;" in executed
+    assert "INSTALL iceberg; LOAD iceberg;" in executed
+    assert executed.index("INSTALL avro; LOAD avro;") < executed.index("INSTALL iceberg; LOAD iceberg;")
+
+
+@pytest.mark.parametrize("avro_fails", [False, True], ids=["happy_path", "avro_error_fallback"])
+def test_connect_succeeds_and_tolerates_avro_error(monkeypatch, avro_fails: bool) -> None:
+    """_connect returns an open connection on success, even if INSTALL avro fails with duckdb.Error."""
+
+    def _maybe_fail_avro(sql: str) -> None:
+        if avro_fails and sql == "INSTALL avro; LOAD avro;":
+            raise duckdb.IOException("extension unavailable")
+
+    stub, executed, closed = _stub_connect(monkeypatch, _maybe_fail_avro)
+
+    con = iceberg._connect()
+
+    assert con is stub
+    assert closed == []
+    assert "INSTALL avro; LOAD avro;" in executed
+    assert "INSTALL iceberg; LOAD iceberg;" in executed
+    assert executed.index("INSTALL avro; LOAD avro;") < executed.index("INSTALL iceberg; LOAD iceberg;")
+    assert any(sql.startswith("ATTACH ") for sql in executed)
 
 
 def test_merge_inserts_then_dedups(tmp_path, local_catalog) -> None:
@@ -144,38 +200,121 @@ def test_merge_keeps_existing_when_incoming_is_older(tmp_path, local_catalog) ->
     assert title == "Newer"
 
 
-def test_merge_upserts_without_merge_into(tmp_path) -> None:
-    """The R2 Data Catalog (Iceberg) rejects ``MERGE INTO`` — DuckDB raises
-    ``NotImplementedException`` against an iceberg table — so ``_merge`` must
-    express the upsert as ``DELETE`` + ``INSERT`` (the DML the seed loader uses).
+class _SqlProxy:
+    """Record SQL on a DuckDB connection and optionally intercept execute()."""
 
-    The in-memory test catalog is a native DuckDB table that *does* accept
-    ``MERGE INTO`` (which is exactly why the original bug escaped the suite), so
-    this asserts on the emitted SQL rather than the row result. The
-    ``local_catalog`` behavior tests above cover the upsert semantics.
-    """
-    _write_staging(tmp_path / "s", "EPA", [_docket("EPA-1", "EPA", "T", "2025-01-01")])
-    files = iceberg._staging_files(tmp_path / "s", DOCKET)
+    def __init__(self, con, on_execute=None) -> None:
+        self._con = con
+        self._on_execute = on_execute
+        self.executed: list[str] = []
 
-    executed: list[str] = []
+    @property
+    def sql(self) -> str:
+        return " ".join(self.executed).upper()
 
-    class _RecordingCon:
-        def execute(self, sql, *args, **kwargs):
-            executed.append(sql)
-            return self
+    def execute(self, sql: str, *args):
+        self.executed.append(sql)
+        if self._on_execute is not None:
+            return self._on_execute(self._con, sql, args)
+        return self._con.execute(sql, *args)
 
-        def fetchall(self):
-            return []
+    def __getattr__(self, name):
+        return getattr(self._con, name)
 
-        def fetchone(self):
-            return [0]
 
-    iceberg._merge(_RecordingCon(), files, DOCKET)
+def _run_docket_merge(proxy: _SqlProxy, tmp_path: Path, batch_name: str, *rows: dict) -> str:
+    proxy.executed.clear()
+    _write_staging(tmp_path / batch_name, "EPA", list(rows))
+    iceberg._merge(proxy, iceberg._staging_files(tmp_path / batch_name, DOCKET), DOCKET)
+    return proxy.sql
 
-    sql = " ".join(executed).upper()
-    assert "MERGE INTO" not in sql, "Iceberg catalog does not support MERGE INTO"
-    assert "DELETE FROM" in sql
-    assert "INSERT INTO" in sql
+
+def test_merge_uses_merge_into_and_skips_empty_commit(tmp_path, local_catalog) -> None:
+    """``_merge`` upserts via ``MERGE INTO`` (not ``DELETE``) and skips empty commits."""
+    con = local_catalog
+    iceberg._ensure_table(con, DOCKET)
+    tbl = iceberg._qualified(DOCKET)
+    proxy = _SqlProxy(con)
+
+    init_sql = _run_docket_merge(proxy, tmp_path, "initial", _docket("EPA-1", "EPA", "First", "2025-02-01"))
+    assert "MERGE INTO" in init_sql
+    assert "DELETE FROM" not in init_sql
+
+    for batch_name, modify_date in (("same_date", "2025-02-01"), ("stale_date", "2025-01-01")):
+        noop_sql = _run_docket_merge(proxy, tmp_path, batch_name, _docket("EPA-1", "EPA", batch_name, modify_date))
+        assert "MERGE INTO" not in noop_sql
+        assert "BEGIN TRANSACTION" not in noop_sql
+
+    rows = con.execute(f"SELECT docket_id, title, modify_date FROM {tbl}").fetchall()
+    assert rows == [("EPA-1", "First", "2025-02-01")]
+
+
+def test_merge_handles_null_modify_date(tmp_path, local_catalog) -> None:
+    """NULL -> NULL and dated -> NULL are no-ops; NULL -> dated upgrades via ``MERGE INTO``."""
+    con = local_catalog
+    iceberg._ensure_table(con, DOCKET)
+    tbl = iceberg._qualified(DOCKET)
+    proxy = _SqlProxy(con)
+
+    init_sql = _run_docket_merge(proxy, tmp_path, "initial_null", _docket("EPA-N", "EPA", "Initial", None))
+    assert "MERGE INTO" in init_sql
+
+    null_to_null_sql = _run_docket_merge(proxy, tmp_path, "null_to_null", _docket("EPA-N", "EPA", "StillNull", None))
+    assert "MERGE INTO" not in null_to_null_sql
+    assert "BEGIN TRANSACTION" not in null_to_null_sql
+
+    null_to_dated_sql = _run_docket_merge(
+        proxy, tmp_path, "null_to_dated", _docket("EPA-N", "EPA", "Dated", "2025-03-01")
+    )
+    assert "MERGE INTO" in null_to_dated_sql
+
+    dated_to_null_sql = _run_docket_merge(proxy, tmp_path, "dated_to_null", _docket("EPA-N", "EPA", "Regressed", None))
+    assert "MERGE INTO" not in dated_to_null_sql
+    assert "BEGIN TRANSACTION" not in dated_to_null_sql
+
+    rows = con.execute(f"SELECT docket_id, title, modify_date FROM {tbl}").fetchall()
+    assert rows == [("EPA-N", "Dated", "2025-03-01")]
+
+
+def test_merge_handles_preexisting_target_duplicates(tmp_path, local_catalog) -> None:
+    """Legacy duplicate rows aggregate via MAX(modify_date) and do not fan out winners."""
+    con = local_catalog
+    iceberg._ensure_table(con, DOCKET)
+    tbl = iceberg._qualified(DOCKET)
+    con.execute(
+        f"INSERT INTO {tbl} (docket_id, agency_code, title, modify_date) VALUES "
+        "('EPA-1', 'EPA', 'Null', NULL), "
+        "('EPA-1', 'EPA', 'Old', '2025-01-01'), "
+        "('EPA-1', 'EPA', 'New', '2025-03-01');"
+    )
+
+    winner_counts: list[int] = []
+
+    def _record_winners_before_drop(conn, sql: str, args):
+        if sql.lstrip().startswith("DROP TABLE IF EXISTS _winners_dockets"):
+            winner_counts.append(conn.execute("SELECT count(*) FROM _winners_dockets").fetchone()[0])
+        return conn.execute(sql, *args)
+
+    proxy = _SqlProxy(con, _record_winners_before_drop)
+
+    null_sql = _run_docket_merge(proxy, tmp_path, "null_incoming", _docket("EPA-1", "EPA", "null_incoming", None))
+    assert "MERGE INTO" not in null_sql
+
+    stale_sql = _run_docket_merge(
+        proxy, tmp_path, "older_than_max", _docket("EPA-1", "EPA", "older_than_max", "2025-02-01")
+    )
+    assert "MERGE INTO" not in stale_sql
+
+    newer_sql = _run_docket_merge(
+        proxy, tmp_path, "newer_than_max", _docket("EPA-1", "EPA", "newer_than_max", "2025-05-01")
+    )
+    assert "MERGE INTO" in newer_sql
+
+    assert winner_counts == [0, 0, 1]
+    # MERGE INTO ... WHEN MATCHED THEN UPDATE updates all three legacy duplicates in place;
+    # physical duplicate collapse happens out-of-band in dedupe_table().
+    rows = con.execute(f"SELECT title, modify_date FROM {tbl} WHERE docket_id = 'EPA-1'").fetchall()
+    assert rows == [("newer_than_max", "2025-05-01")] * 3
 
 
 def test_export_parquet_matches_published_shape(tmp_path, local_catalog) -> None:
@@ -592,6 +731,69 @@ def test_upsert_comment_text_noop_on_empty(tmp_path, local_catalog) -> None:
     assert con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] == 1
 
 
+def test_upsert_comment_text_uses_merge_into_and_dedups_target(local_catalog) -> None:
+    """``upsert_comment_text`` uses ``MERGE INTO``, projects narrowly, skips unmatched updates, and breaks ties."""
+    con = local_catalog
+    iceberg._ensure_table(con, COMMENT)
+    tbl = iceberg._qualified(COMMENT)
+    proxy = _SqlProxy(con)
+
+    # Seed empty/older duplicate copies first so naive scan order would clobber extracted text or status:
+    # - c1: newer modify_date wins
+    # - c2: equal modify_date -> non-NULL text_content wins
+    # - c3: NULL modify_date -> non-NULL text_content wins
+    # - c4: equal modify_date and both text_content NULL -> non-NULL text_extraction_status wins
+    con.execute(
+        f"INSERT INTO {tbl} (comment_id, agency_code, comment, modify_date, text_content, text_extraction_status) "
+        "VALUES "
+        "('c1', 'EPA', 'body-old', '2025-01-01', NULL, NULL), "
+        "('c1', 'EPA', 'body-new', '2025-03-01', 'newer', 'ok'), "
+        "('c2', 'EPA', 'body-2a', '2025-01-01', NULL, NULL), "
+        "('c2', 'EPA', 'body-2b', '2025-01-01', 'equal', 'ok'), "
+        "('c3', 'EPA', 'body-3a', NULL, NULL, NULL), "
+        "('c3', 'EPA', 'body-3b', NULL, 'null-dt', 'ok'), "
+        "('c4', 'EPA', 'body-4a', '2025-01-01', NULL, NULL), "
+        "('c4', 'EPA', 'body-4b', '2025-01-01', NULL, 'encrypted');"
+    )
+    updates = pl.DataFrame(
+        {
+            "comment_id": ["c1", "c2", "c3", "c4"],
+            "_new_text": [None, None, None, None],
+            "_new_status": ["ok", "error", "error", None],
+        },
+        schema={"comment_id": pl.Utf8, "_new_text": pl.Utf8, "_new_status": pl.Utf8},
+    )
+
+    iceberg.upsert_comment_text(proxy, COMMENT, "EPA", updates)
+
+    assert "MERGE INTO" in proxy.sql
+    assert "DELETE FROM" not in proxy.sql
+    replacement_sql = next(sql for sql in proxy.executed if "TEMP TABLE _uct_replacement" in sql)
+    assert "attachments_json" not in replacement_sql
+    assert '"comment"' not in replacement_sql
+
+    rows = con.execute(f"SELECT comment_id, text_content, text_extraction_status FROM {tbl}").fetchall()
+    # All 8 legacy duplicate copies are updated in place without multiplying rows.
+    assert len(rows) == 8
+    assert set(rows) == {
+        ("c1", "newer", "ok"),
+        ("c2", "equal", "error"),
+        ("c3", "null-dt", "error"),
+        ("c4", None, "encrypted"),
+    }
+    bodies = set(con.execute(f"SELECT comment FROM {tbl} WHERE comment_id = 'c1'").fetchall())
+    assert bodies == {("body-old",), ("body-new",)}
+
+    proxy.executed.clear()
+    unmatched = pl.DataFrame(
+        {"comment_id": ["missing"], "_new_text": ["x"], "_new_status": ["ok"]},
+        schema={"comment_id": pl.Utf8, "_new_text": pl.Utf8, "_new_status": pl.Utf8},
+    )
+    iceberg.upsert_comment_text(proxy, COMMENT, "EPA", unmatched)
+    assert "MERGE INTO" not in proxy.sql
+    assert "BEGIN TRANSACTION" not in proxy.sql
+
+
 def test_dedupe_table_resumes_interrupted_swap(tmp_path, local_catalog) -> None:
     """If a prior run built the deduped sibling but died before the swap finished
     (live table dropped), dedupe_table rebuilds the live table from the sibling
@@ -871,7 +1073,15 @@ class _InsertFails:
         return getattr(self._con, name)
 
 
-def test_merge_interrupted_after_delete_keeps_existing_rows(tmp_path, local_catalog) -> None:
+def _fail_after_merge(con, sql: str, args):
+    """Execute catalog MERGE INTO inside the open transaction, then raise before COMMIT."""
+    res = con.execute(sql, *args)
+    if sql.lstrip().startswith(f"MERGE INTO {iceberg._CATALOG_ALIAS}"):
+        raise KeyboardInterrupt("killed mid-merge")
+    return res
+
+
+def test_merge_interrupted_keeps_existing_rows(tmp_path, local_catalog) -> None:
     con = local_catalog
     iceberg._ensure_table(con, DOCKET)
     staging = tmp_path / "staging"
@@ -880,11 +1090,15 @@ def test_merge_interrupted_after_delete_keeps_existing_rows(tmp_path, local_cata
 
     staging2 = tmp_path / "staging2"
     _write_staging(staging2, "EPA", [_docket("EPA-1", "EPA", "First UPDATED", "2025-02-01")])
+    proxy = _SqlProxy(con, _fail_after_merge)
     with pytest.raises(KeyboardInterrupt):
-        iceberg._merge(_InsertFails(con), iceberg._staging_files(staging2, DOCKET), DOCKET)
+        iceberg._merge(proxy, iceberg._staging_files(staging2, DOCKET), DOCKET)
 
+    assert "ROLLBACK;" in proxy.executed
+    assert "COMMIT;" not in proxy.executed
     rows = con.execute(f"SELECT docket_id, title FROM {iceberg._qualified(DOCKET)}").fetchall()
     assert rows == [("EPA-1", "First")]
+    assert con.execute("SELECT table_name FROM duckdb_tables() WHERE temporary").fetchall() == []
 
 
 def test_seed_replace_agency_interrupted_leaves_agency_intact(tmp_path, local_catalog) -> None:
@@ -915,11 +1129,47 @@ def test_upsert_comment_text_interrupted_keeps_rows(tmp_path, local_catalog) -> 
         {"comment_id": ["c1"], "_new_text": ["filled"], "_new_status": ["ok"]},
         schema={"comment_id": pl.Utf8, "_new_text": pl.Utf8, "_new_status": pl.Utf8},
     )
+    proxy = _SqlProxy(con, _fail_after_merge)
     with pytest.raises(KeyboardInterrupt):
-        iceberg.upsert_comment_text(_InsertFails(con), COMMENT, "EPA", updates)
+        iceberg.upsert_comment_text(proxy, COMMENT, "EPA", updates)
 
+    assert "ROLLBACK;" in proxy.executed
+    assert "COMMIT;" not in proxy.executed
     tbl = iceberg._qualified(COMMENT)
     assert con.execute(f"SELECT comment_id, text_content FROM {tbl}").fetchall() == [("c1", None)]
+    assert con.execute("SELECT table_name FROM duckdb_tables() WHERE temporary").fetchall() == []
+
+
+@pytest.mark.parametrize("operation", ["merge", "upsert_comment_text"])
+def test_cleanup_drop_failure_does_not_mask_http_error(tmp_path, local_catalog, operation: str) -> None:
+    """Cleanup DROP errors in finally: must not mask a retryable HTTPException."""
+    con = local_catalog
+
+    def _fail_merge_and_cleanup(conn, sql: str, args):
+        stripped = sql.lstrip()
+        if stripped.startswith(f"MERGE INTO {iceberg._CATALOG_ALIAS}"):
+            raise duckdb.HTTPException("HTTP Error: Bad Gateway (HTTP code 502)")
+        if stripped == "ROLLBACK;" or stripped.startswith("DROP TABLE IF EXISTS"):
+            raise duckdb.TransactionException("Current transaction is aborted")
+        return conn.execute(sql, *args)
+
+    proxy = _SqlProxy(con, _fail_merge_and_cleanup)
+    if operation == "merge":
+        iceberg._ensure_table(con, DOCKET)
+        with pytest.raises(duckdb.HTTPException, match="502"):
+            _run_docket_merge(proxy, tmp_path, "batch", _docket("EPA-1", "EPA", "First", "2025-01-01"))
+    else:
+        iceberg._ensure_table(con, COMMENT)
+        con.execute(f"INSERT INTO {iceberg._qualified(COMMENT)} (comment_id, agency_code) VALUES ('c1', 'EPA');")
+        updates = pl.DataFrame(
+            {"comment_id": ["c1"], "_new_text": ["x"], "_new_status": ["ok"]},
+            schema={"comment_id": pl.Utf8, "_new_text": pl.Utf8, "_new_status": pl.Utf8},
+        )
+        with pytest.raises(duckdb.HTTPException, match="502"):
+            iceberg.upsert_comment_text(proxy, COMMENT, "EPA", updates)
+
+    drop_attempts = [sql for sql in proxy.executed if sql.startswith("DROP TABLE IF EXISTS")]
+    assert len(drop_attempts) == 2
 
 
 # --- transient catalog errors (R2 5xx) are retried from a fresh connection ---
