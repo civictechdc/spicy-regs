@@ -91,7 +91,10 @@ the maintainers publish.
 - Keep changes focused and scoped to one concern per PR.
 - Follow existing code style and conventions (ruff handles most of this).
 - Add or update tests for any behavior change.
-- Run `uv run pytest`, `uv run ruff check .`, and `uv run ruff format --check .` before pushing (CI enforces all three).
+- Run `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`, and `uv run ty check` before pushing (CI enforces these checks).
+- For schema or data dictionary changes, also run `uv run spicy-regs-dict check`
+  and `uv run spicy-regs-dict generate`. Inspect and commit any generated
+  `docs/tables` changes.
 - Never call `load_dotenv()` at module scope. Importing the package must not
   mutate `os.environ` — that leaks a developer's `.env` into unit tests and
   points them at production R2. Call it in the CLI entry point instead (the
@@ -127,7 +130,6 @@ src/spicy_regs/
 ├── sources/              # Reader and Writer subclasses (S3, R2, parquet, …)
 ├── transforms/           # Transform subclasses + bulk-transform helpers
 ├── pipelines/            # Pipeline subclasses + the `run-pipeline` CLI app
-├── pipeline/             # (alternate pipeline framework — see its README)
 ├── manifest.py           # tracks already-processed keys for incremental runs
 ├── mcp_server.py         # stdio MCP server (`spicy-regs-mcp` script)
 └── vectordb/             # embedding pipeline (optional `embed` extra)
@@ -142,7 +144,7 @@ plugins/                  # Claude Code plugin packaging
 
 The CLI entrypoints are defined in `pyproject.toml` under `[project.scripts]`:
 - `spicy-regs` — main CLI
-- `run-pipeline` / `etl` — pipeline runners
+- `run-pipeline` — regulations pipeline runner
 - `spicy-regs-mcp` — stdio MCP server
 - `embed` — vector embedding (requires the `embed` extra)
 
@@ -205,6 +207,8 @@ not connectors — don't subclass them.
 
 - Describe the problem and the solution.
 - Include a test plan.
+- Mark checks that do not apply as N/A with a reason. Record live integration
+  checks held for maintainer approval as held, not passed.
 - Ensure CI passes before requesting review.
 
 ## Reporting issues
