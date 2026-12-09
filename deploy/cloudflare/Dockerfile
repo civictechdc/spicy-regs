@@ -17,8 +17,8 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Runtime deps only. Pins match mcp-server/requirements.txt (the <2 mcp bound is
-# load-bearing — mcp 2.0 removed mcp.server.fastmcp). uvicorn serves the ASGI app.
+# Runtime deps only, installed here separately from the package's ETL deps.
+# Keep mcp below 2 for mcp.server.fastmcp; uvicorn serves the ASGI app.
 RUN pip install "mcp>=1.27.1,<2" "duckdb>=1.2.0,<2" "uvicorn[standard]>=0.30"
 
 # Install the package code without its declared (ETL) dependencies. mcp_server
