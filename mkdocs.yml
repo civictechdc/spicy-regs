@@ -49,6 +49,7 @@ nav:
       - docket_daily_comment_volume: tables/docket_daily_comment_volume.md
       - rulemaking_lifecycles: tables/rulemaking_lifecycles.md
       - fr_docket_links: tables/fr_docket_links.md
+      - docket_rins: tables/docket_rins.md
       - discovery_signals: tables/discovery_signals.md
       - cfr_sections: tables/cfr_sections.md
       - congress_bills: tables/congress_bills.md

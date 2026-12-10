@@ -23,7 +23,7 @@ tables:
       docket_type: "Docket category, typically `Rulemaking` or `Nonrulemaking`."
       modify_date: "Timestamp the docket was last modified on regulations.gov (ISO 8601 string)."
       abstract: "Agency-written summary of the docket (regulations.gov `dkAbstract`). Often null."
-      rin: "Regulation Identifier Number as reported by regulations.gov. Rarely populated: null, empty, or `Not Assigned` on more than 99% of dockets, and where set it holds a single RIN, often not the most recent one, even though a long-running docket can span several. Not a usable RIN join key; to link a RIN to a docket, use `fr_docket_links` (it carries both `regulation_id_numbers_json` and `docket_id`)."
+      rin: "Regulation Identifier Number as reported by regulations.gov. Rarely populated: null, empty, or `Not Assigned` on more than 99% of dockets, and where set it holds a single RIN, often not the most recent one, even though a long-running docket can span several. Not a usable RIN join key; to link a RIN to a docket, use `docket_rins`, the purpose-built (docket_id, rin) link table derived from the Federal Register."
 
   documents:
     summary: >-
@@ -201,6 +201,22 @@ tables:
       html_url: "federalregister.gov HTML permalink."
       pdf_url: "Federal Register PDF URL."
       executive_order_number: "Executive order number, for presidential documents."
+
+  docket_rins:
+    summary: >-
+      The docket ↔ RIN link table: each `federal_register` row's `docket_ids_json`
+      and `regulation_id_numbers_json` arrays exploded together to the many-to-many
+      `(docket_id, rin)` edge, with the FR publication that asserts it. This is the
+      usable way to join a RIN to a regulations.gov docket, since `dockets.rin` is
+      single-valued and ~99.9% empty — a long-running docket accumulates a RIN per
+      rulemaking action, and only this table captures all of them. Sorted by
+      `docket_id` so `WHERE docket_id = ?` prunes row groups. Built by
+      `build_docket_rins`.
+    columns:
+      docket_id: "One docket ID from the FR document's `docket_ids_json` array."
+      rin: "One Regulation Identifier Number from the same FR document's `regulation_id_numbers_json` array. Joins to `unified_agenda.rin`, `oira_reviews.rin`, and `cfr_sections`."
+      document_number: "Federal Register document number asserting this (docket, rin) edge (joins `federal_register.document_number`)."
+      publication_date: "Date that FR document published, so an edge is traceable to a point in the docket's timeline."
 
   discovery_signals:
     summary: >-
