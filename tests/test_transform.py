@@ -9,6 +9,7 @@ import pytest
 
 from spicy_regs.transforms import (
     build_agency_rollups,
+    build_docket_rins,
     build_feed_summary,
     merge_staging_files,
     partition_comments,
@@ -923,6 +924,99 @@ class TestDocumentAttachmentColumns:
         assert old_row["fr_doc_num"] is None
         new_row = merged.filter(pl.col("document_id") == "ACF-2025-0038-0001").row(0, named=True)
         assert new_row["fr_doc_num"] == "2025-13790"
+
+
+class TestBuildDocketRins:
+    """build_docket_rins explodes FR docket_ids × regulation_id_numbers into the
+    many-to-many (docket_id, rin) edge that dockets.rin (single-valued, 99.9%
+    empty) cannot express. See issue #170."""
+
+    FR_SCHEMA = {
+        "document_number": pl.Utf8,
+        "publication_date": pl.Utf8,
+        "docket_ids_json": pl.Utf8,
+        "regulation_id_numbers_json": pl.Utf8,
+    }
+
+    def _write_fr(self, output_dir: Path, rows: list[dict]) -> None:
+        write_parquet_from_dicts(output_dir / "federal_register.parquet", rows, self.FR_SCHEMA)
+
+    def test_cross_product_of_dockets_and_rins(self, tmp_output):
+        # one doc, 2 dockets × 2 rins -> 4 edges
+        self._write_fr(
+            tmp_output,
+            [
+                {
+                    "document_number": "2024-0001",
+                    "publication_date": "2024-01-01",
+                    "docket_ids_json": json.dumps(["EPA-A", "EPA-B"]),
+                    "regulation_id_numbers_json": json.dumps(["2040-AF14", "2040-AF76"]),
+                }
+            ],
+        )
+        out = pl.read_parquet(build_docket_rins(tmp_output))
+        assert out.columns == ["docket_id", "rin", "document_number", "publication_date"]
+        edges = set(zip(out["docket_id"].to_list(), out["rin"].to_list()))
+        assert edges == {
+            ("EPA-A", "2040-AF14"),
+            ("EPA-A", "2040-AF76"),
+            ("EPA-B", "2040-AF14"),
+            ("EPA-B", "2040-AF76"),
+        }
+
+    def test_recovers_multiple_rins_per_docket_across_documents(self, tmp_output):
+        # the issue's EPA-HQ-OW-2009-0819 case: one docket, many RINs over time
+        self._write_fr(
+            tmp_output,
+            [
+                {
+                    "document_number": f"doc-{i}",
+                    "publication_date": f"20{13 + i}-01-01",
+                    "docket_ids_json": json.dumps(["EPA-HQ-OW-2009-0819"]),
+                    "regulation_id_numbers_json": json.dumps([rin]),
+                }
+                for i, rin in enumerate(["2040-AF14", "2040-AF76", "2040-AF77"])
+            ],
+        )
+        out = pl.read_parquet(build_docket_rins(tmp_output))
+        rins = set(out.filter(pl.col("docket_id") == "EPA-HQ-OW-2009-0819")["rin"].to_list())
+        assert rins == {"2040-AF14", "2040-AF76", "2040-AF77"}
+
+    def test_skips_null_empty_and_blank_elements(self, tmp_output):
+        self._write_fr(
+            tmp_output,
+            [
+                {  # no RINs -> no edge
+                    "document_number": "a",
+                    "publication_date": "2024-01-01",
+                    "docket_ids_json": json.dumps(["EPA-A"]),
+                    "regulation_id_numbers_json": None,
+                },
+                {  # blank docket element dropped, real one kept
+                    "document_number": "b",
+                    "publication_date": "2024-01-01",
+                    "docket_ids_json": json.dumps(["", "EPA-B"]),
+                    "regulation_id_numbers_json": json.dumps(["2040-AF14"]),
+                },
+            ],
+        )
+        out = pl.read_parquet(build_docket_rins(tmp_output))
+        assert set(zip(out["docket_id"].to_list(), out["rin"].to_list())) == {("EPA-B", "2040-AF14")}
+
+    def test_sorted_by_docket_id(self, tmp_output):
+        self._write_fr(
+            tmp_output,
+            [
+                {
+                    "document_number": "a",
+                    "publication_date": "2024-01-01",
+                    "docket_ids_json": json.dumps(["ZZZ-1", "AAA-1"]),
+                    "regulation_id_numbers_json": json.dumps(["2040-AF14"]),
+                }
+            ],
+        )
+        out = pl.read_parquet(build_docket_rins(tmp_output))
+        assert out["docket_id"].to_list() == sorted(out["docket_id"].to_list())
 
 
 def test_partition_sort_memory_limit_stays_under_runner_ram(monkeypatch) -> None:
