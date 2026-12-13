@@ -8,7 +8,7 @@ then count queries look current while ``SELECT ... FROM comments`` returns nothi
 for recent dockets. That exact gap (OMB-2026-0034 showed ~39k June-2026 comments
 in the index but zero rows in ``comments``) is what this check catches.
 
-It runs two checks, each of which can independently flag:
+It runs three checks, each of which can independently flag:
 
 1. Freshness — per ``agency_code``, the latest ``(year, month)`` in
    ``comments_index`` vs the latest ``posted_date`` month actually materialized in
@@ -17,6 +17,13 @@ It runs two checks, each of which can independently flag:
    in the ``comments`` surface; flags agencies carrying duplicate rows (which
    inflate counts and repeat comments — the one-time seed did this for agencies it
    loaded more than once, and the freshness check alone can't see it).
+3. Mirror age — the public ``comments.parquet`` object's ``Last-Modified`` vs now;
+   flags when the mirror is older than a threshold (default 48h). The index-vs-rows
+   freshness check (1) is *relative*: when the "Publish comments mirror" job stops
+   (e.g. a runner lost communication, #263), the index and the rows freeze together
+   so they stay mutually consistent and (1) passes green on days-old data. This
+   absolute-age guard catches that regardless of why the publish stalled. The
+   object is rewritten every publish, so its age tracks the job, not comment volume.
 
 Both run against whatever the MCP server is configured to read: the R2 Data
 Catalog (Iceberg) when ``R2_CATALOG_*`` is set, otherwise the public monolithic
@@ -34,9 +41,18 @@ otherwise.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+import httpx
 
 from spicy_regs import mcp_server
+
+# One missed daily publish is tolerated before paging; two is a stall. Override
+# with COMMENTS_MIRROR_MAX_AGE_HOURS or --max-age-hours.
+DEFAULT_MIRROR_MAX_AGE_HOURS = 48.0
 
 # Per-agency: index's latest (year, month) as YYYYMM vs the latest posted_date
 # month actually present in the comments rows. A frugal aggregation — MAX is
@@ -137,10 +153,61 @@ def _check_duplicates(con, rows_where: str, limit: int) -> bool:
     return True
 
 
+def evaluate_mirror_age(last_modified: str | None, now: datetime, max_age_hours: float) -> str | None:
+    """Return a failure message if the published mirror is missing a Last-Modified
+    or is older than ``max_age_hours``; else None. Pure (no I/O) so it is tested
+    without a network, like the ``evaluate_*`` helpers in check_rollup_freshness."""
+    if not last_modified:
+        return "comments.parquet served no Last-Modified header; cannot confirm the publish ran"
+    try:
+        published = parsedate_to_datetime(last_modified)
+    except (TypeError, ValueError):
+        return f"comments.parquet Last-Modified is unparseable: {last_modified!r}"
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    age_hours = (now - published).total_seconds() / 3600
+    if age_hours > max_age_hours:
+        return (
+            f"comments.parquet is {age_hours:.1f}h old (published {published.isoformat()}, "
+            f"threshold {max_age_hours:.0f}h) — the Publish comments mirror job may have stopped"
+        )
+    return None
+
+
+def _check_mirror_age(max_age_hours: float) -> bool:
+    """HEAD the public comments.parquet and flag if it is too old. Returns True if flagged.
+
+    A transient HEAD failure (R2 blip) is warned, not flagged, so a network blip
+    does not page; only a mirror that is confirmed served-but-stale fails the job.
+    """
+    url = f"{mcp_server.R2_BASE_URL}/comments.parquet"
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            response = client.head(url)
+            response.raise_for_status()
+            last_modified = response.headers.get("last-modified")
+    except httpx.HTTPError as exc:
+        print(f"WARN (mirror age): HEAD {url} failed ({type(exc).__name__}); not flagging a transient error.")
+        return False
+
+    failure = evaluate_mirror_age(last_modified, datetime.now(timezone.utc), max_age_hours)
+    if failure:
+        print(f"STALE (mirror age): {failure}")
+        return True
+    print(f"OK (mirror age): comments.parquet published within {max_age_hours:.0f}h (Last-Modified {last_modified}).")
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agency", help="Restrict the check to a single agency_code")
     parser.add_argument("--limit", type=int, default=100, help="Max flagged agencies to print (default 100)")
+    parser.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=float(os.environ.get("COMMENTS_MIRROR_MAX_AGE_HOURS", DEFAULT_MIRROR_MAX_AGE_HOURS)),
+        help="Flag when the public comments.parquet is older than this (default 48).",
+    )
     args = parser.parse_args()
 
     if args.agency:
@@ -160,7 +227,11 @@ def main() -> int:
     finally:
         con.close()
 
-    return 1 if (stale or duplicated) else 0
+    # Mirror age is a global property of the published object, so skip it for a
+    # scoped --agency debug run and only gate the full scheduled check on it.
+    aged = _check_mirror_age(args.max_age_hours) if not args.agency else False
+
+    return 1 if (stale or duplicated or aged) else 0
 
 
 if __name__ == "__main__":

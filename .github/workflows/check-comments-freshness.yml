@@ -9,7 +9,9 @@ name: Check comments freshness
 # visible instead of silent.
 #
 # scripts/check_comments_freshness.py exits 1 when any agency's rows lag the
-# index, so a drift turns this job red (and notifies watchers). It reads whatever
+# index, carry duplicate comment_ids, or when the public comments.parquet mirror
+# is older than ~48h (a stalled "Publish comments mirror" job, #263), so a drift
+# or a stall turns this job red (and notifies watchers). It reads whatever
 # the MCP server is configured to read: the R2 Data Catalog (Iceberg) when the
 # R2_CATALOG_* secrets are set, otherwise the public monolithic comments.parquet
 # — i.e. it validates the actual surface users query.
