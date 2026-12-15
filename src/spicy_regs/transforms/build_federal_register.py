@@ -4,16 +4,10 @@ Produces the exact 22 all-VARCHAR columns the existing consumers expect (the
 ``fr-docket-links`` rollup and the UI's ``normalizeFRRow``), so bringing FR
 ingestion in-repo is a drop-in replacement for the former external path.
 
-Incremental by design. A full re-fetch of the ~793K-document archive every run
-would be wasteful *and* would trip the R2 catastrophic-shrink guard on any short
-run. Instead we:
-
-1. Best-effort download the prior ``federal_register.parquet`` from R2.
-2. Fetch only documents published since its max ``publication_date`` (minus a
-   short overlap to catch late-posted / corrected documents).
-3. Dedup the union on ``document_number``, preferring the freshly fetched row.
-
-With no prior table (first run) step 2 becomes a full backfill from the FR epoch.
+A normal refresh revisits a short overlap. An explicit closed date range
+repairs history without fetching newer years. Both replace only the same
+(document_number, publication_date) in the prior release. The same number
+can appear in more than one issue.
 
 ``modify_date`` is not exposed by the REST API; freshly fetched rows carry NULL
 for it while the merge preserves whatever the prior table already had. No current
@@ -25,6 +19,7 @@ from __future__ import annotations
 import json
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -105,89 +100,73 @@ def _shape(doc: dict) -> dict:
     }
 
 
-def _prior_max_publication_date(prior_file: Path) -> date | None:
-    """Largest ``publication_date`` in the prior table, or None if empty/absent."""
-    if not prior_file.exists():
-        return None
+def build_federal_register(output_dir: Path, *, since: date | None = None, until: date | None = None) -> Path:
+    """Merge an inclusive window with the public table. Never publish a slice by itself."""
     import duckdb
 
-    row = duckdb.sql(f"SELECT max(publication_date) FROM read_parquet('{prior_file}')").fetchone()
-    if not row or row[0] is None:
-        return None
-    try:
-        return date.fromisoformat(str(row[0])[:10])
-    except ValueError:
-        return None
-
-
-def build_federal_register(output_dir: Path, *, since: date | None = None) -> Path:
-    """Build ``federal_register.parquet`` (incremental merge with the prior table)."""
-    import duckdb
+    if until is not None and (since is None or since < FR_EPOCH or since > until or until > date.today()):
+        raise ValueError("Expected 1994-01-01 <= FR_SINCE <= FR_UNTIL <= today")
 
     out_file = output_dir / OUTPUT
-    prior_file = output_dir / "_fr_prior.parquet"
+    with TemporaryDirectory(dir=output_dir) as scratch, duckdb.connect() as con:
+        work = Path(scratch)
+        prior, fresh, candidate = work / "prior.parquet", work / "fresh.parquet", work / OUTPUT
+        con.execute("SET memory_limit='4GB'")
+        con.execute("SET preserve_insertion_order=false")
+        con.execute("SET threads=2")
+        con.execute("SET temp_directory = ?", [str(work / "spill")])
+        have_prior = r2.download(OUTPUT, prior)
+        if not have_prior and (until is not None or (since is not None and since > FR_EPOCH)):
+            raise RuntimeError("A bounded Federal Register repair requires the existing public table")
 
-    # 1. Pull the prior table (best effort — absence just means full backfill).
-    have_prior = prior_file.exists() or r2.download(OUTPUT, prior_file)
-    if have_prior:
-        logger.info("FR: merging against prior table {}", prior_file)
-    else:
-        logger.info("FR: no prior table found — full backfill from {}", FR_EPOCH)
+        if have_prior:
+            con.read_parquet(str(prior)).create_view("held")
+            # Check only the identity columns. A malformed prior must not silently
+            # trigger a full download or make the anti-join retain ambiguous rows.
+            summary = con.execute("""
+                SELECT max(publication_date),
+                       count(*) FILTER (WHERE nullif(trim(document_number), '') IS NULL
+                           OR publication_date IS NULL
+                           OR try_cast(publication_date AS DATE) IS NULL
+                           OR cast(try_cast(publication_date AS DATE) AS VARCHAR) <> publication_date),
+                       count(*) - count(DISTINCT (document_number, publication_date))
+                FROM held
+            """).fetchone()
+            assert summary is not None
+            latest, invalid, duplicates = summary
+            if not latest or invalid or duplicates:
+                raise ValueError("Empty, invalid or repeated Federal Register keys in prior table")
+            if since is None:
+                since = max(FR_EPOCH, date.fromisoformat(latest) - timedelta(days=OVERLAP_DAYS))
 
-    # 2. Decide the fetch window start.
-    if since is None:
-        prior_max = _prior_max_publication_date(prior_file) if have_prior else None
-        since = (prior_max - timedelta(days=OVERLAP_DAYS)) if prior_max else FR_EPOCH
-    logger.info("FR: fetching documents published since {}", since)
+        reader = FederalRegisterReader(since=since or FR_EPOCH, until=until)
+        batch = []
+        with pq.ParquetWriter(fresh, _SCHEMA, compression="zstd") as writer:
+            for doc in reader.iter_records():
+                batch.append(_shape(doc))
+                if len(batch) == 2_000:
+                    writer.write_table(pa.Table.from_pylist(batch, schema=_SCHEMA))
+                    batch.clear()
+            if batch:
+                writer.write_table(pa.Table.from_pylist(batch, schema=_SCHEMA))
+        if not pq.ParquetFile(fresh).metadata.num_rows and (not have_prior or until is not None):
+            raise ValueError("Federal Register import returned no records")
 
-    # 3. Fetch + shape into a "new rows" parquet.
-    reader = FederalRegisterReader(since=since)
-    rows = [_shape(doc) for doc in reader.iter_records()]
-    new_file = output_dir / "_fr_new.parquet"
-    table = pa.Table.from_pylist(rows, schema=_SCHEMA) if rows else _SCHEMA.empty_table()
-    pq.write_table(table, new_file, compression="zstd")
-    logger.info("FR: fetched {:,} documents this run", len(rows))
-
-    # 4. Merge prior + new, dedup on document_number preferring the new row.
-    spill_dir = output_dir / ".duckdb_tmp"
-    spill_dir.mkdir(exist_ok=True)
-    con = duckdb.connect()
-    con.execute("SET memory_limit='4GB'")
-    con.execute("SET preserve_insertion_order=false")
-    con.execute("SET threads=2")
-    con.execute(f"SET temp_directory='{spill_dir}'")
-
-    cols = ", ".join(COLUMNS)
-    if have_prior:
-        union = (
-            f"SELECT {cols}, 0 AS _src FROM read_parquet('{prior_file}') "
-            f"UNION ALL BY NAME "
-            f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
+        # Nonoverlapping windows guarantee unique fresh keys. Keep the hash
+        # table narrow instead of ranking every column of the historical file.
+        con.read_parquet(str(fresh)).create_view("fresh")
+        cols = ", ".join(COLUMNS)
+        merged = f"SELECT {cols} FROM fresh"
+        if have_prior:
+            # The REST API cannot refresh modify_date. Only read the old
+            # identity and timestamp columns for this side of the join.
+            merged = f"""SELECT f.* REPLACE (h.modify_date AS modify_date)
+                           FROM fresh f LEFT JOIN held h USING (document_number, publication_date)
+                           UNION ALL SELECT {cols} FROM held
+                           ANTI JOIN fresh USING (document_number, publication_date)"""
+        con.sql(f"{merged} ORDER BY publication_date DESC, document_number").write_parquet(
+            str(candidate), compression="zstd", row_group_size=50_000
         )
-    else:
-        union = f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
-
-    con.execute(
-        f"""
-        COPY (
-            SELECT {cols} FROM (
-                SELECT {cols}, ROW_NUMBER() OVER (
-                    PARTITION BY document_number ORDER BY _src DESC
-                ) AS _rn
-                FROM ({union})
-                WHERE document_number IS NOT NULL
-            )
-            WHERE _rn = 1
-            ORDER BY publication_date DESC, document_number
-        ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
-        """
-    )
-    con.close()
-
-    # Housekeeping: drop scratch files so they aren't mistaken for outputs.
-    for scratch in (prior_file, new_file):
-        scratch.unlink(missing_ok=True)
-
-    total = pq.ParquetFile(out_file).metadata.num_rows
-    logger.info("Federal Register: {:,} rows", total)
+        logger.info("Federal Register: {:,} rows", pq.ParquetFile(candidate).metadata.num_rows)
+        candidate.replace(out_file)
     return out_file

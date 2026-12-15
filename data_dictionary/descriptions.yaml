@@ -186,7 +186,7 @@ tables:
       populated on only ~1% of rules. Built by `build_fr_docket_links`.
     columns:
       docket_id: "One docket ID extracted from the FR document's `docket_ids_json` array."
-      document_number: "Federal Register document number (joins `federal_register.document_number`)."
+      document_number: "Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`."
       title: "FR document title."
       abstract: "FR document abstract."
       document_type: "FR type: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`."
@@ -357,7 +357,7 @@ tables:
       (RIN) and `cfr_references_json` are the join keys to the Unified Agenda and
       the CFR. All columns are stored as VARCHAR; array-valued fields are JSON.
     columns:
-      document_number: "FR document number (e.g. `2017-07442`). Primary key / dedup key."
+      document_number: "FR document number (e.g. `2017-07442`). The key combines this number with `publication_date` because a number may occur in more than one issue."
       title: "Document title."
       abstract: "Agency-written abstract of the document. Often null."
       document_type: "FR category: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`."
@@ -393,7 +393,7 @@ tables:
       `WHERE jurisdiction = ?` prunes row groups. Built by
       `build_state_program_approvals`.
     columns:
-      document_number: "Federal Register document number (joins `federal_register.document_number`)."
+      document_number: "Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`."
       publication_date: "Date the document published in the Federal Register (YYYY-MM-DD)."
       document_type: "`Rule` or `Proposed Rule`."
       title: "FR document title."

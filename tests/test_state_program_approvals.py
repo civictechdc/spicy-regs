@@ -214,7 +214,7 @@ def _row(doc: str, state: str, url: str | None = None) -> dict:
 
 def test_attach_citations_reuses_prior_and_fetches_each_body_once():
     rows = [_row("A", "VA"), _row("B", "VA"), _row("B", "MD"), _row("C", "TX")]
-    prior = {("A", "VA"): ('["9VAC5-1-1"]', "2020-01-01")}
+    prior = {("A", "2026-01-01", "VA"): ('["9VAC5-1-1"]', "2020-01-01")}
     calls: list[str] = []
 
     def fetch(url: str) -> str:
@@ -366,6 +366,7 @@ def test_prior_with_other_parser_version_is_ignored(tmp_path):
     prior = tmp_path / "prior.parquet"
     row = {c: None for c in bspa.COLUMNS} | {
         "document_number": "X",
+        "publication_date": "2026-01-01",
         "jurisdiction": "VA",
         "state_citations_json": "[]",
     }
@@ -376,4 +377,11 @@ def test_prior_with_other_parser_version_is_ignored(tmp_path):
         table.replace_schema_metadata({b"spicy_regs.citation_parser_version": str(PARSER_VERSION).encode()}),
         prior,
     )
-    assert bspa.load_prior_citations(prior) == {("X", "VA"): ("[]", None)}
+    assert bspa.load_prior_citations(prior) == {("X", "2026-01-01", "VA"): ("[]", None)}
+
+
+def test_citation_cache_does_not_cross_issue_dates():
+    row = _row("A", "VA")
+    cached = {("A", "2025-01-01", "VA"): ("[]", None)}
+    assert bspa.attach_citations([row], cached, lambda _: _VA_BODY, pause_s=0) == (1, 0)
+    assert row["state_citations_json"] == '["9VAC5-10-20"]'

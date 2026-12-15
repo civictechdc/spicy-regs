@@ -9,7 +9,7 @@ One row per Federal Register document, ingested from the federalregister.gov RES
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `document_number` | `VARCHAR` | FR document number (e.g. `2017-07442`). Primary key / dedup key. |
+| `document_number` | `VARCHAR` | FR document number (e.g. `2017-07442`). The key combines this number with `publication_date` because a number may occur in more than one issue. |
 | `title` | `VARCHAR` | Document title. |
 | `abstract` | `VARCHAR` | Agency-written abstract of the document. Often null. |
 | `document_type` | `VARCHAR` | FR category: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`. |

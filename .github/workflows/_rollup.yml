@@ -38,6 +38,14 @@ on:
         required: false
         default: ''
         type: string
+      fr_since:
+        description: 'First Federal Register publication date to repair'
+        type: string
+        default: ''
+      fr_until:
+        description: 'Last Federal Register publication date to repair'
+        type: string
+        default: ''
       fcc_since:
         description: 'Optional FCC ECFS backfill start date (YYYY-MM-DD)'
         required: false
@@ -96,6 +104,8 @@ jobs:
           LDA_UNTIL: ${{ inputs.lda_until }}
           CONGRESS_SINCE: ${{ inputs.congress_since }}
           CONGRESS_UNTIL: ${{ inputs.congress_until }}
+          FR_SINCE: ${{ inputs.fr_since }}
+          FR_UNTIL: ${{ inputs.fr_until }}
           FCC_SINCE: ${{ inputs.fcc_since }}
           FCC_PROCEEDINGS: ${{ inputs.fcc_proceedings }}
           # Required by the court_dockets rollup: CourtListener stopped serving

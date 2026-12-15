@@ -10,7 +10,7 @@ The Federal Register ↔ docket bridge: each `federal_register` row's `docket_id
 | Column | Type | Description |
 | --- | --- | --- |
 | `docket_id` | `VARCHAR` | One docket ID extracted from the FR document's `docket_ids_json` array. |
-| `document_number` | `VARCHAR` | Federal Register document number (joins `federal_register.document_number`). |
+| `document_number` | `VARCHAR` | Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`. |
 | `title` | `VARCHAR` | FR document title. |
 | `abstract` | `VARCHAR` | FR document abstract. |
 | `document_type` | `VARCHAR` | FR type: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`. |

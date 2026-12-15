@@ -973,3 +973,29 @@ def test_freshness_partial_failure(monkeypatch):
     assert "watermark_error" in str(result)
     assert "artifact_error" in str(result)
     assert "coverage_complete_through" in str(result)
+
+
+def test_get_rule_text_requires_publication_date_for_reused_number():
+    con = _rule_fixture_connection()
+    con.execute("""INSERT INTO federal_register SELECT * REPLACE ('2026-09-03' AS publication_date)
+        FROM federal_register WHERE document_number='2026-18481'""")
+    calls = []
+    result = mcp_server._get_rule_text(con, "2026-18481", "", 0, 8000, _fixture_fetch(calls))
+    assert result["publication_dates"] == ["2026-09-03", "2026-09-10"]
+    assert not calls
+    result = mcp_server._get_rule_text(
+        con, "2026-18481", "", 0, 8000, _fixture_fetch(calls), publication_date="2026-09-10"
+    )
+    assert result["publication_date"] == "2026-09-10"
+    assert calls == [("2026-18481", "2026-09-10")]
+
+
+@pytest.mark.parametrize("number", ["00-111", "C1-2010-24721", "C3-27137", "E4-359"])
+def test_legacy_rule_numbers_are_preserved_in_direct_and_docket_lookups(number):
+    con = _rule_fixture_connection()
+    con.execute("UPDATE federal_register SET document_number=? WHERE document_number='2026-18481'", [number])
+    con.execute("UPDATE documents SET fr_doc_num=? WHERE fr_doc_num='2026-18481'", [f"FR Doc. {number} Filed"])
+    calls = []
+    for ref in (number, "USBC-2026-0628-0001"):
+        mcp_server._get_rule_text(con, ref, "", 0, 8000, _fixture_fetch(calls), publication_date="2026-09-10")
+    assert calls == [(number, "2026-09-10")] * 2

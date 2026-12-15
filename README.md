@@ -207,6 +207,26 @@ Useful flags (`uv run run-pipeline --help` for the full list):
 | `--chunk-size 50000` | Bounded-memory comment ingest for very large agencies |
 | `--no-enrich-text` | Skip filling comment `text_content` from Mirrulations' pre-extracted attachment text |
 
+### Repair a Federal Register date range
+
+The daily job revisits the last seven days relative to the published table. To recover
+older issues, open **Rollup — federal_register**, set both inclusive dates, and start
+with **Skip R2 upload** checked. For the 1994–1999 gap, use `1994-01-01` through
+`1999-12-31`. A smaller range can be retried independently. Leave both dates empty
+to run the normal refresh. To rehearse locally with the public table as the prior,
+set `R2_PUBLIC_URL` and run
+
+```sh
+FR_SINCE=1994-01-01 FR_UNTIL=1999-12-31 uv run run-rollup-federal-register --skip-upload
+```
+
+A repair needs the prior publication. It updates matching pairs of document number
+and publication date and keeps other rows. Check issue dates and counts against
+the source before publishing. An empty repair, incomplete day or failed page stops
+the build. Retry that range after the source recovers. Following publication,
+refresh the docket links and state program approvals from the new table.
+Join on both `document_number` and `publication_date` when linking records.
+
 ### Rollups
 
 Rollups are decoupled from the main ETL — each is its own console script and its
