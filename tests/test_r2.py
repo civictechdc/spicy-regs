@@ -34,20 +34,64 @@ def test_upload_dataset_uploads_existing_files(tmp_path: Path, monkeypatch: pyte
     }
 
 
-def test_upload_comment_partitions_uploads_changed_and_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """upload_comment_partitions publishes each changed partition and the index."""
-    changed = tmp_path / "comments" / "agency_code=EPA" / "part-0.parquet"
-    changed.parent.mkdir(parents=True)
-    changed.write_bytes(b"c")
-    (tmp_path / "comments_index.parquet").write_bytes(b"i")
+def test_comments_mirror_preserves_baseline_on_partial_upload_and_tags_retry(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
 
-    uploaded: list[tuple[Path, str | None]] = []
-    monkeypatch.setattr(r2, "upload_file", lambda p, remote_key=None: uploaded.append((p, remote_key)))
+    flat = tmp_path / "comments.parquet"
+    part = tmp_path / "comments" / "agency" / "agency_code=EPA" / "part-0.parquet"
+    index = tmp_path / "comments_index.parquet"
+    part.parent.mkdir(parents=True)
+    for path in [flat, part, index]:
+        path.write_bytes(b"data")
+        with pytest.raises(ValueError, match="together"):
+            r2.upload_file(path, path.relative_to(tmp_path).as_posix())
+    monkeypatch.delenv("R2_ACCESS_KEY_ID", raising=False)
+    with pytest.raises(RuntimeError, match="credentials"):
+        r2.upload_comments_mirror(tmp_path, [part])
 
-    r2.upload_comment_partitions(tmp_path, [changed])
+    _upload_env(monkeypatch)
+    monkeypatch.setenv("R2_ENDPOINT", "https://example.org")
+    monkeypatch.setattr(r2, "_get_remote_size", lambda *args: None)
+    monkeypatch.setattr(r2, "purge_urls", lambda *args: None)
+    client = Mock()
+    monkeypatch.setattr(r2, "get_r2_client", lambda: client)
+    pq.write_table(pa.table({"row_count": [2]}), index)
+    client.head_object.side_effect = lambda **kw: {
+        "ETag": "etag-" + kw["Key"],
+        "ContentLength": 4,
+        "Metadata": client.upload_file.call_args.kwargs["ExtraArgs"]["Metadata"],
+    }
+    client.upload_file.side_effect = [None, OSError("interrupted")]
+    with pytest.raises(OSError, match="interrupted"):
+        r2.upload_comments_mirror(tmp_path, [part])
+    assert client.upload_file.call_count == 2
+    assert all(call.args[2] != index.name for call in client.upload_file.call_args_list)
 
-    assert (changed, str(changed.relative_to(tmp_path))) in uploaded
-    assert (tmp_path / "comments_index.parquet", "comments_index.parquet") in uploaded
+    client.reset_mock()
+    published = {}
+
+    def capture(local, bucket, key, **kwargs):
+        if key == index.name:
+            table = pq.ParquetFile(local).read()
+            assert table.to_pylist() == [{"row_count": 2}]
+            published.update(json.loads(table.schema.metadata[r2.COMMENTS_ETAGS]))
+
+    client.upload_file.side_effect = capture
+    r2.upload_comments_mirror(tmp_path, [part])
+    calls = client.upload_file.call_args_list
+    assert [c.args[2] for c in calls] == [flat.name, part.relative_to(tmp_path).as_posix(), index.name]
+    assert published == {key: "etag-" + key for key in (flat.name, part.relative_to(tmp_path).as_posix())}
+
+    # A different writer replaced an object with another of the same size.
+    client.reset_mock()
+    client.head_object.side_effect = None
+    client.head_object.return_value = {"ETag": "other", "ContentLength": 4, "Metadata": {"comments-release": "other"}}
+    with pytest.raises(RuntimeError, match="Cannot verify"):
+        r2.upload_comments_mirror(tmp_path, [part])
+    assert client.upload_file.call_count == 1
 
 
 def _upload_env(monkeypatch: pytest.MonkeyPatch) -> None:

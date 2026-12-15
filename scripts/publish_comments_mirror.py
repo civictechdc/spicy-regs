@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
 """Publish the public comments read-mirror from the Iceberg catalog.
 
-The browser UI reads comments as public Parquet on R2 (it can't reach the
-credentialed R2 Data Catalog). Once the ETL routes comments through Iceberg it
-writes rows into the catalog and only republishes the small
-``comments_index.parquet`` — so the public surface the UI actually reads goes
-stale:
-
-* ``comments.parquet``                                  — the flat monolith (UI full scans)
-* ``comments/agency/agency_code={X}/part-0.parquet``    — the per-agency tree (UI agency/docket views)
-
-This regenerates that whole mirror from the catalog (the write-side system of
-record) and uploads it, restoring the dual model for comments so the UI serves
-current data without ever touching the catalog.
+Export the catalog once. Build the index and agency files from that exact
+Parquet file. Only this job can publish the public counts. Ingestion and seed
+operations can advance the catalog without changing the published baseline.
 
 Reads the catalog (``R2_CATALOG_*``) and writes public Parquet (``R2_*``). It is
 read-only against the catalog; the only writes are the public mirror files. Runs
@@ -40,6 +31,7 @@ import argparse
 import tempfile
 from pathlib import Path
 
+import duckdb
 import pyarrow.parquet as pq
 from loguru import logger
 
@@ -99,17 +91,20 @@ def shrunken_agencies(published_index: Path, new_index: Path, allowed: set[str])
     return sorted(shrunk, key=lambda r: r[1] - r[2], reverse=True)
 
 
-def check_agencies(new_index: Path, allow_missing: set[str], allow_shrink: set[str]) -> bool:
+def check_agencies(
+    new_index: Path, allow_missing: set[str], allow_shrink: set[str], *, require_prior: bool = True
+) -> bool:
     """False when the new export drops or guts an agency the live mirror publishes.
 
-    Compares against the ``comments_index.parquet`` currently on R2. When there
-    is none yet (first publish, or R2 not configured) there is nothing to
-    compare, so the check passes; a failed download raises rather than passing.
+    A real publish requires a prior index. Dry runs can proceed without R2.
     """
     with tempfile.TemporaryDirectory() as tmp:
         published = Path(tmp) / "comments_index.parquet"
         if not r2.download_from_r2("comments_index.parquet", published):
-            logger.warning("No published comments_index.parquet to compare against; skipping agency checks")
+            if require_prior:
+                logger.error("Cannot protect the public mirror without the prior index (#197)")
+                return False
+            logger.warning("No prior index for dry run")
             return True
         missing = missing_agencies(published, new_index, allow_missing)
         shrunk = shrunken_agencies(published, new_index, allow_shrink)
@@ -135,6 +130,27 @@ def check_agencies(new_index: Path, allow_missing: set[str], allow_shrink: set[s
     if ok:
         logger.info("Agency checks passed: no published agency is missing or gutted in the export")
     return ok
+
+
+def agency_partitions(monolith: Path, directory: Path) -> list[Path]:
+    """Verify non-null agency counts and ignore stale files from earlier runs."""
+    with duckdb.connect() as con:
+        counts = con.execute(
+            """
+            SELECT agency_code, count(*) FROM read_parquet(?, hive_partitioning=false)
+            WHERE agency_code IS NOT NULL GROUP BY agency_code ORDER BY agency_code
+        """,
+            [str(monolith)],
+        ).fetchall()
+    paths = []
+    for agency, expected in counts:
+        part = directory / f"agency_code={agency}" / "part-0.parquet"
+        if pq.ParquetFile(part).metadata.num_rows != expected:
+            raise ValueError(f"Wrong row count for agency {agency}")
+        paths.append(part)
+    if not paths:
+        raise ValueError("No agency partitions in export")
+    return paths
 
 
 def main() -> int:
@@ -164,7 +180,7 @@ def main() -> int:
     output_dir: Path = args.output_dir
     comments_rt = RECORD_TYPES["comments"]
 
-    # 1. Monolith + index straight from the catalog.
+    # 1. Freeze the catalog rows before counting them.
     result = iceberg.export_public_comments(output_dir, comments_rt)
 
     # Floor check (replaces the bypassed byte-size shrink guard): refuse to publish
@@ -182,22 +198,19 @@ def main() -> int:
 
     allow_missing = {a.upper() for a in args.allow_missing_agency}
     allow_shrink = {a.upper() for a in args.allow_agency_shrink}
-    if not check_agencies(result["index"], allow_missing, allow_shrink):
+    if not check_agencies(result["index"], allow_missing, allow_shrink, require_prior=not args.skip_upload):
         return 1
 
     # 2. Derive the per-agency tree the UI reads for scoped queries from that monolith.
     partition_dir = partition_comments(output_dir)
-    agency_files = sorted(partition_dir.glob("agency_code=*/part-0.parquet"))
+    agency_files = agency_partitions(result["comments"], partition_dir)
     logger.info("Built {} agency partition(s)", len(agency_files))
 
     if args.skip_upload:
         logger.info("--skip-upload set; mirror left in {}", output_dir)
         return 0
 
-    # 3. Publish: monolith, then the partitions + refreshed index.
-    r2.upload_file(result["comments"], remote_key="comments.parquet")
-    r2.upload_comment_partitions(output_dir, agency_files)
-    logger.info("Published comments mirror: monolith + {} partition(s) + index", len(agency_files))
+    r2.upload_comments_mirror(output_dir, agency_files)
     return 0
 
 

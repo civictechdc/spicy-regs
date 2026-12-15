@@ -198,7 +198,7 @@ def test_chunked_comments_commit_per_chunk(tmp_output: Path, monkeypatch: pytest
     monkeypatch.setattr(mirrulations, "s3_resource", lambda: _FakeS3Resource(store))
 
     merge_calls: list = []
-    monkeypatch.setattr(regulations.iceberg, "merge_comments", lambda sd, od, rt: merge_calls.append(1))
+    monkeypatch.setattr(regulations.iceberg, "merge_comments", lambda sd, rt: merge_calls.append(1))
 
     RegulationsPipeline(
         agency=AGENCY,
@@ -338,7 +338,7 @@ def test_chunked_comments_exclude_failed_keys_from_manifest(tmp_output: Path, mo
     flaky = keys["c1"]
     active = {"active": True}
     monkeypatch.setattr(mirrulations, "s3_resource", lambda: _FlakyResource(store, {flaky}, active))
-    monkeypatch.setattr(regulations.iceberg, "merge_comments", lambda sd, od, rt: None)
+    monkeypatch.setattr(regulations.iceberg, "merge_comments", lambda sd, rt: None)
 
     pipe = RegulationsPipeline(
         agency=AGENCY,
@@ -403,10 +403,8 @@ def test_comments_without_iceberg_are_refused(tmp_output: Path, monkeypatch: pyt
     assert not (tmp_output / "comments").exists()
 
 
-def test_run_uploads_only_comments_index_for_iceberg_comments(
-    tmp_output: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A comments run publishes the catalog-rebuilt index and no partition files."""
+def test_comments_ingest_never_advances_public_index(tmp_output: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ingest publishes the manifest while the mirror owns all public comment files."""
     store = {
         _comment_key("c1", "EPA-2024-0001"): dumps(
             _comment_payload("c1", "EPA-2024-0001", "2024-01-01T00:00:00Z")
@@ -414,16 +412,10 @@ def test_run_uploads_only_comments_index_for_iceberg_comments(
     }
     monkeypatch.setattr(mirrulations, "s3_resource", lambda: _FakeS3Resource(store))
 
-    def fake_merge_comments(staging_dir: Path, output_dir: Path, rt: Any) -> None:
-        (output_dir / "comments_index.parquet").write_bytes(b"index")
-
-    monkeypatch.setattr(regulations.iceberg, "merge_comments", fake_merge_comments)
-    monkeypatch.setattr(regulations.r2, "upload_dataset", lambda out, types: None)
-    uploaded: list[str | None] = []
-    monkeypatch.setattr(regulations.r2, "upload_file", lambda path, remote_key=None: uploaded.append(remote_key))
-    monkeypatch.setattr(
-        regulations.r2, "upload_comment_partitions", lambda out, changed: pytest.fail("partitions uploaded")
-    )
+    (tmp_output / "comments_index.parquet").write_bytes(b"stale")
+    monkeypatch.setattr(regulations.iceberg, "merge_comments", lambda sd, rt: None)
+    uploaded = []
+    monkeypatch.setattr(regulations.r2, "upload_file", lambda path, remote_key=None: uploaded.append(path.name))
 
     RegulationsPipeline(
         agency=AGENCY,
@@ -434,7 +426,7 @@ def test_run_uploads_only_comments_index_for_iceberg_comments(
         skip_upload=False,
     ).run()
 
-    assert uploaded == ["comments_index.parquet"]
+    assert uploaded == ["manifest.parquet"]
 
 
 # --- CLI -------------------------------------------------------------------

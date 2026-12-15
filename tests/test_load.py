@@ -84,7 +84,7 @@ class TestUploadShrinkGuard:
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 1_100_000)
 
-        upload_to_r2(local)
+        upload_to_r2(local, comments_release="test")
         assert len(uploads) == 1
 
     def test_blocks_upload_on_catastrophic_shrink(self, tmp_path, monkeypatch):
@@ -97,7 +97,7 @@ class TestUploadShrinkGuard:
         local.write_bytes(b"x" * 8_000_000)
 
         with pytest.raises(RuntimeError, match="shrink"):
-            upload_to_r2(local)
+            upload_to_r2(local, comments_release="test")
 
         assert uploads == []
 
@@ -122,7 +122,7 @@ class TestUploadShrinkGuard:
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 8_000_000)
 
-        upload_to_r2(local)
+        upload_to_r2(local, comments_release="test")
         assert len(uploads) == 1
 
     def test_custom_shrink_threshold_from_env(self, tmp_path, monkeypatch):
@@ -136,5 +136,5 @@ class TestUploadShrinkGuard:
         local.write_bytes(b"x" * 800_000)  # 0.8 ratio, below 0.9
 
         with pytest.raises(RuntimeError, match="shrink"):
-            upload_to_r2(local)
+            upload_to_r2(local, comments_release="test")
         assert uploads == []

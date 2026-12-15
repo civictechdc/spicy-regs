@@ -231,7 +231,7 @@ the bucket's `derived-data` prefix — no PDF download, no JSON re-ingest):
 uv run spicy-regs download --types comments     # grab the published parquet
 uv run backfill-comment-text                     # fill text_content in place
 uv run backfill-comment-text --limit 5000        # cap work for a trial run
-uv run backfill-comment-text --upload            # republish to R2 (needs credentials)
+uv run backfill-comment-text --use-iceberg       # update the catalog for the next mirror
 ```
 
 It's incremental and re-runnable — rows with a `text_extraction_status` are
@@ -249,6 +249,33 @@ uv run backfill-document-subtype apply --upload         # republish to R2 (needs
 ```
 
 The `Backfill documents.subtype (manual)` workflow runs the same two steps.
+
+### Publishing comments
+
+Only **Publish comments mirror** publishes the flat file, agency files and
+`comments_index.parquet`. The catalog may advance between publications. The
+former seed `--upload-index` and local text backfill `--upload` options are
+retired. Use the catalog path, then run the mirror workflow. Run a dry build
+with `uv run python scripts/publish_comments_mirror.py --skip-upload`.
+
+The publisher requires the prior index for agency loss checks. It uploads
+the index last and records the flat file and current agency object ETags in
+the index Parquet footer under `spicy_regs.comments_etags` (JSON keyed by
+relative path). An ETag identifies a version of a file. Compare it with the
+HTTP ETag when reading that file. A removed agency's old URL can still
+exist. Use only paths listed in the current index.
+
+Run only one publisher at a time. The workflows share a lock. These URLs
+change individually. During a failed or ongoing publish, readers
+can see different releases. Check tags before and after reading and retry
+the full mirror job if the files remain out of sync.
+
+Run `uv run python scripts/check_comments_freshness.py --public` after
+publication. The scheduled check compares public ETags, counts by
+agency, docket and posting month, and comment ID uniqueness within each
+agency. Rows missing any grouping field remain in the flat file and stay
+outside the index. Without `--public` the script checks the configured
+query service's data, which can include newer catalog rows.
 
 ### Working on the data dictionary
 

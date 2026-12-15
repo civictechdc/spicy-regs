@@ -3,12 +3,9 @@ name: Publish comments mirror
 # Regenerates the PUBLIC comments Parquet surface from the Iceberg catalog so the
 # browser UI (which can't read the credentialed catalog) serves current comments.
 #
-# Once the ETL routes comments through Iceberg, rows land in the catalog and only
-# comments_index.parquet is republished — the flat comments.parquet monolith and
-# the per-agency comments/agency/agency_code=*/part-0.parquet tree the UI reads
-# stop being refreshed. This job rebuilds all of them from the catalog and uploads
-# them, restoring the dual model (catalog = system of record, public Parquet = the
-# anonymous read mirror).
+# One frozen export supplies the agency files and comments_index.parquet.
+# Only this publisher advances the index. Its concurrency group is shared
+# with the optional mirror step of the attachment text workflow.
 #
 # Runs daily after the ETL batches finish (last batch ~20:25 UTC), plus manual
 # dispatch. Read-only against the catalog; the only writes are the public mirror

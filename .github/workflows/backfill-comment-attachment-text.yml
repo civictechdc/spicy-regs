@@ -72,13 +72,15 @@ on:
         type: boolean
 
 concurrency:
-  # Serialize with the daily mirror publish so a backfill and a republish don't
-  # race on the public files.
+  # The workflow lock protects catalog writes. The job lock protects public files.
   group: comments-catalog-write
   cancel-in-progress: false
 
 jobs:
   backfill:
+    concurrency:
+      group: ${{ inputs.publish_mirror && 'publish-comments-mirror' || format('attachment-only-{0}', github.run_id) }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # The full load reads/writes tens of thousands of rows and, with the PDF
     # fallback, downloads attachment PDFs — give it ample headroom.

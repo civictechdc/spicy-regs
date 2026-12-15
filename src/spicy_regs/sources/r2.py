@@ -3,7 +3,7 @@
 The project's single home for R2 — both bookends of an incremental run: pulling
 existing datasets down so a run can append to them (:func:`download_from_r2`),
 and publishing finished Parquet, partitions, and the manifest back to the bucket
-(:func:`upload_file` / :func:`upload_dataset` / :func:`upload_comment_partitions`).
+(:func:`upload_file` / :func:`upload_dataset` / :func:`upload_comments_mirror`).
 This lets a pipeline treat "load" as one composable stage instead of reaching
 into storage internals.
 
@@ -14,11 +14,14 @@ where a transient download error produced an empty local file that overwrote the
 3.3 GB historical ``comments.parquet`` on R2.
 """
 
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from os import getenv
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 import boto3
 import httpx
@@ -202,7 +205,13 @@ def _assert_upload_safe(
         )
 
 
-def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at: str | None = None) -> None:
+def upload_file(
+    local_path: Path,
+    remote_key: str | None = None,
+    *,
+    ingested_at: str | None = None,
+    comments_release: str | None = None,
+) -> None:
     """Publish a single file to R2 (remote key defaults to the filename).
 
     Before overwriting an existing remote object, checks the current
@@ -213,12 +222,15 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     """
     bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
 
+    if remote_key is None:
+        remote_key = local_path.name
+    if remote_key in {"comments.parquet", "comments_index.parquet"} or remote_key.startswith("comments/agency/"):
+        if not comments_release:
+            raise ValueError("Publish public comment files together with upload_comments_mirror")
+
     if not getenv("R2_ACCESS_KEY_ID"):
         logger.warning("Skipping upload (R2 credentials not configured): {}", local_path.name)
         return
-
-    if remote_key is None:
-        remote_key = local_path.name
 
     client = get_r2_client()
 
@@ -246,6 +258,8 @@ def upload_file(local_path: Path, remote_key: str | None = None, *, ingested_at:
     extra_args: dict[str, Any] = {"ContentType": "application/octet-stream", "CacheControl": cache_control}
     if ingested_at is not None:
         extra_args["Metadata"] = {"ingested-at": ingested_at}
+    if comments_release:
+        extra_args.setdefault("Metadata", {})["comments-release"] = comments_release
     client.upload_file(
         str(local_path),
         bucket,
@@ -335,17 +349,44 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
         ) from failures[0][1]
 
 
-def upload_comment_partitions(output_dir: Path, changed_files: list[Path]) -> None:
-    """Publish changed comment partition files and the comments index to R2."""
-    for local_path in changed_files:
-        remote_key = str(local_path.relative_to(output_dir))
-        upload_file(local_path, remote_key=remote_key)
+COMMENTS_ETAGS = b"spicy_regs.comments_etags"
 
-    index_file = output_dir / "comments_index.parquet"
-    if index_file.exists():
-        upload_file(index_file, remote_key="comments_index.parquet")
 
-    logger.info("Uploaded {} comment partitions + index", len(changed_files))
+def upload_comments_mirror(output_dir: Path, agency_files: list[Path]) -> None:
+    """Publish the index last. Its Parquet footer identifies the exact data objects."""
+    import pyarrow.parquet as pq
+
+    if not all(getenv(k) for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET_NAME")):
+        raise RuntimeError("Configure R2 credentials, endpoint and bucket before publishing comments")
+    paths = [output_dir / "comments.parquet", *agency_files]
+    if not agency_files or any(not path.is_file() for path in paths):
+        raise ValueError("Incomplete comments mirror")
+    index = output_dir / "comments_index.parquet"
+    table = pq.ParquetFile(index).read()
+    client, bucket = get_r2_client(), getenv("R2_BUCKET_NAME")
+    # Confirm via authenticated HEAD that each ETag belongs to this run.
+    release = uuid4().hex
+    etags = {}
+    for path in paths:
+        key = path.relative_to(output_dir).as_posix()
+        upload_file(path, remote_key=key, comments_release=release)
+        head = client.head_object(Bucket=bucket, Key=key)
+        if (
+            head.get("Metadata", {}).get("comments-release") != release
+            or not head.get("ETag")
+            or head["ContentLength"] != path.stat().st_size
+        ):
+            raise RuntimeError(f"Cannot verify uploaded mirror object {key}")
+        etags[key] = head["ETag"]
+
+    # Browser readers can check ordinary ETags. Custom S3 metadata headers
+    # aren't reliably exposed on the public domain. Keep all columns unchanged.
+    metadata = dict(table.schema.metadata or {})
+    metadata[COMMENTS_ETAGS] = json.dumps(etags, sort_keys=True).encode()
+    with TemporaryDirectory() as tmp:
+        tagged = Path(tmp) / index.name
+        pq.write_table(table.replace_schema_metadata(metadata), tagged, compression="zstd")
+        upload_file(tagged, remote_key=index.name, comments_release=release)
 
 
 def list_r2_files() -> list:
