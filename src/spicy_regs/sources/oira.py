@@ -61,7 +61,8 @@ Review record (``<OIRA_DATA>`` root, repeated ``<REGACT>``)::
       ... plus Yes/No flags: PANDEMIC_RESPONSE, HEALTH_CARE_ACT, DODD_FRANK_ACT,
       INTERNATIONAL_IMPACTS, UNFUNDED_MANDATES, HOMELAND_SECURITY,
       REGULATORY_FLEXIBILITY_ANALYSIS, SMALL_ENTITIES_AFFECTED,
-      FEDERALISM_IMPLICATIONS, TCJA (newer files only), REVIEW_EXTENDED (rare)
+      FEDERALISM_IMPLICATIONS, TCJA (newer files only), EXPEDITED_REVIEW,
+      REVIEW_EXTENDED (rare)
     </REGACT>
 
 Reviews have **no unique identifier** in the export. A RIN can be reviewed
@@ -136,6 +137,7 @@ REVIEW_FLAG_TAGS = (
     "SMALL_ENTITIES_AFFECTED",
     "FEDERALISM_IMPLICATIONS",
     "TCJA",
+    "EXPEDITED_REVIEW",
 )
 
 _TIMEOUT = httpx.Timeout(120.0, connect=30.0)

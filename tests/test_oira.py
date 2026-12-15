@@ -368,6 +368,27 @@ def test_build_oira_reviews(tmp_path):
     assert table.column("received_date").to_pylist()[0] == "2026-01-03"
 
 
+def test_build_keeps_expedited_review_separate_from_review_extended(tmp_path):
+    name = "EO_RULE_COMPLETED_2018.xml"
+    xml = b"""<OIRA_DATA>
+    <REGACT><RIN>2060-AA01</RIN><EXPEDITED_REVIEW>Yes</EXPEDITED_REVIEW><TCJA>Yes</TCJA></REGACT>
+    <REGACT><RIN>2060-AA02</RIN><EXPEDITED_REVIEW>No</EXPEDITED_REVIEW><REVIEW_EXTENDED>Yes</REVIEW_EXTENDED></REGACT>
+    <REGACT><RIN>2060-AA03</RIN><REVIEW_EXTENDED>No</REVIEW_EXTENDED></REGACT>
+    <REGACT><RIN>2060-AA04</RIN><EXPEDITED_REVIEW> </EXPEDITED_REVIEW></REGACT>
+    </OIRA_DATA>"""
+    client, _ = _client({name: xml, "AGY_AGENCY_LIST.xml": _AGENCIES})
+    out = build_oira_reviews(tmp_path, reader=OiraReviewsReader(files=[name], client=client))
+    rows = {r["rin"]: r for r in pq.read_table(out).to_pylist()}
+
+    assert json.loads(rows["2060-AA01"]["flags_json"]) == {"expedited_review": "Yes", "tcja": "Yes"}
+    assert rows["2060-AA01"]["review_extended"] is None
+    assert json.loads(rows["2060-AA02"]["flags_json"]) == {"expedited_review": "No"}
+    assert rows["2060-AA02"]["review_extended"] == "Yes"
+    assert rows["2060-AA03"]["flags_json"] is None
+    assert rows["2060-AA03"]["review_extended"] == "No"
+    assert rows["2060-AA04"]["flags_json"] is None
+
+
 def test_build_oira_meetings(tmp_path):
     client, _ = _client()
     out = build_oira_meetings(tmp_path, reader=OiraMeetingsReader(client=client))
