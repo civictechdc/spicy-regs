@@ -1,0 +1,53 @@
+name: Reconcile processed comments
+on:
+  workflow_dispatch:
+    inputs:
+      agency:
+        description: Mirrulations agency code
+        required: true
+        type: string
+      docket:
+        description: Optional docket ID
+        type: string
+      apply:
+        description: Fetch and insert verified missing records
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comments-catalog-write
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Compare processed comment IDs with the catalog
+        env:
+          AGENCY: ${{ inputs.agency }}
+          DOCKET: ${{ inputs.docket }}
+          APPLY: ${{ inputs.apply }}
+          R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
+          R2_CATALOG_URI: ${{ secrets.R2_CATALOG_URI }}
+          R2_CATALOG_WAREHOUSE: ${{ secrets.R2_CATALOG_WAREHOUSE }}
+          R2_CATALOG_TOKEN: ${{ secrets.R2_CATALOG_TOKEN }}
+          R2_CATALOG_NAMESPACE: ${{ secrets.R2_CATALOG_NAMESPACE }}
+        run: |
+          args=(--agency="$AGENCY")
+          if [[ -n "$DOCKET" ]]; then args+=(--docket="$DOCKET"); fi
+          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
+          uv run --frozen python scripts/reconcile_comments.py "${args[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: comments-reconciliation
+          path: reconciliation/*.csv

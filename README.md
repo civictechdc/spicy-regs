@@ -220,6 +220,22 @@ uv run run-rollup-federal-register    # ingests an external API → its own Parq
 Each defaults to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 full list and for what adding a new external source touches.
 
+### Recovering processed comments missing from the catalog
+
+Run **Reconcile processed comments** with an agency and, optionally, a docket
+(e.g. `CMS` and `CMS-2025-1393`). The default audit compares canonical
+Mirrulations comment paths in the published manifest with all catalog IDs.
+Review `missing.csv` before selecting **apply**. A missing ID is a candidate.
+This check cannot find never-listed keys or explain earlier failures.
+
+Apply fetches at most 50,000 candidates, verifies the source IDs, and inserts
+only absent rows. It leaves the manifest and existing comments alone. Inspect
+`rejected.csv` on failure. Valid rows can commit even when other keys fail.
+Rerun the audit after an interruption. Resume any unfinished dedupe swap first.
+The nightly comments mirror publishes the result. Attachment text follows the
+usual backfill. For local use see `scripts/reconcile_comments.py --help` and
+choose a fresh report directory for each run. Keep all catalog writers serialized.
+
 ### Backfilling comment text
 
 The ETL fills `text_content` inline only for comments it processes fresh — the
