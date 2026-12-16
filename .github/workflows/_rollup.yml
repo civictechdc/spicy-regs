@@ -109,6 +109,12 @@ jobs:
           if [ "$SKIP_UPLOAD" = "true" ]; then
             UPLOAD_ARG="--skip-upload"
           else
+            # The local R2 helper skips uploads without a key. A scheduled
+            # OIRA run must never save that result as a successful upload.
+            if [[ "$COMMAND" == run-rollup-oira-* && -z "$R2_ACCESS_KEY_ID" ]]; then
+              echo "The OIRA upload requires R2_ACCESS_KEY_ID." >&2
+              exit 1
+            fi
             UPLOAD_ARG="--no-skip-upload"
           fi
           echo "Running: uv run $COMMAND $UPLOAD_ARG"
