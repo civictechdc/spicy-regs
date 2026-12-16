@@ -9,7 +9,7 @@ Federal Register rules and proposed rules in which a federal agency approves, au
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `document_number` | `VARCHAR` | Federal Register document number (joins `federal_register.document_number`). |
+| `document_number` | `VARCHAR` | Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`. |
 | `publication_date` | `VARCHAR` | Date the document published in the Federal Register (YYYY-MM-DD). |
 | `document_type` | `VARCHAR` | `Rule` or `Proposed Rule`. |
 | `title` | `VARCHAR` | FR document title. |
