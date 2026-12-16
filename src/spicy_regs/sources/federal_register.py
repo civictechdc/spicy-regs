@@ -12,8 +12,8 @@ The FR documents endpoint truncates any single query to a bounded number of
 results, so a naive "page through everything" loop silently drops documents on
 busy date ranges. Instead we fetch **date windows** and, whenever a window comes
 back truncated (fewer collected than the reported ``count``), split it in half
-and recurse — down to a single day. This makes correctness independent of the
-API's exact page cap.
+and recurse — down to a single day. Check the combined total against the
+original count before accepting the split.
 
 No API key is required; federalregister.gov is fully open.
 """
@@ -129,8 +129,16 @@ class FederalRegisterReader(Reader):
             # A moving page boundary can duplicate a record and hide a missing one.
             del collected, keys
             mid = gte + (lte - gte) // 2
+            before = self._seen
             yield from self._fetch_window(gte, mid)
             yield from self._fetch_window(mid + timedelta(days=1), lte)
+            # Each half can look complete even if the source changed between requests.
+            # A capped count is a lower bound. Smaller counts must match exactly.
+            received = self._seen - before
+            if received < count or (count < _RESULT_CAP and received > count):
+                raise ValueError(
+                    f"Federal Register {gte} through {lte} reported {count} documents, received {received} after split"
+                )
             return
         for doc in collected:
             number, published = doc.get("document_number"), doc.get("publication_date")

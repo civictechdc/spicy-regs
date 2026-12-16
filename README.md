@@ -223,8 +223,12 @@ FR_SINCE=1994-01-01 FR_UNTIL=1999-12-31 uv run run-rollup-federal-register --ski
 A repair needs the prior publication. It updates matching pairs of document number
 and publication date and keeps other rows. Check issue dates and counts against
 the source before publishing. An empty repair, incomplete day or failed page stops
-the build. Retry that range after the source recovers. Following publication,
-refresh the docket links and state program approvals from the new table.
+the build. When the script splits a request into shorter date ranges, their counts
+must add up to the original total. A capped total sets a minimum instead.
+If the counts disagree, the previous file stays in place. The error identifies
+the shorter range that failed. Rerun the entire original range once the source
+recovers. After publication, refresh docket links and state program approvals
+from the new table.
 Join on both `document_number` and `publication_date` when linking records.
 
 ### Rollups

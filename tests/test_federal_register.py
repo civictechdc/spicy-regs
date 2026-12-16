@@ -99,6 +99,53 @@ def test_window_subdivides_on_truncation(monkeypatch):
     assert sorted(got) == ["D1", "D2"]
 
 
+def test_split_with_missing_document_keeps_prior(tmp_path, monkeypatch):
+    import shutil
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pytest
+
+    from spicy_regs.transforms.build_federal_register import OUTPUT, _SCHEMA, build_federal_register, r2
+
+    target = tmp_path / OUTPUT
+    pq.write_table(pa.Table.from_pylist([_shape(_RAW_DOC)], schema=_SCHEMA), target)
+    prior = target.read_bytes()
+    monkeypatch.setattr(r2, "download", lambda _, path: shutil.copyfile(target, path))
+
+    # The two daily responses look complete on their own but disagree with the first count.
+    first = _doc(1, "2024-01-01")
+    replies = iter([{"count": 2, "results": [first]}, {"count": 1, "results": [first]}, {"count": 0, "results": []}])
+    monkeypatch.setattr(FederalRegisterReader, "_get", lambda *args: next(replies))
+    with pytest.raises(ValueError, match="2024-01-01 through 2024-01-02.*2.*1"):
+        build_federal_register(tmp_path, since=date(2024, 1, 1), until=date(2024, 1, 2))
+    assert target.read_bytes() == prior
+
+
+def test_split_counts_only_the_current_window_and_respects_the_cap(monkeypatch):
+    import pytest
+
+    from spicy_regs.sources import federal_register
+
+    monkeypatch.setattr(federal_register, "_RESULT_CAP", 3)
+    start, end = date(2024, 1, 1), date(2024, 1, 2)
+    first = [_doc(i, start.isoformat()) for i in (1, 2)]
+    second = [_doc(i, end.isoformat()) for i in (3, 4)]
+    reader = FederalRegisterReader()
+
+    def split(reported, last_day):
+        pages = iter([([], reported), (first, 2), (last_day, len(last_day))])
+        monkeypatch.setattr(reader, "_page_window", lambda *_: next(pages))
+        return list(reader._fetch_window(start, end))
+
+    # The service can cap a large total. Smaller totals must match exactly.
+    assert split(3, second) == first + second
+    with pytest.raises(ValueError, match="reported 3.*received 2"):
+        split(3, [])
+    with pytest.raises(ValueError, match="reported 2.*received 4"):
+        split(2, second)
+
+
 def test_backfill_keeps_reused_numbers_and_daily_refresh_keeps_history(tmp_path, monkeypatch):
     import shutil
     import pyarrow.parquet as pq
