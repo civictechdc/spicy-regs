@@ -20,14 +20,16 @@ written, so a partial fetch can never be published as the whole table.
 from __future__ import annotations
 
 import json
-from datetime import date
+import os
+from datetime import date, datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from loguru import logger
 
-from spicy_regs.sources.oira import OiraMeetingsReader, OiraReviewsReader, OiraUnavailable
+from spicy_regs.sources.oira import AGENCY_LIST_FILE, OiraMeetingsReader, OiraReviewsReader, OiraUnavailable
 
 REVIEWS_OUTPUT = "oira_reviews.parquet"
 MEETINGS_OUTPUT = "oira_meetings.parquet"
@@ -159,17 +161,42 @@ def _shape_meeting(doc: dict, agencies: AgencyMap) -> dict:
     }
 
 
+def _write_source_check(out_file: Path, reader: OiraMeetingsReader | OiraReviewsReader, docs: list[dict]) -> None:
+    """Pair each output row with its one-based position in the original source_file.
+
+    The caller must check the workflow result separately. A local run or an
+    agency-list fallback cannot establish that a scheduled source check passed.
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    revision = os.environ.get("GITHUB_SHA")
+    required = {"XMLReportList.html", AGENCY_LIST_FILE, *reader.file_counts}
+    check = {
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "revision": revision,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "success": bool(run_id and attempt and revision and required == reader.original_sha256.keys()),
+        "original_sha256": reader.original_sha256,
+        "output": out_file.name,
+        "parquet_sha256": sha256(out_file.read_bytes()).hexdigest(),
+        "xml_positions": [doc["xml_position"] for doc in docs],
+    }
+    out_file.with_suffix(".source-check.json").write_text(json.dumps(check) + "\n", encoding="utf-8")
+
+
 def build_oira_reviews(output_dir: Path, *, reader: OiraReviewsReader | None = None) -> Path:
     """Build ``oira_reviews.parquet``: every EO 12866 review, concluded and pending."""
+    out_file = output_dir / REVIEWS_OUTPUT
+    out_file.with_suffix(".source-check.json").unlink(missing_ok=True)
     reader = reader or OiraReviewsReader()
     docs = [doc for doc in reader.iter_records() if doc.get("rin")]
     if not docs:
         raise OiraUnavailable("no EO 12866 review records fetched")
+    docs.sort(key=lambda r: (r["received_date"] or "", r["rin"] or ""), reverse=True)
     rows = [_shape_review(doc, reader.agencies) for doc in docs]
-    rows.sort(key=lambda r: (r["received_date"] or "", r["rin"] or ""), reverse=True)
-
-    out_file = output_dir / REVIEWS_OUTPUT
     pq.write_table(pa.Table.from_pylist(rows, schema=_REVIEW_SCHEMA), out_file, compression="zstd")
+    _write_source_check(out_file, reader, docs)
     pending = sum(1 for r in rows if r["review_status"] == UNDER_REVIEW)
     logger.info(
         "OIRA reviews: {:,} rows ({:,} under review) from {} files", len(rows), pending, len(reader.file_counts)
@@ -183,14 +210,15 @@ def build_oira_meetings(output_dir: Path, *, reader: OiraMeetingsReader | None =
     Rows are kept as published, since ``meeting_id`` is not always present and
     a meeting with several requesting parties legitimately spans several rows.
     """
+    out_file = output_dir / MEETINGS_OUTPUT
+    out_file.with_suffix(".source-check.json").unlink(missing_ok=True)
     reader = reader or OiraMeetingsReader()
     docs = [doc for doc in reader.iter_records() if doc.get("rin")]
     if not docs:
         raise OiraUnavailable("no EO 12866 meeting records fetched")
+    docs.sort(key=lambda r: (r["meeting_date"] or "", r["rin"] or "", r["requestor_organization"] or ""), reverse=True)
     rows = [_shape_meeting(doc, reader.agencies) for doc in docs]
-    rows.sort(key=lambda r: (r["meeting_date"] or "", r["rin"] or "", r["requestor_organization"] or ""), reverse=True)
-
-    out_file = output_dir / MEETINGS_OUTPUT
     pq.write_table(pa.Table.from_pylist(rows, schema=_MEETING_SCHEMA), out_file, compression="zstd")
+    _write_source_check(out_file, reader, docs)
     logger.info("OIRA meetings: {:,} rows from {} files", len(rows), len(reader.file_counts))
     return out_file

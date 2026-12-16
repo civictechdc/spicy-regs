@@ -114,6 +114,14 @@ jobs:
           echo "Running: uv run $COMMAND $UPLOAD_ARG"
           uv run "$COMMAND" "$UPLOAD_ARG"
 
+      - name: Save the OIRA source check for this successful upload
+        if: ${{ success() && !inputs.skip_upload && (inputs.command == 'run-rollup-oira-meetings' || inputs.command == 'run-rollup-oira-reviews') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: oira-source-check-${{ github.run_attempt }}
+          path: output/oira_*.source-check.json
+          if-no-files-found: error
+
       - name: Upload artifacts (for debugging)
         if: failure()
         uses: actions/upload-artifact@v7

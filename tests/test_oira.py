@@ -415,3 +415,66 @@ def test_build_raises_when_nothing_fetched(tmp_path):
     with pytest.raises(OiraUnavailable, match="no EO 12866 review records"):
         build_oira_reviews(tmp_path, reader=OiraReviewsReader(client=client))
     assert not (tmp_path / "oira_reviews.parquet").exists()
+
+
+@pytest.mark.parametrize("table", ["meetings", "reviews"])
+def test_source_check_tracks_exact_bytes_and_original_positions(tmp_path, monkeypatch, table):
+    from datetime import datetime, timezone
+    from hashlib import sha256
+
+    monkeypatch.setenv("GITHUB_RUN_ID", "4567")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    files = dict(_FILES)
+    first = "EO_12866_Meeting_Data_First_Half_2024.xml"
+    # The first record lacks a RIN. The next two are identical.
+    row = b"<ROW><RIN>9999-AB12</RIN></ROW>"
+    files[first] = b"<RESULTS><ROW/>" + row * 2 + b"</RESULTS>"
+    client, requested = _client(files)
+    start = datetime.now(timezone.utc)
+    if table == "meetings":
+        path = build_oira_meetings(tmp_path, reader=OiraMeetingsReader(client=client))
+    else:
+        path = build_oira_reviews(tmp_path, reader=OiraReviewsReader(client=client))
+    end = datetime.now(timezone.utc)
+    check = json.loads(path.with_suffix(".source-check.json").read_text())
+    assert check["success"] is True
+    assert check["run_id"] == "4567" and check["run_attempt"] == "2" and check["revision"] == "b" * 40
+    assert start <= datetime.fromisoformat(check["checked_at"]) <= end
+    assert check["output"] == path.name
+    assert check["parquet_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert check["original_sha256"] == {
+        "XMLReportList.html": sha256(_REPORT_LIST.encode()).hexdigest(),
+        **{name: sha256(files[name]).hexdigest() for name in requested},
+    }
+    rows = pq.read_table(path).to_pylist()
+    positions = list(zip((r["source_file"] for r in rows), check["xml_positions"], strict=True))
+    assert len(set(positions)) == len(rows)
+    if table == "meetings":
+        assert [n for name, n in positions if name == first] == [2, 3]
+    else:
+        assert [n for name, n in positions if name == oira.REVIEWS_YTD_FILE] == [2]
+
+
+def test_new_run_changes_original_hash_and_cannot_leave_stale_success(tmp_path, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "4567")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    files = dict(_FILES)
+    client, _ = _client(files)
+    reader = OiraMeetingsReader(client=client)
+    result = build_oira_meetings(tmp_path, reader=reader).with_suffix(".source-check.json")
+    old = json.loads(result.read_text())
+    name = "EO_12866_Meeting_Data_First_Half_2024.xml"
+    files[name] += b"\n"
+    build_oira_meetings(tmp_path, reader=reader)
+    new = json.loads(result.read_text())
+    assert old["original_sha256"][name] != new["original_sha256"][name]
+    assert old["xml_positions"] == new["xml_positions"]
+    del files[oira.AGENCY_LIST_FILE]
+    build_oira_meetings(tmp_path, reader=reader)
+    assert json.loads(result.read_text())["success"] is False
+    del files[name]
+    with pytest.raises(OiraUnavailable):
+        build_oira_meetings(tmp_path, reader=reader)
+    assert not result.exists()

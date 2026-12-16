@@ -104,6 +104,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from datetime import datetime
+from hashlib import sha256
 
 import httpx
 from loguru import logger
@@ -303,6 +304,7 @@ class _OiraXmlReader(Reader):
         self.files = files
         self._client = client
         self.file_counts: dict[str, int] = {}
+        self.original_sha256: dict[str, str] = {}
         self.agencies: dict[str, tuple[str | None, str | None]] = {}
 
     def select_files(self, listed: list[str]) -> list[str]:
@@ -318,29 +320,39 @@ class _OiraXmlReader(Reader):
         with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
             yield from self._iter(client)
 
+    def _files_for_run(self, client: httpx.Client) -> list[str]:
+        if self.files is not None:
+            return self.files
+        return self.select_files(list_report_files(client, digests=self.original_sha256))
+
     def _iter(self, client: httpx.Client) -> Iterator[dict]:
-        files = self.files
-        if files is None:
-            files = self.select_files(list_report_files(client))
+        self.original_sha256.clear()
+        self.file_counts.clear()
+        files = self._files_for_run(client)
         self.agencies = self._agency_map(client)
         logger.info("OIRA: fetching {} file(s)", len(files))
         for name in files:
             data = download_file(client, name)
+            self.original_sha256[name] = sha256(data).hexdigest()
             count = 0
-            for elem in ET.fromstring(data).iter(self.record_tag):
+            for position, elem in enumerate(ET.fromstring(data).iter(self.record_tag), start=1):
                 record = self.normalize(elem, name)
                 if record is None:
                     continue
+                record["xml_position"] = position
                 count += 1
                 yield record
             self.file_counts[name] = count
             logger.info("OIRA: {} yielded {:,} records", name, count)
 
-    @staticmethod
-    def _agency_map(client: httpx.Client) -> dict[str, tuple[str | None, str | None]]:
+    def _agency_map(self, client: httpx.Client) -> dict[str, tuple[str | None, str | None]]:
         """Fetch the agency list, best effort: without it rows keep the numeric code."""
         try:
-            return parse_agency_list(download_file(client, AGENCY_LIST_FILE))
+            data = download_file(client, AGENCY_LIST_FILE)
+            agencies = parse_agency_list(data)
+            if agencies:
+                self.original_sha256[AGENCY_LIST_FILE] = sha256(data).hexdigest()
+            return agencies
         except (OiraUnavailable, ET.ParseError) as exc:
             logger.warning("OIRA: agency list unavailable ({}); agency_code falls back to the numeric code", exc)
             return {}
@@ -359,11 +371,10 @@ class OiraReviewsReader(_OiraXmlReader):
     def select_files(self, listed: list[str]) -> list[str]:
         return review_files(listed)
 
-    def _iter(self, client: httpx.Client) -> Iterator[dict]:
-        if self.files is None:
-            self.files = self.select_files(list_report_files(client))
-        self._years_with_files = {m.group(1) for f in self.files if (m := _REVIEWS_YEAR_RE.match(f))}
-        yield from super()._iter(client)
+    def _files_for_run(self, client: httpx.Client) -> list[str]:
+        files = super()._files_for_run(client)
+        self._years_with_files = {m.group(1) for f in files if (m := _REVIEWS_YEAR_RE.match(f))}
+        return files
 
     def normalize(self, elem: ET.Element, source_file: str) -> dict | None:
         record = normalize_review(elem, source_file)
@@ -415,10 +426,12 @@ def _get(client: httpx.Client, url: str, *, params: dict | None = None, what: st
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def list_report_files(client: httpx.Client) -> list[str]:
+def list_report_files(client: httpx.Client, *, digests: dict[str, str] | None = None) -> list[str]:
     """Return every export file name linked from reginfo.gov's XML report list page."""
-    html = _get(client, REPORT_LIST_URL, what="report list").decode("utf-8", errors="replace")
-    files = parse_report_list(html)
+    data = _get(client, REPORT_LIST_URL, what="report list")
+    if digests is not None:
+        digests["XMLReportList.html"] = sha256(data).hexdigest()
+    files = parse_report_list(data.decode("utf-8", errors="replace"))
     if not files:
         raise OiraUnavailable(f"no export links found on {REPORT_LIST_URL}; has the page changed?")
     return files
