@@ -186,7 +186,7 @@ tables:
       populated on only ~1% of rules. Built by `build_fr_docket_links`.
     columns:
       docket_id: "One docket ID extracted from the FR document's `docket_ids_json` array."
-      document_number: "Federal Register document number (joins `federal_register.document_number`)."
+      document_number: "Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`."
       title: "FR document title."
       abstract: "FR document abstract."
       document_type: "FR type: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`."
