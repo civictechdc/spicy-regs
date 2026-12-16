@@ -1,16 +1,9 @@
-"""Transform: build the Federal Register ↔ docket link table.
+"""Build docket lookups without changing the labels printed on each document.
 
-Replaces the ``docket_ids_json LIKE '%"<id>"%'`` full-scan over the 793K-row
-``federal_register.parquet`` that the docket page ran on every load. Explodes
-each FR document's ``docket_ids_json`` array into one row per (docket_id, FR
-doc), carrying the display columns the docket page needs, and sorts by
-``docket_id`` so ``WHERE docket_id = ?`` prunes row groups instead of scanning.
-
-``federal_register.parquet`` is produced by a **separate** federalregister.gov
-ingestion path (not this repo's ETL); this rollup reads it from R2 as a base
-input. Exploding preserves the exact matching semantics of the old ``LIKE``
-(verified equal on 200 sampled dockets), including the pre-existing quirk where
-a few array elements join two IDs — no regression introduced here.
+Keep every nonblank occurrence, including repeats. Append an explicit
+Regulations.gov ID once if the array doesn't already contain it. Agency-wide
+_FRDOC_ collections stay on the source document. Never derive a docket from
+a document ID or split a printed label into guessed IDs.
 """
 
 from pathlib import Path
@@ -38,13 +31,22 @@ def build_fr_docket_links(output_dir: Path) -> Path:
     con.execute("SET memory_limit='4GB'")
     con.execute("SET preserve_insertion_order=false")
     con.execute("SET threads=2")
-    con.execute(f"SET temp_directory='{spill_dir}'")
+    con.execute("SET temp_directory = ?", [str(spill_dir)])
 
     # Carries the columns the docket page's FR section renders (normalizeFRRow
     # rebuilds `docket_ids` from docket_ids_json, so keep that column). Sorted by
     # docket_id with a small row-group size so per-docket lookups prune.
-    query = f"""
-    COPY (
+    source = con.read_parquet(str(fr_file))
+    if "regulations_dot_gov_docket_id" not in source.columns:
+        source = source.project("*, NULL::VARCHAR AS regulations_dot_gov_docket_id")
+    source.create_view("documents")
+    query = """
+        WITH fr AS (
+            SELECT *,
+                   coalesce(CAST(json_extract(docket_ids_json, '$') AS VARCHAR[]), []) AS printed,
+                   regulations_dot_gov_docket_id AS stated
+            FROM documents
+        )
         SELECT
             link.docket_id AS docket_id,
             fr.document_number,
@@ -61,16 +63,19 @@ def build_fr_docket_links(output_dir: Path) -> Path:
             fr.regulation_id_numbers_json,
             fr.html_url,
             fr.pdf_url,
-            fr.executive_order_number
-        FROM read_parquet('{fr_file}') fr,
-             UNNEST(CAST(json_extract(fr.docket_ids_json, '$') AS VARCHAR[])) AS link(docket_id)
-        WHERE fr.docket_ids_json IS NOT NULL
-          AND link.docket_id IS NOT NULL
-          AND TRIM(link.docket_id) <> ''
-        ORDER BY docket_id, fr.publication_date DESC
-    ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
+            fr.executive_order_number,
+            CASE WHEN link.pos <= len(fr.printed) THEN link.pos - 1 END AS docket_source_ordinal,
+            CASE WHEN link.pos > len(fr.printed) THEN 'regulations_dot_gov_info'
+                 WHEN link.docket_id = fr.stated THEN 'both'
+                 ELSE 'printed' END AS link_source
+        FROM fr, UNNEST(list_append(fr.printed,
+            CASE WHEN NOT list_contains(fr.printed, fr.stated)
+                      AND NOT contains(upper(fr.stated), '_FRDOC_') THEN fr.stated END
+        )) WITH ORDINALITY AS link(docket_id, pos)
+        WHERE link.docket_id IS NOT NULL AND TRIM(link.docket_id) <> ''
+        ORDER BY docket_id, fr.publication_date DESC, fr.document_number, docket_source_ordinal
     """
-    con.execute(query)
+    con.sql(query).write_parquet(str(out_file), compression="zstd", row_group_size=50_000)
     con.close()
 
     rows = pq.ParquetFile(out_file).metadata.num_rows
