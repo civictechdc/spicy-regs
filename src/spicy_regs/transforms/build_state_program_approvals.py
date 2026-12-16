@@ -136,8 +136,8 @@ def select_rows(fr_file: Path) -> list[dict]:
     return rows
 
 
-def load_prior_citations(prior_file: Path) -> dict[tuple[str, str], tuple[str, str | None]]:
-    """Parsed citations from the prior table, keyed by (document_number, jurisdiction).
+def load_prior_citations(prior_file: Path) -> dict[tuple[str, str, str], tuple[str, str | None]]:
+    """Parsed citations from the prior table, keyed by (document_number, publication_date, jurisdiction).
 
     Returns ``{}`` when the prior table was written by a different parser version.
     """
@@ -151,10 +151,14 @@ def load_prior_citations(prior_file: Path) -> dict[tuple[str, str], tuple[str, s
         )
         return {}
     table = pq.read_table(
-        prior_file, columns=["document_number", "jurisdiction", "state_citations_json", "state_effective_date"]
+        prior_file,
+        columns=["document_number", "publication_date", "jurisdiction", "state_citations_json", "state_effective_date"],
     )
     return {
-        (r["document_number"], r["jurisdiction"]): (r["state_citations_json"], r["state_effective_date"])
+        (r["document_number"], r["publication_date"], r["jurisdiction"]): (
+            r["state_citations_json"],
+            r["state_effective_date"],
+        )
         for r in table.to_pylist()
         if r["state_citations_json"] is not None
     }
@@ -162,7 +166,7 @@ def load_prior_citations(prior_file: Path) -> dict[tuple[str, str], tuple[str, s
 
 def attach_citations(
     rows: list[dict],
-    prior: Mapping[tuple[str, str], tuple[str, str | None]],
+    prior: Mapping[tuple[str, str, str], tuple[str, str | None]],
     fetch: Fetch,
     *,
     pause_s: float = FETCH_PAUSE_S,
@@ -180,7 +184,7 @@ def attach_citations(
     for row in rows:
         if row["jurisdiction"] not in CITATION_STATES:
             continue
-        cached = prior.get((row["document_number"], row["jurisdiction"]))
+        cached = prior.get((row["document_number"], row["publication_date"], row["jurisdiction"]))
         if cached is not None:
             row["state_citations_json"], row["state_effective_date"] = cached
             reused += 1
@@ -247,11 +251,11 @@ def build_state_program_approvals(output_dir: Path, *, fetch: Fetch | None = Non
     logger.info(
         "State programs: {:,} rows across {:,} documents",
         len(rows),
-        len({r["document_number"] for r in rows}),
+        len({(r["document_number"], r["publication_date"]) for r in rows}),
     )
 
     prior_file = output_dir / "_state_program_approvals_prior.parquet"
-    prior: dict[tuple[str, str], tuple[str, str | None]] = {}
+    prior: dict[tuple[str, str, str], tuple[str, str | None]] = {}
     if prior_file.exists() or r2.download(OUTPUT, prior_file):
         prior = load_prior_citations(prior_file)
         prior_file.unlink(missing_ok=True)
