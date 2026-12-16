@@ -180,7 +180,9 @@ def build_federal_register(output_dir: Path, *, since: date | None = None, until
         # Arrow includes string bounds for the sorted dates. A remote reader
         # can skip unrelated issues instead of downloading the full history.
         batches = con.execute(f"{merged} ORDER BY publication_date DESC, document_number").fetch_record_batch(16_384)
-        with pq.ParquetWriter(candidate, batches.schema, compression="zstd") as writer:
+        with pq.ParquetWriter(
+            candidate, batches.schema, compression="zstd", compression_level=8, use_dictionary=False
+        ) as writer:
             for records in batches:
                 writer.write_batch(records)
         logger.info("Federal Register: {:,} rows", pq.ParquetFile(candidate).metadata.num_rows)
