@@ -9,10 +9,6 @@ on:
       docket:
         description: Optional docket ID
         type: string
-      apply:
-        description: Fetch and insert verified missing records
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -35,7 +31,6 @@ jobs:
         env:
           AGENCY: ${{ inputs.agency }}
           DOCKET: ${{ inputs.docket }}
-          APPLY: ${{ inputs.apply }}
           R2_PUBLIC_URL: ${{ secrets.R2_PUBLIC_URL }}
           R2_CATALOG_URI: ${{ secrets.R2_CATALOG_URI }}
           R2_CATALOG_WAREHOUSE: ${{ secrets.R2_CATALOG_WAREHOUSE }}
@@ -44,7 +39,6 @@ jobs:
         run: |
           args=(--agency="$AGENCY")
           if [[ -n "$DOCKET" ]]; then args+=(--docket="$DOCKET"); fi
-          if [[ "$APPLY" == true ]]; then args+=(--apply); fi
           uv run --frozen python scripts/reconcile_comments.py "${args[@]}"
       - uses: actions/upload-artifact@v7
         if: always()

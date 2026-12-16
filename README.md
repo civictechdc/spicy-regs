@@ -222,19 +222,26 @@ full list and for what adding a new external source touches.
 
 ### Recovering processed comments missing from the catalog
 
-Run **Reconcile processed comments** with an agency and, optionally, a docket
-(e.g. `CMS` and `CMS-2025-1393`). The default audit compares canonical
-Mirrulations comment paths in the published manifest with all catalog IDs.
-Review `missing.csv` before selecting **apply**. A missing ID is a candidate.
-This check cannot find never-listed keys or explain earlier failures.
+Run **Reconcile processed comments** with an agency and optional docket.
+The workflow only audits. It lists processed Mirrulations keys whose comment
+IDs are absent from the Iceberg comments table. A row in `missing.csv` is
+a candidate for recovery. The audit cannot find keys the manifest never
+listed or explain earlier failures.
 
-Apply fetches at most 50,000 candidates, verifies the source IDs, and inserts
-only absent rows. It leaves the manifest and existing comments alone. Inspect
-`rejected.csv` on failure. Valid rows can commit even when other keys fail.
-Rerun the audit after an interruption. Resume any unfinished dedupe swap first.
-The nightly comments mirror publishes the result. Attachment text follows the
-usual backfill. For local use see `scripts/reconcile_comments.py --help` and
-choose a fresh report directory for each run. Keep all catalog writers serialized.
+Review the report and stop other catalog writers before applying a repair.
+Finish any interrupted dedupe swap first. An authorized operator can then
+run the script with the same scope and a fresh report directory.
+
+```sh
+uv run python scripts/reconcile_comments.py --agency CMS --docket CMS-2025-1393 --apply --reports cms-repair
+```
+
+The script checks for missing IDs again, reads up to 50,000 source records
+and inserts only verified, absent rows. It preserves existing comments and
+the manifest. If a record fails verification, the script writes `rejected.csv`
+and exits with an error. Other rows can still commit. Audit again after a
+failure or interruption. The nightly mirror publishes the recovered rows.
+Attachment text follows the usual backfill.
 
 ### Backfilling comment text
 
