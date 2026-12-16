@@ -7,6 +7,7 @@ a document ID or split a printed label into guessed IDs.
 """
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow.parquet as pq
 from loguru import logger
@@ -75,8 +76,18 @@ def build_fr_docket_links(output_dir: Path) -> Path:
         WHERE link.docket_id IS NOT NULL AND TRIM(link.docket_id) <> ''
         ORDER BY docket_id, fr.publication_date DESC, fr.document_number, docket_source_ordinal
     """
-    con.sql(query).write_parquet(str(out_file), compression="zstd", row_group_size=50_000)
-    con.close()
+    # Arrow includes string bounds for the sorted docket IDs. Readers can
+    # skip unrelated groups without fetching the document text in each one.
+    try:
+        with TemporaryDirectory(dir=output_dir) as scratch:
+            candidate = Path(scratch) / out_file.name
+            batches = con.execute(query).fetch_record_batch(16_384)
+            with pq.ParquetWriter(candidate, batches.schema, compression="zstd") as writer:
+                for batch in batches:
+                    writer.write_batch(batch)
+            candidate.replace(out_file)
+    finally:
+        con.close()
 
     rows = pq.ParquetFile(out_file).metadata.num_rows
     logger.info("FR docket links: {:,} rows", rows)

@@ -27,7 +27,12 @@ def test_links_keep_printed_positions_and_separate_ids(tmp_path, legacy):
     if not legacy:
         table = table.append_column(field, pa.array(["FDA-1999-D-0065", "X", "Y", "EPA_FRDOC_0001", None]))
     pq.write_table(table, tmp_path / "federal_register.parquet")
-    result = pq.read_table(build_fr_docket_links(tmp_path)).to_pylist()
+    path = build_fr_docket_links(tmp_path)
+    result = pq.read_table(path).to_pylist()
+    # Remote readers can skip a row group only when its docket bounds are present.
+    group = pq.read_metadata(path).row_group(0)
+    ids = group.column(pq.read_schema(path).get_field_index("docket_id")).statistics
+    assert (ids.min, ids.max) == ("Docket No. 99D-1540", "a; b")
     assert [(r["publication_date"], r["docket_id"], r["docket_source_ordinal"], r["link_source"]) for r in result] == [
         ("1999-06-04", labels[1], 1, "printed"),
         ("1999-06-04", labels[3], 3, "printed"),
