@@ -5,7 +5,7 @@ was produced by a separate ingestion path and only consumed here (see
 ``transforms/build_fr_docket_links``); this reader lets this repo produce it.
 
 The reader is a *pure source*: it yields raw FR document payloads (dicts) exactly
-as the API returns them. Shaping them into the published 22-column schema is the
+as the API returns them. Shaping them into the published schema is the
 job of :func:`~spicy_regs.transforms.build_federal_register.build_federal_register`.
 
 The FR documents endpoint truncates any single query to a bounded number of
@@ -54,6 +54,7 @@ FIELDS = (
     "agencies",
     "agency_names",
     "docket_ids",
+    "regulations_dot_gov_info",
     "regulation_id_numbers",
     "cfr_references",
     "html_url",

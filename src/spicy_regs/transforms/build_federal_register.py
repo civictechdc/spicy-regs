@@ -1,8 +1,7 @@
 """Transform: build ``federal_register.parquet`` from the FR REST API.
 
-Produces the exact 22 all-VARCHAR columns the existing consumers expect (the
-``fr-docket-links`` rollup and the UI's ``normalizeFRRow``), so bringing FR
-ingestion in-repo is a drop-in replacement for the former external path.
+A document can print one docket label and supply a different Regulations.gov
+ID. Preserve the original array and the separately supplied ID.
 
 A normal refresh revisits a short overlap. An explicit closed date range
 repairs history without fetching newer years. Both replace only the same
@@ -34,8 +33,7 @@ OUTPUT = "federal_register.parquet"
 # documents added/corrected after their nominal publication date are picked up.
 OVERLAP_DAYS = 7
 
-# The published schema: 22 columns, all VARCHAR, in the exact order the existing
-# table uses.
+# Append fields so the original columns keep their positions.
 COLUMNS = (
     "document_number",
     "title",
@@ -59,8 +57,10 @@ COLUMNS = (
     "subtype",
     "executive_order_number",
     "modify_date",
+    "regulations_dot_gov_docket_id",
 )
 _SCHEMA = pa.schema([(c, pa.string()) for c in COLUMNS])
+_FRESH_SCHEMA = _SCHEMA.append(pa.field("_has_info", pa.bool_()))
 
 
 def _s(value: object) -> str | None:
@@ -72,6 +72,12 @@ def _s(value: object) -> str | None:
 
 def _shape(doc: dict) -> dict:
     """Map one raw FR API document onto the published column shape."""
+    info = doc.get("regulations_dot_gov_info")
+    if info is not None and not isinstance(info, dict):
+        raise ValueError("Expected an object or null for regulations_dot_gov_info")
+    docket = (info or {}).get("docket_id")
+    if docket is not None and not isinstance(docket, str):
+        raise ValueError("Expected a string or null for regulations_dot_gov_info.docket_id")
     agencies = doc.get("agencies") or []
     slugs = ",".join(a["slug"] for a in agencies if isinstance(a, dict) and a.get("slug"))
     return {
@@ -97,6 +103,7 @@ def _shape(doc: dict) -> dict:
         "subtype": doc.get("subtype"),
         "executive_order_number": _s(doc.get("executive_order_number")),
         "modify_date": None,
+        "regulations_dot_gov_docket_id": docket if docket and docket.strip() else None,
     }
 
 
@@ -120,7 +127,10 @@ def build_federal_register(output_dir: Path, *, since: date | None = None, until
             raise RuntimeError("A bounded Federal Register repair requires the existing public table")
 
         if have_prior:
-            con.read_parquet(str(prior)).create_view("held")
+            held = con.read_parquet(str(prior))
+            if "regulations_dot_gov_docket_id" not in held.columns:
+                held = held.project("*, NULL::VARCHAR AS regulations_dot_gov_docket_id")
+            held.create_view("held")
             # Check only the identity columns. A malformed prior must not silently
             # trigger a full download or make the anti-join retain ambiguous rows.
             summary = con.execute("""
@@ -141,14 +151,14 @@ def build_federal_register(output_dir: Path, *, since: date | None = None, until
 
         reader = FederalRegisterReader(since=since or FR_EPOCH, until=until)
         batch = []
-        with pq.ParquetWriter(fresh, _SCHEMA, compression="zstd") as writer:
+        with pq.ParquetWriter(fresh, _FRESH_SCHEMA, compression="zstd") as writer:
             for doc in reader.iter_records():
-                batch.append(_shape(doc))
+                batch.append({**_shape(doc), "_has_info": "regulations_dot_gov_info" in doc})
                 if len(batch) == 2_000:
-                    writer.write_table(pa.Table.from_pylist(batch, schema=_SCHEMA))
+                    writer.write_table(pa.Table.from_pylist(batch, schema=_FRESH_SCHEMA))
                     batch.clear()
             if batch:
-                writer.write_table(pa.Table.from_pylist(batch, schema=_SCHEMA))
+                writer.write_table(pa.Table.from_pylist(batch, schema=_FRESH_SCHEMA))
         if not pq.ParquetFile(fresh).metadata.num_rows and (not have_prior or until is not None):
             raise ValueError("Federal Register import returned no records")
 
@@ -158,9 +168,12 @@ def build_federal_register(output_dir: Path, *, since: date | None = None, until
         cols = ", ".join(COLUMNS)
         merged = f"SELECT {cols} FROM fresh"
         if have_prior:
-            # The REST API cannot refresh modify_date. Only read the old
-            # identity and timestamp columns for this side of the join.
-            merged = f"""SELECT f.* REPLACE (h.modify_date AS modify_date)
+            # The API omits modify_date. Preserve the old docket ID only when
+            # the entire field is absent. Explicit nulls clear it on this issue.
+            merged = f"""SELECT f.* EXCLUDE (_has_info) REPLACE (
+                               h.modify_date AS modify_date,
+                               IF(f._has_info, f.regulations_dot_gov_docket_id,
+                                  h.regulations_dot_gov_docket_id) AS regulations_dot_gov_docket_id)
                            FROM fresh f LEFT JOIN held h USING (document_number, publication_date)
                            UNION ALL SELECT {cols} FROM held
                            ANTI JOIN fresh USING (document_number, publication_date)"""

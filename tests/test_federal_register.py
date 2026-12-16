@@ -188,3 +188,41 @@ def test_reader_rejects_a_whole_empty_month(monkeypatch):
     monkeypatch.setattr(reader, "_page_window", lambda *args: ([], 0))
     with pytest.raises(ValueError, match="Empty Federal Register month"):
         list(reader.iter_records())
+
+
+def test_docket_id_survives_old_schema_and_refresh_by_issue(tmp_path, monkeypatch):
+    import shutil
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pytest
+    from spicy_regs.sources.federal_register import FIELDS
+    from spicy_regs.transforms.build_federal_register import _SCHEMA, build_federal_register, r2
+
+    assert "regulations_dot_gov_info" in FIELDS
+    field = "regulations_dot_gov_docket_id"
+    old = tmp_path / "old.parquet"
+    first = dict(_RAW_DOC, publication_date="2024-02-29")
+    prior = pa.Table.from_pylist([_shape(first), _shape(_RAW_DOC)], schema=_SCHEMA).drop([field])
+    pq.write_table(prior, old)
+    monkeypatch.setattr(r2, "download", lambda _, path: shutil.copyfile(old, path))
+    incoming = dict(first, regulations_dot_gov_info={"docket_id": "FDA-1999-D-0065"})
+    monkeypatch.setattr(FederalRegisterReader, "iter_records", lambda _: iter([incoming]))
+
+    day = date(2024, 2, 29)
+    result = build_federal_register(tmp_path, since=day, until=day)
+    table = pq.read_table(result)
+    assert table.schema == _SCHEMA
+    assert table[field].to_pylist() == [None, "FDA-1999-D-0065"]
+    assert table.drop([field]).to_pylist() == prior.to_pylist()[::-1]
+    for info, expected in [
+        ({}, "FDA-1999-D-0065"),
+        ({"regulations_dot_gov_info": None}, None),
+        ({"regulations_dot_gov_info": {"document_id": "EPA-2020-1234-0001"}}, None),
+    ]:
+        shutil.copyfile(result, old)
+        incoming = dict(first, **info)
+        assert pq.read_table(build_federal_register(tmp_path))[field].to_pylist() == [None, expected]
+    incoming = dict(first, regulations_dot_gov_info={"docket_id": ["a", "b"]})
+    with pytest.raises(ValueError, match="docket_id"):
+        build_federal_register(tmp_path)
+    assert result.read_bytes() == old.read_bytes()
