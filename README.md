@@ -241,6 +241,12 @@ and both SHA-256 hashes. The original stays unchanged.
 
 Use `timetable_json` to see the original schedule. A day of `00` means only
 the month is known. The convenience date columns use the first of the month.
+They omit impossible dates and years outside 1900 through 2100. Recovery
+also recalculates invalid dates carried over from older files.
+
+The file keeps the latest edition together, then groups older records by
+Regulation Identifier Number (RIN) so a reader can skip unrelated rows.
+Use `ORDER BY agenda_edition DESC` for a chronological list.
 
 Regular rollups default to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 full list and for what adding a new external source touches.

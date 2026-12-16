@@ -664,3 +664,31 @@ def test_local_xml_limits_repair_to_exact_bytes_and_leaves_original(tmp_output, 
     assert xml.read_bytes() == original
     assert "Department’s Rule" in pq.read_table(tmp_output / build_mod.OUTPUT, columns=["title"]).column(0).to_pylist()
     assert digest in warnings[0] and sha256(original.replace(b"\x19", "’".encode())).hexdigest() in warnings[0]
+
+
+def test_recovery_preserves_source_dates_and_drops_impossible_projections(tmp_output, monkeypatch):
+    dates = ["07/00/2026", "04/00/3000", "02/30/2026", "01/31/0000", "12/00/9999", "04/34/2026"]
+    timetable = [{"date": raw} for raw in dates]
+    prior = tmp_output / "prior.parquet"
+    current = _shape(
+        {"rin": "1545-BS04", "agenda_edition": "202510", "publication_id": "202510", "timetable": timetable}
+    )
+    assert current["first_action_date"] == "2026-07-01" and current["next_action_date"] is None
+    pq.write_table(pa.Table.from_pylist([{**current, "next_action_date": "3000-04-01"}], schema=_SCHEMA), prior)
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda *_: _FIXTURE_XML.replace(b"202510", b"202504"))
+    out = build_mod.recover_edition(edition="202504", prior=prior, output_dir=tmp_output)
+    assert pq.read_table(out).to_pylist()[0] == current
+    assert json.loads(current["timetable_json"]) == timetable
+    assert pq.read_table(prior).to_pylist()[0]["next_action_date"] == "3000-04-01"
+
+
+def test_latest_edition_and_prior_rin_history_have_usable_row_group_bounds(tmp_output, monkeypatch):
+    _write_prior(tmp_output, ["202510", "202504", "202410"], rins=("1111-AA01", "2222-AA02"))
+    monkeypatch.setattr(build_mod, "_ROW_GROUP_SIZE", 2)
+    monkeypatch.setattr(build_mod, "discover_editions", lambda **_: ())
+    path = build_mod.build_unified_agenda(tmp_output)
+    with pq.ParquetFile(path) as result:
+        for i, field, value in [(0, "agenda_edition", "202510"), (1, "rin", "1111-AA01"), (2, "rin", "2222-AA02")]:
+            column = result.schema_arrow.get_field_index(field)
+            stats = result.metadata.row_group(i).column(column).statistics
+            assert stats.min == stats.max == value

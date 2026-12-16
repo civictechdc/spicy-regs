@@ -49,6 +49,7 @@ from spicy_regs.sources.unified_agenda import (
 )
 
 OUTPUT = "unified_agenda.parquet"
+_ROW_GROUP_SIZE = 16_384
 
 # The published schema: 17 columns, all VARCHAR; array-valued fields serialized
 # as JSON strings. Primary / dedup key is (rin, agenda_edition).
@@ -96,12 +97,41 @@ def _iso_dates(timetable: list) -> list[str]:
         m = _MDY.match(raw.strip())
         if not m:
             continue
-        month, day, year = int(m.group(1)), int(m.group(2)), m.group(3)
-        if not 1 <= month <= 12:
+        month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        # The exports contain placeholder years such as 0000 and 9999.
+        # Keep the source strings in timetable_json, including month-only days.
+        if not 1900 <= year <= 2100:
             continue
-        day = min(max(day, 1), 31)  # clamp; ``00`` (month-only) becomes the 1st
-        dates.add(f"{year}-{month:02d}-{day:02d}")
+        try:
+            dates.add(date(year, month, day or 1).isoformat())
+        except ValueError:
+            continue
     return sorted(dates)
+
+
+def _action_dates(timetable: list) -> tuple[str | None, str | None]:
+    dates = _iso_dates(timetable)
+    return (dates[0] if dates else None, dates[1] if len(dates) > 1 else None)
+
+
+def _correct_prior_dates(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Earlier exports used invalid years in derived fields. Keep every source field."""
+    columns = ("first_action_date", "next_action_date")
+    first, second = (batch.column(name).to_pylist() for name in columns)
+    changed = False
+    for i, pair in enumerate(zip(first, second, strict=True)):
+        try:
+            if all(value is None or 1900 <= date.fromisoformat(value).year <= 2100 for value in pair):
+                continue
+        except ValueError:
+            pass
+        raw = batch.column("timetable_json")[i].as_py()
+        first[i], second[i] = _action_dates(json.loads(raw or "[]"))
+        changed = True
+    if changed:
+        for name, values in zip(columns, (first, second), strict=True):
+            batch = batch.set_column(batch.schema.get_field_index(name), name, pa.array(values, type=pa.string()))
+    return batch
 
 
 def _shape(doc: dict) -> dict:
@@ -113,12 +143,7 @@ def _shape(doc: dict) -> dict:
     ``url`` is the deterministic per-RIN reginfo detail page.
     """
     timetable = doc.get("timetable") or []
-    dates = _iso_dates(timetable)
-    first_action = dates[0] if dates else None
-    next_action = None
-    if dates:
-        earliest = dates[0]  # str, not str | None — keeps the comparison well-typed
-        next_action = next((d for d in dates if d > earliest), None)
+    first_action, next_action = _action_dates(timetable)
 
     rin = _s(doc.get("rin"))
     edition = _s(doc.get("agenda_edition"))
@@ -237,22 +262,26 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
         else:
             union = f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
 
-        con.execute(
-            f"""
-            COPY (
-                SELECT {cols} FROM (
-                    SELECT {cols}, ROW_NUMBER() OVER (
-                        PARTITION BY rin, agenda_edition ORDER BY _src DESC
-                    ) AS _rn
-                    FROM ({union})
-                    WHERE rin IS NOT NULL
-                )
-                WHERE _rn = 1
-                ORDER BY agenda_edition DESC, rin
-            ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
-            """
-        )
-        con.close()
+        # Keep the newest edition together. Group the remaining history by
+        # RIN. Arrow writes string bounds so readers can skip unrelated groups.
+        query = f"""
+            SELECT {cols} FROM (
+                SELECT {cols}, ROW_NUMBER() OVER (
+                    PARTITION BY rin, agenda_edition ORDER BY _src DESC
+                ) AS _rn
+                FROM ({union})
+                WHERE rin IS NOT NULL
+            )
+            WHERE _rn = 1
+            ORDER BY (agenda_edition = max(agenda_edition) OVER ()) DESC, rin, agenda_edition DESC
+        """
+        try:
+            batches = con.execute(query).fetch_record_batch(_ROW_GROUP_SIZE)
+            with pq.ParquetWriter(out_file, _SCHEMA, compression="zstd") as writer:
+                for batch in batches:
+                    writer.write_batch(_correct_prior_dates(batch))
+        finally:
+            con.close()
     finally:
         # Housekeeping, on success *and* on the raise paths above: a leftover
         # _ua_prior.parquet would be reused as a stale prior by a later local run.
