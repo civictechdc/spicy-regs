@@ -231,7 +231,7 @@ the bucket's `derived-data` prefix — no PDF download, no JSON re-ingest):
 uv run spicy-regs download --types comments     # grab the published parquet
 uv run backfill-comment-text                     # fill text_content in place
 uv run backfill-comment-text --limit 5000        # cap work for a trial run
-uv run backfill-comment-text --upload            # republish to R2 (needs credentials)
+uv run backfill-comment-text --use-iceberg       # update the catalog for the next mirror
 ```
 
 It's incremental and re-runnable — rows with a `text_extraction_status` are
@@ -249,6 +249,39 @@ uv run backfill-document-subtype apply --upload         # republish to R2 (needs
 ```
 
 The `Backfill documents.subtype (manual)` workflow runs the same two steps.
+
+### Publishing comments
+
+Only **Publish comments mirror** publishes the flat file, agency files and
+`comments_index.parquet`. The catalog may advance between publications. The
+former seed `--upload-index` and local text backfill `--upload` options are
+retired. Use the catalog path, then run the mirror workflow. Run a dry build
+with `uv run python scripts/publish_comments_mirror.py --skip-upload`.
+
+The script exports comments once, then builds the monthly index, daily
+counts and agency files from that copy. It checks each agency's row count
+against the previous index before uploading anything. The new index stores
+totals for each agency in `spicy_regs.comments_agency_rows`, including
+comments without a docket or posting date.
+
+The separate daily job still publishes `docket_daily_comment_volume.parquet`.
+Keep `COMMENTS_MIRROR_DAILY` off until operators can read immutable copies
+and have tested restoring a full release. Setting the repository variable
+to `true` makes the mirror job publish this file and skips the separate job.
+
+The script uploads the index last. Its `spicy_regs.comments_etags` footer
+maps the current files to their version tags (ETags). A removed agency's
+old URL can still exist. Use only the listed paths and check their HTTP
+ETags before and after reading. Run one upload at a time. The URLs change
+individually, so readers can see a mix of releases if an upload stops.
+Retry the full mirror job if the files remain out of sync.
+
+Run `uv run python scripts/check_comments_freshness.py --public` after
+publication. The scheduled check compares public ETags, counts by
+agency, docket and posting month, and comment ID uniqueness within each
+agency. Rows missing any grouping field remain in the flat file and stay
+outside the index. Without `--public` the script checks the configured
+query service's data, which can include newer catalog rows.
 
 ### Working on the data dictionary
 

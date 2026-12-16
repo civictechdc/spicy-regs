@@ -471,11 +471,6 @@ def main() -> None:
         help="Comma-separated agency codes to limit the --use-iceberg backfill (default: all)",
     )
     parser.add_argument(
-        "--upload",
-        action="store_true",
-        help="Published-Parquet path only: upload changed partitions + index to R2 (needs credentials)",
-    )
-    parser.add_argument(
         "--discover-from-derived",
         action="store_true",
         help="Find candidates by text_extraction_status alone, dropping the attachments_json "
@@ -505,17 +500,13 @@ def main() -> None:
     # Prefer the Hive-partitioned layout, fall back to the monolithic file.
     partition_dir = args.output_dir / "comments" / "agency"
     if partition_dir.exists():
-        _, changed = backfill_comment_partitions(
+        backfill_comment_partitions(
             partition_dir,
             limit=args.limit,
             max_workers=args.max_workers,
             overwrite=args.overwrite,
             discover_from_derived=args.discover_from_derived,
         )
-        if args.upload and changed:
-            from spicy_regs.sources.r2 import upload_comment_partitions
-
-            upload_comment_partitions(args.output_dir, changed)
     else:
         backfill_comments_parquet(
             args.output_dir / "comments.parquet",
@@ -524,10 +515,6 @@ def main() -> None:
             overwrite=args.overwrite,
             discover_from_derived=args.discover_from_derived,
         )
-        if args.upload:
-            from spicy_regs.sources.r2 import upload_file
-
-            upload_file(args.output_dir / "comments.parquet")
 
 
 if __name__ == "__main__":

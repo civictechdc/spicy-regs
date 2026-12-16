@@ -22,7 +22,6 @@ Usage:
     uv run python scripts/seed_comments_catalog.py
     uv run python scripts/seed_comments_catalog.py --agency OMB        # one agency
     uv run python scripts/seed_comments_catalog.py --append            # add to a non-empty table
-    uv run python scripts/seed_comments_catalog.py --upload-index      # publish the rebuilt index
 """
 
 from __future__ import annotations
@@ -36,7 +35,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from spicy_regs.schemas import COMMENT
-from spicy_regs.sources import iceberg, r2
+from spicy_regs.sources import iceberg
 
 
 def _agencies(con, bucket: str, only: str | None) -> list[str]:
@@ -78,11 +77,6 @@ def main() -> int:
         help="Allow loading into a non-empty catalog table (default: refuse). "
         "The load is idempotent per agency (each agency's rows are replaced), "
         "so this is safe for resuming an interrupted run.",
-    )
-    parser.add_argument(
-        "--upload-index",
-        action="store_true",
-        help="Publish the rebuilt comments_index.parquet to R2 after loading",
     )
     args = parser.parse_args()
 
@@ -145,11 +139,7 @@ def main() -> int:
     finally:
         con.close()
 
-    if args.upload_index:
-        logger.info("Uploading rebuilt comments index to R2...")
-        r2.upload_file(index_file, remote_key="comments_index.parquet")
-
-    logger.info("Done. Verify with: uv run python scripts/check_comments_freshness.py")
+    logger.info("Verify the local seed counts and investigate skipped agencies before publishing a full mirror.")
     return 0
 
 

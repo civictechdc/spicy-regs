@@ -280,7 +280,7 @@ def test_build_comments_index_rebuilds_after_merge(tmp_path, local_catalog) -> N
 
 def test_merge_comments_noop_without_staging(tmp_path) -> None:
     # No staged comments -> returns None and never touches the catalog.
-    assert iceberg.merge_comments(tmp_path / "empty", tmp_path / "out", COMMENT) is None
+    assert iceberg.merge_comments(tmp_path / "empty", COMMENT) is None
 
 
 # --- catalog seed loader ---------------------------------------------------
@@ -432,8 +432,23 @@ def test_export_public_comments_rebuilds_mirror(tmp_path, local_catalog, monkeyp
     # local in-memory one (it closes the connection when done — safe to double-close).
     monkeypatch.setattr(iceberg, "_connect", lambda: con)
 
+    # Simulate a successful new ETL commit between export and indexing.
+    export = iceberg._export_parquet_by_agency
+
+    def advance_catalog(connection, record_type, output_dir):
+        frozen = export(connection, record_type, output_dir)
+        connection.execute(f"""
+            INSERT INTO {iceberg._qualified(COMMENT)}
+            SELECT * REPLACE ('later' AS comment_id)
+            FROM {iceberg._qualified(COMMENT)} WHERE comment_id = 'c3'
+        """)
+        return frozen
+
+    monkeypatch.setattr(iceberg, "_export_parquet_by_agency", advance_catalog)
     out = tmp_path / "output"
     result = iceberg.export_public_comments(out, COMMENT)
+    assert pl.read_parquet(result["index"])["row_count"].sum() == 3
+    assert pl.read_parquet(result["daily"])["comment_count"].sum() == 3
 
     assert result["comments"] == out / "comments.parquet"
     assert result["index"] == out / "comments_index.parquet"
@@ -1055,9 +1070,9 @@ def test_merge_comments_retries_a_transient_catalog_error(tmp_path, local_catalo
     staging = tmp_path / "staging"
     _write_comment_staging(staging, "EPA", [_comment("EPA-1-0001", "EPA-1", "EPA", "2025-01-01")])
 
-    out = iceberg.merge_comments(staging, tmp_path / "out", COMMENT)
+    monkeypatch.setattr(iceberg, "_build_comments_index", lambda *args: pytest.fail("full index scan at ingest"))
+    iceberg.merge_comments(staging, COMMENT)
 
-    assert out is not None and out.exists()
     assert flaky.connects == 2
     assert local_catalog.execute(f"SELECT count(*) FROM {iceberg._qualified(COMMENT)}").fetchone()[0] == 1
 
@@ -1099,7 +1114,7 @@ def test_export_parquet_by_agency_matches_global_sort(tmp_path, local_catalog) -
     codes that aren't path-safe."""
     con = local_catalog
     iceberg._ensure_table(con, COMMENT)
-    agencies = ["EPA", "OMB", "ACF", "A/B 'x'", None]
+    agencies = ["EPA", "OMB", "ACF", "A/B 'x'", None, "", "Å", "A", "AA"]
     rows = []
     for i in range(60):
         agency = agencies[i % len(agencies)]
