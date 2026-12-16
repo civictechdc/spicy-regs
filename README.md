@@ -207,25 +207,6 @@ Useful flags (`uv run run-pipeline --help` for the full list):
 | `--chunk-size 50000` | Bounded-memory comment ingest for very large agencies |
 | `--no-enrich-text` | Skip filling comment `text_content` from Mirrulations' pre-extracted attachment text |
 
-### Publishing versioned files
-
-Each `manifest.json` names the files a reader should open. The upload script
-claims `manifest.json.writer` beside it before reading the previous manifest.
-The claim lasts through cleanup. Only one script can hold it at a time.
-A second writer should retry the full publication after the first finishes.
-This guard covers one manifest. Keep a single job in charge of related tables
-and stop older upload scripts that bypass the guard.
-
-If cleanup fails, the new release stays available. The script saves failed
-keys in the writer file and retries them next time, even on an unchanged
-release. It skips any file the current release or its retained history uses.
-
-A process that stops abruptly can leave a nonempty `owner` in the writer
-file. Claims never expire automatically. Pause writers for that manifest,
-confirm the previous process has stopped and check its last upload before
-clearing the owner. Preserve the `retry` list and use `If-Match` with the
-writer file's current ETag. If the version changed, stop and check again.
-
 ### Rollups
 
 Rollups are decoupled from the main ETL — each is its own console script and its
@@ -279,6 +260,25 @@ uv run --group docs mkdocs serve    # preview at 127.0.0.1:8000
 
 Edit descriptions in `data_dictionary/descriptions.yaml`. CI fails if they drift
 from the schema.
+
+### Publishing versioned files
+
+Each `manifest.json` names the files a reader should open. The upload script
+claims `manifest.json.writer` beside it before reading the previous manifest.
+The claim lasts through cleanup. Only one script can hold it at a time.
+A second writer should retry the full publication after the first finishes.
+This guard covers one manifest. Keep a single job in charge of related tables
+and stop older upload scripts that bypass the guard.
+
+If cleanup fails, the new release stays available. The script saves failed
+keys in the writer file and retries them next time, even on an unchanged
+release. It skips any file the current release or its retained history uses.
+
+A process that stops abruptly can leave a nonempty `owner` in the writer
+file. Claims never expire automatically. Pause writers for that manifest,
+confirm the previous process has stopped and check its last upload before
+clearing the owner. Preserve the `retry` list and use `If-Match` with the
+writer file's current ETag. If the version changed, stop and check again.
 
 ## Use it from an AI assistant
 
