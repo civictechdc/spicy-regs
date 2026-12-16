@@ -23,17 +23,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from os import getenv
 from pathlib import Path
 from typing import Any, TypedDict, cast
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from loguru import logger
 
 from spicy_regs.sources import r2
@@ -95,6 +97,7 @@ class PendingUpload:
     sha256: str
     size_bytes: int
     prior_entry: dict[str, Any] | None
+    alias_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -285,12 +288,60 @@ def _reconcile_retention(
     return kept, expired
 
 
+@contextmanager
+def _writer(client: Any, bucket: str, spec: _PublishSpec) -> Iterator[set[str]]:
+    """Hold one writer from the first manifest read through cleanup, including on rollback.
+
+    A conditional manifest write alone would still let an old cleaner delete a file
+    after a newer run reactivated it. A stopped writer needs operator recovery.
+    """
+    key = spec.manifest_key + ".writer"
+    try:
+        prior = client.get_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") not in _NOT_FOUND_CODES:
+            raise
+        pending: set[str] = set()
+        condition = {"IfNoneMatch": "*"}
+    else:
+        state = json.loads(prior["Body"].read())
+        if not isinstance(state, dict) or state.get("owner") != "":
+            raise RuntimeError(f"Another writer holds {key}. Retry after it finishes.")
+        names = state.get("retry")
+        if not isinstance(names, list) or not all(isinstance(k, str) and spec.key_pattern.fullmatch(k) for k in names):
+            raise ValueError(f"Invalid cleanup list in {key}")
+        pending = set(cast(list[str], names))
+        condition = {"IfMatch": prior["ETag"]}
+
+    def save(owner: str, **match: str) -> str:
+        body = json.dumps({"owner": owner, "retry": sorted(pending)}).encode()
+        return client.put_object(Bucket=bucket, Key=key, Body=body, **match)["ETag"]
+
+    tag = save(uuid4().hex, **condition)
+    try:
+        yield pending
+    finally:
+        # A retried release must never unlock a subsequent writer.
+        save("", IfMatch=tag)
+
+
+def _alias_matches(client: Any, bucket: str, key: str, sha256: str, size: int) -> bool:
+    """Legacy uploads can replace or remove a fixed-name file without changing its manifest."""
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in _NOT_FOUND_CODES:
+            return False
+        raise
+    return head["ContentLength"] == size and head.get("Metadata", {}).get("sha256") == sha256
+
+
 def _delete_expired_keys(
-    client: Any, bucket: str, expired_keys: Sequence[str], key_pattern: re.Pattern[str], active_keys: set[str]
+    client: Any, bucket: str, expired_keys: set[str], key_pattern: re.Pattern[str], active_keys: set[str]
 ) -> int:
     """Delete expired immutable keys after re-checking prefix and active-key guards."""
     deleted = 0
-    for key in expired_keys:
+    for key in sorted(expired_keys):
         if not key_pattern.fullmatch(key):
             raise ValueError(f"Refusing to delete key outside expected prefix: {key!r}")
         if key in active_keys:
@@ -300,7 +351,12 @@ def _delete_expired_keys(
             deleted += 1
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code", "") not in _NOT_FOUND_CODES:
-                raise
+                logger.warning("Cleanup failed for {}, retry on next publication: {}", key, exc)
+                continue
+        except BotoCoreError as exc:
+            logger.warning("Cleanup failed for {}, retry on next publication: {}", key, exc)
+            continue
+        expired_keys.remove(key)
     return deleted
 
 
@@ -310,12 +366,10 @@ def _commit_swap(
     spec: _PublishSpec,
     uploads: Sequence[PendingUpload],
     manifest: dict[str, Any],
-    expired_keys: Sequence[str],
-    active_keys: set[str],
     options: PublishOptions,
     ingested_at: str,
-) -> int:
-    """Execute the 3-step R2 swap (shrink-guard+immutable -> legacy+manifest+purge -> GC)."""
+) -> None:
+    """Check sizes, upload files, commit the manifest and refresh the public URLs."""
     # Step 1a: validate shrink guards once per changed artifact before any upload starts.
     for upload in uploads:
         guard_key = upload.legacy_key if options.write_legacy_alias else upload.immutable_key
@@ -342,7 +396,8 @@ def _commit_swap(
 
     # Step 1b: upload content-addressed immutable objects (edge-cacheable, never purged).
     for upload in uploads:
-        _upload(upload, upload.immutable_key, IMMUTABLE_CACHE_CONTROL)
+        if not upload.alias_only:
+            _upload(upload, upload.immutable_key, IMMUTABLE_CACHE_CONTROL)
 
     # Step 2: upload optional legacy aliases, commit manifest, then issue one batched purge.
     keys_to_purge: list[str] = []
@@ -365,9 +420,6 @@ def _commit_swap(
     if public_url:
         r2.purge_urls([f"{public_url}/{key}" for key in keys_to_purge])
 
-    # Step 3: delete expired retired objects only after manifest commit succeeds.
-    return _delete_expired_keys(client, bucket, expired_keys, spec.key_pattern, active_keys)
-
 
 def _publish(spec: _PublishSpec, staged_files: dict[str, Path], options: PublishOptions) -> dict[str, Any] | None:
     days = options.retention_days
@@ -378,14 +430,27 @@ def _publish(spec: _PublishSpec, staged_files: dict[str, Path], options: Publish
         logger.warning("Skipping immutable publish (R2 credentials not configured): {}", spec.name)
         return None
 
+    bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
+    client = r2.get_r2_client()
+    with _writer(client, bucket, spec) as pending:
+        return _publish_locked(client, bucket, spec, staged_files, options, parsed_ingested, pending)
+
+
+def _publish_locked(
+    client: Any,
+    bucket: str,
+    spec: _PublishSpec,
+    staged_files: dict[str, Path],
+    options: PublishOptions,
+    parsed_ingested: datetime | None,
+    pending: set[str],
+) -> dict[str, Any]:
     clock = options.now if options.now is not None else (parsed_ingested or datetime.now(timezone.utc))
     now_utc = _ensure_utc(clock)
     now_iso = _format_timestamp(now_utc)
-    delete_after_iso = _format_timestamp(now_utc + timedelta(days=days))
+    delete_after_iso = _format_timestamp(now_utc + timedelta(days=options.retention_days))
     metadata_ingested_at = options.ingested_at if options.ingested_at is not None else now_iso
 
-    bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
-    client = r2.get_r2_client()
     prior = _load_prior_manifest(client, bucket, spec)
 
     occupied: dict[str, str | None] = {}
@@ -419,6 +484,24 @@ def _publish(spec: _PublishSpec, staged_files: dict[str, Path], options: Publish
         legacy_key = spec.legacy_template.format(item=item_id)
         if prior_entry is not None and prior_entry["sha256"] == sha256:
             immutable_key = prior_entry["key"]
+            # An old cleanup race could leave the active manifest pointing to a missing file.
+            remote_size = r2._get_remote_size(client, bucket, immutable_key)
+            if remote_size is not None and remote_size != size_bytes:
+                raise ValueError(f"Unexpected size at immutable key {immutable_key}")
+            if remote_size is None or (
+                options.write_legacy_alias and not _alias_matches(client, bucket, legacy_key, sha256, size_bytes)
+            ):
+                uploads.append(
+                    PendingUpload(
+                        local_path,
+                        immutable_key,
+                        legacy_key,
+                        sha256,
+                        size_bytes,
+                        prior_entry,
+                        alias_only=remote_size is not None,
+                    )
+                )
             needs_modify = spec.is_sharded and "max_modify_date" not in prior_entry
             rows, scanned_max = _parquet_stats(local_path, include_max_modify_date=needs_modify)
             max_modify_date = scanned_max if needs_modify else prior_entry.get("max_modify_date")
@@ -478,16 +561,18 @@ def _publish(spec: _PublishSpec, staged_files: dict[str, Path], options: Publish
             "history": kept,
         }
 
-    if not dirty:
-        if spec.is_sharded:
-            logger.info("Unchanged {} ({} shard(s), skipped upload)", spec.name, len(active))
-        else:
-            logger.info("Unchanged {} (skipped upload, sha256={})", spec.name, active[spec.name]["sha256"][:12])
-        return manifest
+    if dirty:
+        _commit_swap(client, bucket, spec, uploads, manifest, options, metadata_ingested_at)
 
-    deleted = _commit_swap(client, bucket, spec, uploads, manifest, expired, active_keys, options, metadata_ingested_at)
+    # Only a committed manifest can retire files. Always retry failed deletes,
+    # excluding any key restored by a rollback.
+    pending.difference_update(active_keys)
+    pending.difference_update(item["key"] for item in kept)
+    pending.update(expired)
+    deleted = _delete_expired_keys(client, bucket, pending, spec.key_pattern, active_keys)
     logger.info(
-        "Published {} (uploaded={}, unchanged={}, deleted={})",
+        "{} {} (uploaded={}, unchanged={}, deleted={})",
+        "Published" if dirty else "Unchanged",
         spec.name,
         len(uploads),
         len(active) - len(uploads),

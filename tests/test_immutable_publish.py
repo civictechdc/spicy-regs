@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import re
@@ -64,25 +65,37 @@ class _FakeR2Client:
         self.head_keys.append(Key)
         if Key not in self.objects:
             raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
-        return {"ContentLength": len(self.objects[Key])}
+        return {"ContentLength": len(self.objects[Key]), "Metadata": self.metadata.get(Key, {}).get("Metadata", {})}
 
     def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
         if self.get_error_code or Key not in self.objects:
             code = self.get_error_code or "NoSuchKey"
             raise ClientError({"Error": {"Code": code, "Message": code}}, "GetObject")
-        return {"Body": io.BytesIO(self.objects[Key])}
+        return {"Body": io.BytesIO(self.objects[Key]), "ETag": self._etag(Key)}
+
+    def _etag(self, key: str) -> str:
+        return '"' + hashlib.sha256(self.objects[key]).hexdigest() + '"'
 
     def upload_file(self, local_path: str, Bucket: str, Key: str, ExtraArgs: dict[str, Any] | None = None) -> None:
         self.events.append(("upload", Key))
         self.objects[Key] = Path(local_path).read_bytes()
         self.metadata[Key] = dict(ExtraArgs or {})
 
-    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs: Any) -> None:
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs: Any) -> dict[str, str]:
+        if Key.endswith(".writer"):
+            assert ("IfMatch" in kwargs) != ("IfNoneMatch" in kwargs)
+            if (Key in self.objects and kwargs.get("IfMatch") != self._etag(Key)) or (
+                Key not in self.objects and kwargs.get("IfNoneMatch") != "*"
+            ):
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            self.objects[Key] = Body
+            return {"ETag": self._etag(Key)}
         self.events.append(("put_manifest", Key))
         if self.fail_put_key == Key:
             raise RuntimeError(f"Injected put failure for {Key}")
         self.objects[Key] = Body
         self.metadata[Key] = kwargs
+        return {"ETag": self._etag(Key)}
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.events.append(("delete", Key))
@@ -262,6 +275,123 @@ def test_table_generation_noop_and_heartbeat_touch(tmp_path: Path, monkeypatch: 
     assert [op for op, _ in fake.events] == ["put_manifest", "purge"]
     assert touched["published_at"] == "2026-12-08T12:00:00Z"
     assert touched["current"]["published_at"] == "2026-12-07T12:00:00Z"
+
+
+@pytest.mark.parametrize("during", ["commit", "cleanup"])
+def test_concurrent_writer_cannot_overwrite_or_reactivate_during_cleanup(tmp_path, monkeypatch, during):
+    store = _wire_r2(monkeypatch)
+    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "abc"]
+
+    def publish(i, day):
+        return immutable_publish.publish_table_generation(
+            files[i], "comments", now=_BASE_TIME + timedelta(days=day), retention_days=1
+        )
+
+    first = publish(0, 0)["current"]["key"]
+    publish(1, 1)
+    operation = "put_object" if during == "commit" else "delete_object"
+    original = getattr(store, operation)
+    attempts = []
+
+    def conflict(**kwargs):
+        if not kwargs["Key"].endswith(".writer"):
+            monkeypatch.setattr(store, operation, original)
+            with pytest.raises(RuntimeError, match="writer"):
+                publish(0, 5)
+            attempts.append(kwargs["Key"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, operation, conflict)
+    latest = publish(2, 4)
+    assert len(attempts) == 1
+    assert store.objects[latest["current"]["key"]] == store.objects["comments.parquet"] == files[2].read_bytes()
+    assert first not in store.objects
+    assert publish(0, 5)["current"]["key"] == first
+    assert store.objects[first] == files[0].read_bytes()
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_cleanup_failure_does_not_fail_commit_and_retries_safely(tmp_path, monkeypatch, rollback):
+    store = _wire_r2(monkeypatch)
+    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "ab"]
+
+    def publish(i):
+        return immutable_publish.publish_table_generation(files[i], "comments", now=_BASE_TIME, retention_days=0)
+
+    first = publish(0)["current"]["key"]
+    store.delete_error_code = "InternalError"
+    current = publish(1)["current"]["key"]
+    assert store.objects[current] == files[1].read_bytes()
+    assert first in store.objects
+    store.delete_error_code = None
+    publish(0 if rollback else 1)
+    assert (first in store.objects) == rollback
+    store.events.clear()
+    publish(0 if rollback else 1)
+    assert store.events == []
+
+
+def test_unchanged_generation_repairs_overwritten_legacy_file(tmp_path, monkeypatch):
+    store = _wire_r2(monkeypatch)
+    path = _write_parquet(tmp_path / "comments.parquet", [{"id": "real"}])
+    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    store.objects["comments.parquet"] = b"x" * path.stat().st_size
+    store.metadata.pop("comments.parquet")
+    store.events.clear()
+    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    assert store.objects["comments.parquet"] == path.read_bytes()
+    assert [key for action, key in store.events if action == "upload"] == ["comments.parquet"]
+
+
+def test_failed_manifest_cannot_shorten_retention_on_retry(tmp_path, monkeypatch):
+    store = _wire_r2(monkeypatch)
+    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "ab"]
+    original = immutable_publish.publish_table_generation(files[0], "comments", now=_BASE_TIME)
+    assert original is not None
+    key = original["current"]["key"]
+    store.fail_put_key = "generations/comments/manifest.json"
+    with pytest.raises(RuntimeError, match="Injected put failure"):
+        immutable_publish.publish_table_generation(files[1], "comments", now=_BASE_TIME, retention_days=0)
+    store.fail_put_key = None
+    latest = immutable_publish.publish_table_generation(files[1], "comments", now=_BASE_TIME, retention_days=7)
+    assert latest is not None
+    assert [entry["key"] for entry in latest["history"]] == [key]
+    assert store.objects[key] == files[0].read_bytes()
+
+
+def test_missing_active_file_is_restored_without_changing_its_key(tmp_path, monkeypatch):
+    store = _wire_r2(monkeypatch)
+    path = _write_parquet(tmp_path / "comments.parquet", [{"id": "real"}])
+    result = immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    assert result is not None
+    key = result["current"]["key"]
+    del store.objects[key]
+    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    assert store.objects[key] == path.read_bytes()
+    store.objects[key] = b"wrong size"
+    with pytest.raises(ValueError, match="Unexpected size"):
+        immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+
+
+def test_racing_initial_claim_and_stale_release_cannot_take_ownership(monkeypatch):
+    store = _wire_r2(monkeypatch)
+    spec = immutable_publish._make_spec("comments", is_sharded=False)
+    key = spec.manifest_key + ".writer"
+    original = store.put_object
+
+    def race(**kwargs):
+        store.objects[key] = b'{"owner":"other","retry":[]}'
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, "put_object", race)
+    with pytest.raises(ClientError, match="PreconditionFailed"), immutable_publish._writer(store, "bucket", spec):
+        pytest.fail("A competing first writer already owns the file")
+    assert json.loads(store.objects.pop(key))["owner"] == "other"
+
+    monkeypatch.setattr(store, "put_object", original)
+    with pytest.raises(ClientError, match="PreconditionFailed"), immutable_publish._writer(store, "bucket", spec):
+        store.objects[key] = b'{"owner":"new","retry":[]}'
+    assert json.loads(store.objects[key])["owner"] == "new"
 
 
 def test_manifest_put_failure_aborts_expired_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,16 +606,19 @@ def test_delete_expired_keys_guards_and_error_handling() -> None:
     fake = _FakeR2Client({active_key: b"data"})
 
     with pytest.raises(ValueError, match="outside expected prefix"):
-        immutable_publish._delete_expired_keys(fake, "bucket", ["dockets.parquet"], pattern, set())
+        immutable_publish._delete_expired_keys(fake, "bucket", {"dockets.parquet"}, pattern, set())
     with pytest.raises(ValueError, match="still-active"):
-        immutable_publish._delete_expired_keys(fake, "bucket", [active_key], pattern, {active_key})
+        immutable_publish._delete_expired_keys(fake, "bucket", {active_key}, pattern, {active_key})
 
     fake.delete_error_code = "NoSuchKey"
-    assert immutable_publish._delete_expired_keys(fake, "bucket", [active_key], pattern, set()) == 0
+    pending = {active_key}
+    assert immutable_publish._delete_expired_keys(fake, "bucket", pending, pattern, set()) == 0
+    assert not pending
 
     fake.delete_error_code = "InternalError"
-    with pytest.raises(ClientError):
-        immutable_publish._delete_expired_keys(fake, "bucket", [active_key], pattern, set())
+    pending = {active_key}
+    assert immutable_publish._delete_expired_keys(fake, "bucket", pending, pattern, set()) == 0
+    assert pending == {active_key}
 
 
 def test_parquet_stats_handles_nulls_and_temporal_types(tmp_path: Path) -> None:
