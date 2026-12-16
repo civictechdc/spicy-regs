@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -42,6 +45,7 @@ from spicy_regs.sources.unified_agenda import (
     UnifiedAgendaReader,
     UnifiedAgendaUnavailable,
     discover_editions,
+    publication_id,
 )
 
 OUTPUT = "unified_agenda.parquet"
@@ -165,13 +169,15 @@ def _prior_max_edition(prior_file: Path) -> str | None:
     return str(row[0])
 
 
-def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None = None) -> Path:
+def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None = None, xml: Path | None = None) -> Path:
     """Build ``unified_agenda.parquet`` (incremental merge with the prior table).
 
     ``editions`` overrides discovery and fetches exactly those editions.
     """
     import duckdb
 
+    if xml is not None and (not editions or len(editions) != 1):
+        raise ValueError("A local XML export requires exactly one edition")
     out_file = output_dir / OUTPUT
     prior_file = output_dir / "_ua_prior.parquet"
     new_file = output_dir / "_ua_new.parquet"
@@ -197,7 +203,8 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
         rows: list[dict] = []
         if editions:
             reader = UnifiedAgendaReader(editions=editions)
-            rows = [_shape(doc) for doc in reader.iter_records()]
+            records = reader.iter_records() if xml is None else reader.read_edition(editions[0], xml.read_bytes())
+            rows = [_shape(doc) for doc in records]
             # Every edition here was requested explicitly or probed as published, so
             # an empty one is a failed download, not a missing edition. Abort rather
             # than publish without it: the next run would treat it as already stored
@@ -255,3 +262,47 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
     total = pq.ParquetFile(out_file).metadata.num_rows
     logger.info("Unified Agenda: {:,} rows", total)
     return out_file
+
+
+def _valid_edition(edition: str) -> bool:
+    return bool(re.fullmatch(_EDITION_RE, edition or "")) and "199510" <= edition <= f"{date.today().year}10"
+
+
+def _check_recovery_prior(path: Path, requested: str) -> None:
+    """The merge must preserve every prior row and add a previously missing edition."""
+    with pq.ParquetFile(path) as source:
+        if not source.metadata.num_rows or source.schema_arrow != _SCHEMA:
+            raise ValueError("Expected a nonempty published Unified Agenda table")
+        seen = set()
+        for batch in source.iter_batches(columns=["rin", "agenda_edition", "publication_id"]):
+            for row in batch.to_pylist():
+                rin, edition = row["rin"], row["agenda_edition"]
+                if not rin or rin != rin.strip() or (rin, edition) in seen:
+                    raise ValueError(f"Invalid or duplicate prior key {(rin, edition)}")
+                if not _valid_edition(edition) or row["publication_id"] != edition:
+                    raise ValueError(f"Invalid prior edition for {rin}: {edition!r}")
+                if edition == requested:
+                    raise ValueError(f"Edition {requested} already present in the prior table")
+                seen.add((rin, edition))
+
+
+def recover_edition(*, edition: str, prior: Path, output_dir: Path, xml: Path | None = None) -> Path:
+    """Build a separate candidate with one missing edition. Never upload it."""
+    expected = publication_id(edition)
+    if not _valid_edition(expected):
+        raise ValueError("Expected YYYY04 or YYYY10 from 199510 onward, or the legacy 2012 filename")
+
+    result = output_dir / OUTPUT
+    if result.exists():
+        raise FileExistsError(f"Choose a fresh output directory to preserve {result}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir) as scratch:
+        work = Path(scratch)
+        # The incremental builder consumes its scratch prior, even on failure.
+        baseline = work / "_ua_prior.parquet"
+        copyfile(prior, baseline)
+        _check_recovery_prior(baseline, expected)
+        candidate = build_unified_agenda(work, editions=(edition,), xml=xml)
+        # Link only a complete candidate, without overwriting a concurrent result.
+        result.hardlink_to(candidate)
+    return result

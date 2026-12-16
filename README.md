@@ -217,7 +217,32 @@ uv run run-rollup-feed-summary        # derived from the core R2 tables
 uv run run-rollup-federal-register    # ingests an external API → its own Parquet
 ```
 
-Each defaults to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+The Unified Agenda job checks for editions newer than the last one stored.
+If a spring edition appears after the fall edition, recover it separately.
+Choose one file from the [Reginfo edition list](https://www.reginfo.gov/public/do/eAgendaXmlReport)
+and start with a copy of the complete published table.
+
+```sh
+uv run run-rollup-unified-agenda recover --edition 202504 \
+  --prior current/unified_agenda.parquet --output-dir candidate
+```
+
+This command writes `candidate/unified_agenda.parquet` locally and never
+uploads. It refuses an existing output file or an edition already present
+in the prior table. Check the new rows before using this file as the next
+`--prior`. For the file ending in `_2012.xml`, use `--edition 2012`. Its
+records identify the edition as `201210`.
+
+Pass `--xml path/to/REGINFO_RIN_DATA_202504.xml` to use a saved original
+instead of downloading it. The two known 2004 files each have an invalid
+byte inside a possessive. For those exact files, the reader treats the
+byte as an apostrophe in memory. It logs the rule number, byte position
+and both SHA-256 hashes. The original stays unchanged.
+
+Use `timetable_json` to see the original schedule. A day of `00` means only
+the month is known. The convenience date columns use the first of the month.
+
+Regular rollups default to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 full list and for what adding a new external source touches.
 
 ### Backfilling comment text
