@@ -35,6 +35,7 @@ jobs:
 
       - name: Check comments freshness
         env:
+          COMMENTS_MIRROR_DAILY: ${{ vars.COMMENTS_MIRROR_DAILY }}
           AGENCY: ${{ inputs.agency }}
         run: |
           args=(--public)

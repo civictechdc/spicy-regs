@@ -17,9 +17,9 @@ where a transient download error produced an empty local file that overwrote the
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from os import getenv
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
@@ -28,6 +28,18 @@ import httpx
 from loguru import logger
 
 from spicy_regs.sources.cloudflare import purge_urls
+
+COMMENTS_ETAGS = b"spicy_regs.comments_etags"
+COMMENTS_DAILY = "docket_daily_comment_volume.parquet"
+COMMENTS_INDEX = "comments_index.parquet"
+
+
+def mirror_owns_daily() -> bool:
+    """Enable only after storage and readers support restoring a full comments release."""
+    value = (getenv("COMMENTS_MIRROR_DAILY") or "").lower()
+    if value not in {"true", "false", ""}:
+        raise ValueError("COMMENTS_MIRROR_DAILY must be true or false")
+    return value == "true"
 
 
 # --- download (public URL) -------------------------------------------------
@@ -181,11 +193,12 @@ def _assert_upload_safe(
 
     Controlled by ``R2_MIN_SIZE_RATIO`` (default ``0.5``) — the new file
     must be at least that fraction of the existing remote file. Set
-    ``R2_ALLOW_SHRINK=1`` to bypass (used by recovery scripts).
+    ``R2_ALLOW_SHRINK=1`` to bypass, except for the mirror's daily chart.
     """
     if remote_size is None or remote_size == 0:
         return
-    if getenv("R2_ALLOW_SHRINK") == "1":
+    # The mirror's recompression exception must never disable the daily chart guard.
+    if getenv("R2_ALLOW_SHRINK") == "1" and not (remote_key == COMMENTS_DAILY and mirror_owns_daily()):
         logger.warning("R2_ALLOW_SHRINK=1: bypassing shrink guard for {}", remote_key)
         return
 
@@ -201,7 +214,7 @@ def _assert_upload_safe(
             f"Refusing to upload {remote_key}: new file would shrink remote "
             f"from {remote_size / 1024 / 1024:.1f} MB to "
             f"{local_size / 1024 / 1024:.1f} MB (ratio {ratio:.3f} < "
-            f"threshold {min_ratio}). Set R2_ALLOW_SHRINK=1 to override."
+            f"threshold {min_ratio})."
         )
 
 
@@ -210,7 +223,6 @@ def upload_file(
     remote_key: str | None = None,
     *,
     ingested_at: str | None = None,
-    comments_release: str | None = None,
 ) -> None:
     """Publish a single file to R2 (remote key defaults to the filename).
 
@@ -220,20 +232,36 @@ def upload_file(
     where an upstream error produces a near-empty local file that
     would otherwise silently wipe production data.
     """
-    bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
-
-    if remote_key is None:
-        remote_key = local_path.name
-    if remote_key in {"comments.parquet", "comments_index.parquet"} or remote_key.startswith("comments/agency/"):
-        if not comments_release:
-            raise ValueError("Publish public comment files together with upload_comments_mirror")
+    key = local_path.name if remote_key is None else remote_key
+    if key in {"comments.parquet", COMMENTS_INDEX} or key.startswith("comments/agency/"):
+        raise ValueError("Publish public comment files together with upload_comments_mirror")
+    if key == COMMENTS_DAILY and mirror_owns_daily():
+        raise ValueError("Publish daily counts together with upload_comments_mirror")
 
     if not getenv("R2_ACCESS_KEY_ID"):
         logger.warning("Skipping upload (R2 credentials not configured): {}", local_path.name)
         return
 
     client = get_r2_client()
+    bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
+    if key == COMMENTS_DAILY:
+        # A manual CLI may lack the workflow's ownership setting. Never overwrite
+        # a daily file already bound by the published index.
+        head = client.head_object(Bucket=bucket, Key=COMMENTS_INDEX)
+        if head.get("Metadata", {}).get("comments-daily") == "true":
+            raise ValueError("Publish daily counts together with upload_comments_mirror")
+    _upload_file(client, bucket, local_path, key, ingested_at=ingested_at)
 
+
+def _upload_file(
+    client,
+    bucket: str,
+    local_path: Path,
+    remote_key: str,
+    *,
+    ingested_at: str | None = None,
+    comments_release: str | None = None,
+) -> None:
     local_size_bytes = local_path.stat().st_size
     file_size = local_size_bytes / (1024 * 1024)
     logger.info("Uploading {} ({:.1f} MB) to R2...", local_path.name, file_size)
@@ -349,44 +377,138 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
         ) from failures[0][1]
 
 
-COMMENTS_ETAGS = b"spicy_regs.comments_etags"
+def _comments_store():
+    bucket = getenv("R2_BUCKET_NAME")
+    if not bucket or not all(getenv(k) for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT")):
+        raise RuntimeError("Configure R2 credentials, endpoint and bucket before publishing comments")
+    return get_r2_client(), bucket
 
 
-def upload_comments_mirror(output_dir: Path, agency_files: list[Path]) -> None:
-    """Publish the index last. Its Parquet footer identifies the exact data objects."""
+def comments_baseline(path: Path) -> str:
+    """Bind shrink checks and the final conditional write to the very same prior index."""
     import pyarrow.parquet as pq
 
-    if not all(getenv(k) for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET_NAME")):
-        raise RuntimeError("Configure R2 credentials, endpoint and bucket before publishing comments")
-    paths = [output_dir / "comments.parquet", *agency_files]
-    if not agency_files or any(not path.is_file() for path in paths):
+    client, bucket = _comments_store()
+    prior = client.get_object(Bucket=bucket, Key=COMMENTS_INDEX)
+    etag = prior.get("ETag")
+    if not etag:
+        raise RuntimeError("Missing comments index ETag")
+    path.write_bytes(prior["Body"].read())
+    metadata = pq.read_schema(path).metadata or {}
+    if not mirror_owns_daily() and COMMENTS_DAILY in json.loads(metadata.get(COMMENTS_ETAGS, b"{}")):
+        raise RuntimeError("Cannot unbind daily counts from a combined comments release")
+    return etag
+
+
+def comments_partitions(index: Path) -> list[Path]:
+    """Require every frozen agency, including those with no indexable rows. Ignore stale files."""
+    import pyarrow.parquet as pq
+    from spicy_regs.transforms.build_docket_daily_comment_volume import AGENCY_ROWS
+
+    metadata = pq.read_schema(index).metadata or {}
+    counts = json.loads(metadata.get(AGENCY_ROWS.encode(), b"{}"))
+    if not counts:
+        raise ValueError("No agency partitions in export")
+    paths = []
+    for agency, expected in counts.items():
+        part = index.parent / "comments" / "agency" / f"agency_code={agency}" / "part-0.parquet"
+        if not part.is_file() or pq.ParquetFile(part).metadata.num_rows != expected:
+            raise ValueError(f"Missing partition or wrong row count for agency {agency}")
+        paths.append(part)
+    return paths
+
+
+def upload_comments_mirror(output_dir: Path, *, prior_etag: str) -> None:
+    """Check the selected files before and after the conditional index write.
+
+    Post-write checks detect mismatches but cannot make mutable public aliases
+    atomic. The new index may already be visible on failure, and another writer
+    can still replace a file after its check. There is no automatic rollback.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    client, bucket = _comments_store()
+    index = output_dir / COMMENTS_INDEX
+    daily = mirror_owns_daily()
+    paths = [output_dir / "comments.parquet", *comments_partitions(index)]
+    if daily:
+        paths.insert(0, output_dir / COMMENTS_DAILY)
+    if not prior_etag or any(not path.is_file() for path in paths):
         raise ValueError("Incomplete comments mirror")
-    index = output_dir / "comments_index.parquet"
     table = pq.ParquetFile(index).read()
-    client, bucket = get_r2_client(), getenv("R2_BUCKET_NAME")
-    # Confirm via authenticated HEAD that each ETag belongs to this run.
     release = uuid4().hex
-    etags = {}
-    for path in paths:
-        key = path.relative_to(output_dir).as_posix()
-        upload_file(path, remote_key=key, comments_release=release)
+
+    def verify(key: str, size: int, expected_etag: str | None = None) -> str:
         head = client.head_object(Bucket=bucket, Key=key)
+        tags = head.get("Metadata", {})
         if (
-            head.get("Metadata", {}).get("comments-release") != release
+            tags.get("comments-release") != release
+            or (key == index.name and tags.get("comments-daily") != str(daily).lower())
             or not head.get("ETag")
-            or head["ContentLength"] != path.stat().st_size
+            or (expected_etag is not None and head["ETag"] != expected_etag)
+            or head["ContentLength"] != size
         ):
             raise RuntimeError(f"Cannot verify uploaded mirror object {key}")
-        etags[key] = head["ETag"]
+        return head["ETag"]
 
-    # Browser readers can check ordinary ETags. Custom S3 metadata headers
-    # aren't reliably exposed on the public domain. Keep all columns unchanged.
+    baseline = client.head_object(Bucket=bucket, Key=index.name)
+    if baseline.get("ETag") != prior_etag:
+        raise RuntimeError("The prior comments index changed before upload")
+    if not daily and baseline.get("Metadata", {}).get("comments-daily") == "true":
+        raise RuntimeError("Cannot unbind daily counts from a combined comments release")
+
+    files = {path.relative_to(output_dir).as_posix(): path for path in paths}
+    for key, path in files.items():
+        _upload_file(client, bucket, path, key, comments_release=release)
+
+    # Verify after *all* data writes. A competing replacement of the first
+    # object while later uploads were in flight must not enter the index.
+    sizes = {key: path.stat().st_size for key, path in files.items()}
+    etags = {key: verify(key, size) for key, size in sizes.items()}
     metadata = dict(table.schema.metadata or {})
     metadata[COMMENTS_ETAGS] = json.dumps(etags, sort_keys=True).encode()
-    with TemporaryDirectory() as tmp:
-        tagged = Path(tmp) / index.name
-        pq.write_table(table.replace_schema_metadata(metadata), tagged, compression="zstd")
-        upload_file(tagged, remote_key=index.name, comments_release=release)
+    buf = pa.BufferOutputStream()
+    pq.write_table(table.replace_schema_metadata(metadata), buf, compression="zstd")
+    body = buf.getvalue().to_pybytes()
+    _assert_upload_safe(len(body), baseline["ContentLength"], index.name)
+    try:
+        result = client.put_object(
+            Bucket=bucket,
+            Key=index.name,
+            IfMatch=prior_etag,
+            Body=body,
+            ContentType="application/octet-stream",
+            CacheControl="public, no-cache, must-revalidate",
+            Metadata={"comments-release": release, "comments-daily": str(daily).lower()},
+        )
+        index_etag = (result or {}).get("ETag")
+        if not index_etag:
+            raise RuntimeError("Missing ETag in comments index write response")
+    except Exception as exc:
+        # A lost response leaves no ETag to compare. Recover it only from the
+        # exact index bytes we sent. Never retry the conditional write.
+        try:
+            current = client.get_object(Bucket=bucket, Key=index.name)
+            index_etag = current.get("ETag")
+            with closing(current["Body"]) as stream:
+                matches = (
+                    current.get("Metadata", {}).get("comments-release") == release
+                    and current["ContentLength"] == len(body)
+                    and stream.read() == body
+                )
+        except Exception:
+            raise exc
+        if not index_etag or not matches:
+            raise
+
+    # IfMatch protects only the index. Recheck the exact versions it names,
+    # then confirm nobody replaced the index during the member checks.
+    for key, etag in etags.items():
+        verify(key, sizes[key], etag)
+    verify(index.name, len(body), index_etag)
+    if public_url := getenv("R2_PUBLIC_URL"):
+        purge_urls([f"{public_url.rstrip('/')}/{index.name}"])
 
 
 def list_r2_files() -> list:

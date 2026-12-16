@@ -4,6 +4,9 @@ name: Publish comments mirror
 # browser UI (which can't read the credentialed catalog) serves current comments.
 #
 # One frozen export supplies the agency files and comments_index.parquet.
+# Set COMMENTS_MIRROR_DAILY=true only after qualifying immutable versions,
+# prior-reader access and full-release restoration. This also takes over
+# docket_daily_comment_volume.parquet from its standalone workflow.
 # Only this publisher advances the index. Its concurrency group is shared
 # with the optional mirror step of the attachment text workflow.
 #
@@ -77,6 +80,7 @@ jobs:
 
       - name: Publish comments mirror from the catalog
         env:
+          COMMENTS_MIRROR_DAILY: ${{ vars.COMMENTS_MIRROR_DAILY }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

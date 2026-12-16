@@ -337,11 +337,10 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     the largest agency rather than the whole table, which is what OOM'd the comments
     mirror once the table passed ~27M rows:
 
-    1. One scan of the catalog table, bucketed to local Parquet by agency rank
-       (``PARTITION_BY``). Ranks come from the same statement's ``DISTINCT``, so
-       they match the rows written. The Iceberg table is unpartitioned, so scanning
-       it once beats one filtered scan per agency.
-    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``
+    1. One scan of the catalog table, bucketed to local Parquet by agency.
+       Hex preserves UTF-8 byte order and keeps paths safe without reading the
+       entire catalog again to rank distinct agency codes.
+    2. Bucket by bucket in agency order: sort that agency's rows by ``modify_date``
        (spilling as needed) and stream them into a single ``ParquetWriter``. Each
        bucket is deleted once appended, so local disk peaks at about twice the
        compressed table.
@@ -367,29 +366,22 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     col_list = ", ".join(f'"{c}"' for c in record_type.schema)
     con.execute(f"SET partitioned_write_flush_threshold={_BUCKET_FLUSH_ROWS}")
     try:
-        # NULL agency_code ranks last, matching ORDER BY's default NULLS LAST.
+        # The prefix distinguishes an empty string from NULL, which sorts last.
         con.execute(
             f"""
             COPY (
-                WITH ranks AS (
-                    SELECT agency_code,
-                           row_number() OVER (ORDER BY agency_code NULLS LAST) AS _bucket
-                    FROM (SELECT DISTINCT agency_code FROM {tbl})
-                )
-                SELECT t.*, r._bucket
-                FROM {tbl} t
-                JOIN ranks r ON t.agency_code IS NOT DISTINCT FROM r.agency_code
+                SELECT *, coalesce('0' || hex(agency_code), '1') AS _bucket
+                FROM {tbl}
             ) TO '{_sql_str(str(buckets_dir))}'
             (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (_bucket), ROW_GROUP_SIZE 10000);
             """
         )
-        buckets = sorted(
-            (p for p in buckets_dir.glob("_bucket=*") if p.is_dir()),
-            key=lambda p: int(p.name.split("=", 1)[1]),
-        )
+        buckets = sorted(p for p in buckets_dir.glob("_bucket=*") if p.is_dir())
         if not buckets:
-            # Empty table: nothing to bucket, but still publish a schema-correct file.
-            return _export_parquet(con, record_type, output_dir)
+            # Do not reopen a possibly advanced catalog for an empty export.
+            pq.write_table(pa.table({name: pa.array([], type=pa.string()) for name in record_type.schema}), tmp_file)
+            tmp_file.replace(out_file)
+            return out_file
 
         logger.info("iceberg: writing {} sorted by agency across {} bucket(s)", out_file.name, len(buckets))
         writer = None
@@ -429,13 +421,9 @@ def comments_index_sql(source: str) -> str:
     """
 
 
-def _build_comments_index(con, record_type: RecordType, output_dir: Path, *, snapshot: Path | None = None) -> Path:
-    """Use the frozen export for publication. A seed audit can count the live table locally."""
-    source = (
-        _qualified(record_type)
-        if snapshot is None
-        else f"read_parquet('{_sql_str(str(snapshot))}', hive_partitioning=false)"
-    )
+def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
+    """Seed audit only. The public mirror derives both counts from a frozen file."""
+    source = _qualified(record_type)
     index_file = output_dir / "comments_index.parquet"
     tmp_file = index_file.with_suffix(".tmp.parquet")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -711,30 +699,15 @@ def _tune_for_export(con) -> None:
 
 
 def export_public_comments(output_dir: Path, record_type: RecordType) -> dict[str, Path]:
-    """Rebuild the public comments read-mirror from the catalog.
+    """Freeze the catalog once and derive the monthly index and daily chart from that file."""
+    from spicy_regs.transforms.build_docket_daily_comment_volume import build_mirror_counts
 
-    The browser UI can't reach the credentialed catalog, so it reads comments as
-    public Parquet on R2. Derive both downstream views from the frozen
-    monolith even if the catalog advances after the export.
-
-    * ``comments.parquet``       — the flat monolith the UI full-scans
-    * ``comments_index.parquet`` — per-partition row counts
-
-    The caller derives the per-agency tree the UI reads for scoped queries
-    (``comments/agency/agency_code={X}/part-0.parquet``) from the monolith via
-    :func:`spicy_regs.transforms.partition_comments`. Returns the written paths
-    keyed ``"comments"`` and ``"index"``.
-    """
     con = _connect()
     try:
         _tune_for_export(con)
-        _ensure_table(con, record_type)
-        total = con.execute(f"SELECT count(*) FROM {_qualified(record_type)}").fetchone()[0]
-        logger.info("iceberg: exporting {:,} catalog rows to the public comments mirror", total)
         monolith = _export_parquet_by_agency(con, record_type, output_dir)
-        index_file = _build_comments_index(con, record_type, output_dir, snapshot=monolith)
-        logger.info("iceberg: wrote public monolith {} and index {}", monolith, index_file)
-        return {"comments": monolith, "index": index_file}
+        index, daily = build_mirror_counts(con, monolith)
+        return {"comments": monolith, "index": index, "daily": daily}
     finally:
         con.close()
 

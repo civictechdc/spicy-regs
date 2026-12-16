@@ -24,6 +24,7 @@ from spicy_regs.transforms.build_docket_daily_comment_volume import (
     OUTPUT,
     SCHEMA,
     build_docket_daily_comment_volume,
+    build_mirror_counts,
 )
 from spicy_regs.transforms.comments_source import resolve_comments_source
 
@@ -326,6 +327,7 @@ def test_pipeline_refuses_output_under_the_row_floor(tmp_output: Path, monkeypat
     """The first publish has no remote file for the shrink guard to compare
     against, so the build itself refuses a gutted table before any upload."""
     uploads: list[Path] = []
+    monkeypatch.delenv("COMMENTS_MIRROR_DAILY", raising=False)
     monkeypatch.setattr("spicy_regs.sources.r2.upload_file", lambda path, **_: uploads.append(path))
     _write_comments(tmp_output, [_comment("C-1", "EPA-2024-0001", "2024-06-20T04:00:00Z")])
     with pytest.raises(RuntimeError, match="row floor"):
@@ -336,3 +338,55 @@ def test_pipeline_refuses_output_under_the_row_floor(tmp_output: Path, monkeypat
 def test_row_floor_is_far_below_the_live_table() -> None:
     # ~375K rows live (Nov 2026); the floor must only catch breakage.
     assert 10_000 <= rollup_module.MIN_EXPECTED_ROWS <= 200_000
+
+
+def test_mirror_preserves_written_month_and_utc_day_and_each_exclusion(tmp_output: Path) -> None:
+    fixture = [
+        _comment("a", '"X"', "2025-01-31T22:00:00-05:00", agency_code="B"),
+        _comment("b", "X", "2025-02-01T03:00:00Z", agency_code="A"),
+        _comment("c", "X", "2025-03-01T00:15:00+02:00", agency_code="B"),
+        _comment("d", "Y", "2025-01-31T23:59:00", agency_code="B"),
+        _comment("e", "Y", "1899-12-31"),
+        _comment("f", "Y", "0000-12-30T00:00:00Z"),
+        _comment("g", "Y", None),
+        _comment("h", None, "2025-02-15", agency_code="Z"),
+        _comment("i", "Y", "2025-02-15", agency_code=None),
+    ]
+    _write_comments(tmp_output, fixture)
+    with duckdb.connect() as con:
+        con.execute("SET TimeZone='Asia/Tokyo'")
+        index, daily = build_mirror_counts(con, tmp_output / "comments.parquet")
+        assert con.execute("SELECT sum(n) FROM posting_groups").fetchone() == (len(fixture),)
+        assert con.execute("FROM read_parquet(?) ORDER BY ALL", [str(index)]).fetchall() == [
+            ("A", "X", 2025, 2, 1),
+            ("B", "X", 2025, 1, 1),
+            ("B", "X", 2025, 3, 1),
+            ("B", "Y", 2025, 1, 1),
+            ("EPA", "Y", 0, 12, 1),
+            ("EPA", "Y", 1899, 12, 1),
+        ]
+        assert con.execute("FROM read_parquet(?)", [str(daily)]).fetchall() == [
+            ("X", "A", date(2025, 2, 1), 2),
+            ("X", "B", date(2025, 2, 28), 1),
+            ("Y", "B", date(2025, 1, 31), 1),
+        ]
+    expected = pq.read_table(daily)
+    assert pq.read_table(build_docket_daily_comment_volume(tmp_output)).equals(expected)
+
+
+def test_malformed_month_refuses_publication_without_replacing_either_file(tmp_output: Path) -> None:
+    with duckdb.connect() as con:
+        flat = tmp_output / "comments.parquet"
+        _write_comments(tmp_output, [_comment("a", "X", "2025-02-01")])
+        paths = build_mirror_counts(con, flat)
+        prior = [path.read_bytes() for path in paths]
+        _write_comments(tmp_output, [_comment("a", "X", "malformed")])
+        with pytest.raises(ValueError, match="invalid posting month"):
+            build_mirror_counts(con, flat)
+        assert [path.read_bytes() for path in paths] == prior
+
+
+def test_standalone_daily_upload_refused_before_remote_read_when_mirror_owns_it(tmp_output, monkeypatch):
+    monkeypatch.setenv("COMMENTS_MIRROR_DAILY", "true")
+    with pytest.raises(RuntimeError, match="mirror publishes"):
+        DocketDailyCommentVolumeRollup(output_dir=tmp_output, skip_upload=False).run()

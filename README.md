@@ -258,17 +258,23 @@ former seed `--upload-index` and local text backfill `--upload` options are
 retired. Use the catalog path, then run the mirror workflow. Run a dry build
 with `uv run python scripts/publish_comments_mirror.py --skip-upload`.
 
-The publisher requires the prior index for agency loss checks. It uploads
-the index last and records the flat file and current agency object ETags in
-the index Parquet footer under `spicy_regs.comments_etags` (JSON keyed by
-relative path). An ETag identifies a version of a file. Compare it with the
-HTTP ETag when reading that file. A removed agency's old URL can still
-exist. Use only paths listed in the current index.
+The script exports comments once, then builds the monthly index, daily
+counts and agency files from that copy. It checks each agency's row count
+against the previous index before uploading anything. The new index stores
+totals for each agency in `spicy_regs.comments_agency_rows`, including
+comments without a docket or posting date.
 
-Run only one publisher at a time. The workflows share a lock. These URLs
-change individually. During a failed or ongoing publish, readers
-can see different releases. Check tags before and after reading and retry
-the full mirror job if the files remain out of sync.
+The separate daily job still publishes `docket_daily_comment_volume.parquet`.
+Keep `COMMENTS_MIRROR_DAILY` off until operators can read immutable copies
+and have tested restoring a full release. Setting the repository variable
+to `true` makes the mirror job publish this file and skips the separate job.
+
+The script uploads the index last. Its `spicy_regs.comments_etags` footer
+maps the current files to their version tags (ETags). A removed agency's
+old URL can still exist. Use only the listed paths and check their HTTP
+ETags before and after reading. Run one upload at a time. The URLs change
+individually, so readers can see a mix of releases if an upload stops.
+Retry the full mirror job if the files remain out of sync.
 
 Run `uv run python scripts/check_comments_freshness.py --public` after
 publication. The scheduled check compares public ETags, counts by

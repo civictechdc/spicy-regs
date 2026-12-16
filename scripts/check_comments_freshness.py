@@ -44,7 +44,14 @@ import pyarrow.parquet as pq
 
 from spicy_regs import mcp_server
 from spicy_regs.sources.iceberg import comments_index_sql
-from spicy_regs.sources.r2 import COMMENTS_ETAGS
+from spicy_regs.sources.r2 import COMMENTS_DAILY, COMMENTS_ETAGS, mirror_owns_daily
+from spicy_regs.transforms.build_docket_daily_comment_volume import (
+    AGENCY_ROWS,
+    SCHEMA,
+    daily_sql,
+    group_postings,
+    monthly_sql,
+)
 
 # Per-agency: index's latest (year, month) as YYYYMM vs the latest posted_date
 # month actually present in the comments rows. A frugal aggregation — MAX is
@@ -148,11 +155,11 @@ def _check_duplicates(counts, limit: int) -> bool:
     return True
 
 
-def _check_groups(con, agency: str | None, limit: int) -> bool:
+def _check_groups(con, agency: str | None, limit: int, *, grouped: bool = False) -> bool:
     """Check both directions, including equal totals with different docket counts."""
     rows = con.execute(
         f"""
-        WITH actual AS ({comments_index_sql("comments")}),
+        WITH actual AS ({monthly_sql("posting_groups") if grouped else comments_index_sql("comments")}),
         idx AS (
             SELECT agency_code, docket_id, year, month, sum(row_count) AS row_count, count(*) AS copies
             FROM comments_index GROUP BY 1, 2, 3, 4
@@ -184,6 +191,28 @@ def _verify_etag(client, key: str, expected: str | None) -> None:
         raise RuntimeError(f"Missing or mismatched ETag for {key}. Check the comments mirror and retry.")
 
 
+def _check_daily(con, client, expected: str) -> bool:
+    """Compare each daily row, including duplicate rows and the selected agency."""
+    response = client.get(f"{mcp_server.R2_BASE_URL}/{COMMENTS_DAILY}")
+    response.raise_for_status()
+    if not expected or response.headers.get("etag") != expected:
+        raise RuntimeError("Missing or mismatched ETag for daily counts")
+    daily = pq.ParquetFile(pa.BufferReader(response.content)).read()
+    if daily.schema.remove_metadata() != SCHEMA:
+        raise RuntimeError("Unexpected daily counts schema")
+    con.register("daily", daily)
+    difference = con.execute(f"""
+        WITH actual AS ({daily_sql("posting_groups")})
+        (FROM daily EXCEPT ALL FROM actual)
+        UNION ALL
+        (FROM actual EXCEPT ALL FROM daily)
+        LIMIT 1
+    """).fetchone()
+    if difference:
+        print("Public daily count differs from posted comments:", difference)
+    return difference is not None
+
+
 def _check_public(agency: str | None, rows_where: str, limit: int) -> int:
     """Check the selected public objects even when the catalog has moved on."""
     with httpx.Client(timeout=60) as client, duckdb.connect(config={"threads": 2, "memory_limit": "6GB"}) as con:
@@ -194,16 +223,32 @@ def _check_public(agency: str | None, rows_where: str, limit: int) -> int:
         if COMMENTS_ETAGS not in metadata:
             raise RuntimeError("Public index lacks ETags. Publish a full comments mirror first.")
         etags = json.loads(metadata[COMMENTS_ETAGS])
+        combined = COMMENTS_DAILY in etags
+        if mirror_owns_daily() and not combined:
+            raise RuntimeError("Missing daily ETag in the combined comments index")
         _verify_etag(client, "comments.parquet", etags.get("comments.parquet"))
         con.register("comments_index", index)
         con.read_parquet(f"{mcp_server.R2_BASE_URL}/comments.parquet").create_view("comments")
-        drift = _check_groups(con, agency, limit)
+        # Daily rows can combine agencies. Only a full check can compare them.
+        grouped = combined and not agency
+        if grouped:
+            group_postings(con, "comments")
+        drift = _check_groups(con, agency, limit, grouped=grouped)
+        if grouped and _check_daily(con, client, etags[COMMENTS_DAILY]):
+            drift = True
         counts = _agency_counts(con, rows_where)
         duplicates = _check_duplicates(counts, limit)
+        if not agency and AGENCY_ROWS.encode() in metadata:
+            if json.loads(metadata[AGENCY_ROWS.encode()]) != {code: rows for code, rows, _ in counts}:
+                raise RuntimeError("Agency row counts in the index do not match the flat file")
 
         parts = {f"comments/agency/agency_code={code}/part-0.parquet" for code, _, _ in counts}
+        if agency and not parts:
+            raise RuntimeError(f"No public comment partition for {agency}")
+        if combined:
+            parts.add(COMMENTS_DAILY)
         if not agency and set(etags) != {"comments.parquet", *parts}:
-            raise RuntimeError("The index ETag list does not match the flat file's agencies")
+            raise RuntimeError("The index ETag list does not match the flat file's agencies and counts")
 
         def verify_part(key):
             _verify_etag(client, key, etags.get(key))

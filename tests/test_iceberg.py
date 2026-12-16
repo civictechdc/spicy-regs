@@ -448,6 +448,7 @@ def test_export_public_comments_rebuilds_mirror(tmp_path, local_catalog, monkeyp
     out = tmp_path / "output"
     result = iceberg.export_public_comments(out, COMMENT)
     assert pl.read_parquet(result["index"])["row_count"].sum() == 3
+    assert pl.read_parquet(result["daily"])["comment_count"].sum() == 3
 
     assert result["comments"] == out / "comments.parquet"
     assert result["index"] == out / "comments_index.parquet"
@@ -1113,7 +1114,7 @@ def test_export_parquet_by_agency_matches_global_sort(tmp_path, local_catalog) -
     codes that aren't path-safe."""
     con = local_catalog
     iceberg._ensure_table(con, COMMENT)
-    agencies = ["EPA", "OMB", "ACF", "A/B 'x'", None]
+    agencies = ["EPA", "OMB", "ACF", "A/B 'x'", None, "", "Å", "A", "AA"]
     rows = []
     for i in range(60):
         agency = agencies[i % len(agencies)]
