@@ -124,6 +124,10 @@ def test_backfill_keeps_reused_numbers_and_daily_refresh_keeps_history(tmp_path,
     for _ in range(2):
         job.run()
         target = tmp_path / job.output
+        # Remote readers use the sorted date bounds to skip unrelated issues.
+        group = pq.read_metadata(target).row_group(0)
+        dates = group.column(_SCHEMA.get_field_index("publication_date")).statistics
+        assert (dates.min, dates.max) == ("1994-01-03", "2015-10-13")
         assert pq.read_table(target)["publication_date"].to_pylist() == ["2015-10-13", "2015-10-06", "1994-01-03"]
         shutil.copyfile(target, original)
     monkeypatch.delenv("FR_SINCE")

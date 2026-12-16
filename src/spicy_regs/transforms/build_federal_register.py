@@ -177,9 +177,12 @@ def build_federal_register(output_dir: Path, *, since: date | None = None, until
                            FROM fresh f LEFT JOIN held h USING (document_number, publication_date)
                            UNION ALL SELECT {cols} FROM held
                            ANTI JOIN fresh USING (document_number, publication_date)"""
-        con.sql(f"{merged} ORDER BY publication_date DESC, document_number").write_parquet(
-            str(candidate), compression="zstd", row_group_size=50_000
-        )
+        # Arrow includes string bounds for the sorted dates. A remote reader
+        # can skip unrelated issues instead of downloading the full history.
+        batches = con.execute(f"{merged} ORDER BY publication_date DESC, document_number").fetch_record_batch(16_384)
+        with pq.ParquetWriter(candidate, batches.schema, compression="zstd") as writer:
+            for records in batches:
+                writer.write_batch(records)
         logger.info("Federal Register: {:,} rows", pq.ParquetFile(candidate).metadata.num_rows)
         candidate.replace(out_file)
     return out_file
