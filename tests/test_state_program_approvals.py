@@ -22,6 +22,7 @@ from spicy_regs.sources.fr_bodies import FrBodyUnavailable
 from spicy_regs.transforms.state_programs import (
     CITATION_STATES,
     PARSER_VERSIONS,
+    STATE_CODES,
     extract_citations,
     program_for,
     states_in_title,
@@ -217,6 +218,53 @@ def test_extract_prose_dates_can_be_disabled():
     assert extract_citations("MD", body) == ([], "2025-11-10")
 
 
+@pytest.mark.parametrize(
+    "state, title, expected",
+    [
+        ("MA", "Massachusetts; Amendment to 310 CMR 7.06, Visible Emissions Rule", ["310 CMR 7.06"]),
+        ("MO", "Missouri; Revisions to Existing Rule 10 CSR 10-5.570", ["10 CSR 10-5.570"]),
+        ("MT", "Montana Administrative Rule Revisions: 17.8.334", ["17.8.334"]),
+        (
+            "NH",
+            "New Hampshire; Env-A 800 Testing, Env-A 619.03 PSD, and Env-A 1200 VOC RACT",
+            ["Env-A 1200", "Env-A 619.03", "Env-A 800"],
+        ),
+        ("OH", "Ohio; OAC Chapter 3745-17 Particulate Matter", ["OAC Chapter 3745-17"]),
+        (
+            "OH",
+            "Ohio Administrative Code Rule 3742-21-17 Portable Fuel Containers",
+            ["Ohio Administrative Code Rule 3742-21-17"],
+        ),
+        ("WY", "Wyoming; Class I Areas Under 40 CFR 51.309", []),
+        ("MA", "Massachusetts; 310 CMR 7.06.2 and PM2.5", []),
+        ("MO", "Missouri; 310 CMR 7.06", []),
+        ("VA", "West Virginia Administrative Code Rule 12-3", []),
+        ("MT", "Montana and Idaho; Administrative Rule Revisions: 17.8.334", []),
+    ],
+)
+def test_state_title_references(state, title, expected):
+    assert title_citations(state, title) == expected
+
+
+def test_explicitly_named_codes_follow_the_jurisdiction():
+    for name, code in STATE_CODES.items():
+        label = f"{name} Administrative Code Section 12.34"
+        assert title_citations(code, f"{label}, {label}") == [label]
+        assert title_citations(code, f"{label}(c)") == []
+    assert title_citations("DC", "District of Columbia Municipal Regulations § 20.5") == [
+        "District of Columbia Municipal Regulations § 20.5"
+    ]
+
+
+def test_title_only_does_not_queue_a_body_or_supply_a_date():
+    row = _row("2026-06832", "MO") | {"title": "Missouri; Revisions to Existing Rule 10 CSR 10-5.570"}
+    assert bspa.attach_citations([row], {}, lambda url: pytest.fail(url)) == (0, 0)
+    assert row["body_status"] == "unsupported"
+    assert row["state_effective_date"] is None
+    assert row["title_citations_json"] == row["state_citations_json"] == '["10 CSR 10-5.570"]'
+    assert row["title_sha256"] == hashlib.sha256(row["title"].encode()).hexdigest()
+
+
 def test_extract_unsupported_state():
     assert "TX" not in CITATION_STATES
     with pytest.raises(KeyError):
@@ -273,7 +321,7 @@ def test_attach_citations_reuses_prior_and_fetches_each_body_once(tmp_path):
     assert "COMAR 26.11.08.07" in json.loads(by_key["B", "MD"]["state_citations_json"])
     assert by_key["C", "TX"]["state_citations_json"] is None
     assert [r["body_status"] for r in rows] == ["prior", "checked", "checked", "unsupported"]
-    assert rows[3]["title_citations_json"] is None
+    assert rows[3]["title_citations_json"] == "[]"
     assert rows[3]["citation_parser_version"] is None
     assert (
         json.loads(rows[1]["body_evidence_json"])["sha256"]

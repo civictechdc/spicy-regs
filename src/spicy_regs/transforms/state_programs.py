@@ -7,7 +7,7 @@ Three jobs, each kept separate so it can be tested on fixed strings:
 * :func:`states_in_title` — which state(s) a document concerns, from its title.
 * :func:`title_citations` and :func:`extract_citations` — the state code
   sections in the title and body, and the state effective date from the body.
-  Only the states in :data:`CITATION_STATES` are supported.
+  Every jurisdiction gets a title check. Only :data:`CITATION_STATES` get body checks.
 """
 
 from __future__ import annotations
@@ -435,10 +435,37 @@ def _effective_date(
     return max(dates).isoformat() if dates else None
 
 
+# Keep the printed reference. A bare "Section 110" can refer to federal law.
+# Match the complete jurisdiction name first so West Virginia never supplies a
+# citation to Virginia, including in notices that mention both.
+_TITLE_END = r"(?![\w:()/-]|\.\w)"
+_NAMED_CODE = re.compile(
+    rf"\b(?P<state>{_NAME_ALT})\s+"
+    r"(?:Administrative Code|Code of Regulations|Municipal Regulations|Administrative Rules)"
+    r"\s+(?:(?:Rule|Section|Chapter|Part)\s+|§\s*)?\d+(?:[.:-]\d+)+" + _TITLE_END,
+    re.IGNORECASE,
+)
+
+# Abbreviations seen on specific Register titles. Only apply the short form
+# when the title identifies a single jurisdiction.
+_TITLE_PATTERNS = {
+    "MA": re.compile(r"\b\d+ CMR \d+\.\d+" + _TITLE_END),
+    "MO": re.compile(r"\b\d+ CSR \d+-\d+\.\d+" + _TITLE_END),
+    "MT": re.compile(r"\bAdministrative Rule Revisions: (\d+\.\d+\.\d+)" + _TITLE_END),
+    "NH": re.compile(r"\bEnv-A \d+(?:\.\d+)?" + _TITLE_END),
+    "OH": re.compile(r"\bOAC Chapter \d+-\d+" + _TITLE_END),
+}
+
+
 def title_citations(state: str, title: str) -> list[str]:
-    """Apply only this state's prose patterns to the plain-text title."""
-    _, parser = _CITATION_PARSERS[state]
-    return sorted(set(parser(title, [])))
+    """Check explicit state references even when we cannot parse the body."""
+    citations = {m.group() for m in _NAMED_CODE.finditer(title) if _BY_LOWER[m["state"].lower()] == state}
+    if state in _CITATION_PARSERS:
+        _, parser = _CITATION_PARSERS[state]
+        citations.update(parser(title, []))
+    if state in _TITLE_PATTERNS and states_in_title(title) == [state]:
+        citations.update(_TITLE_PATTERNS[state].findall(title))
+    return sorted(citations)
 
 
 class EmptyBody(ValueError):

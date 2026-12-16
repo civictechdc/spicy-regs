@@ -402,7 +402,9 @@ tables:
       docket_ids_json: "JSON array of docket IDs from the FR document (e.g. `EPA-R03-OAR-2025-0225`). Unnest it to join `dockets.docket_id` and reach the regulations.gov comments."
       state_citations_json: >-
         Sorted, unique state citations from the current title and the last applicable body result.
-        Supported patterns include Virginia Administrative Code sections, Maryland COMAR citations and Utah air quality sections such as `R307-101-3`.
+        Titles can supply explicitly named codes for any jurisdiction. For example, `Ohio Administrative Code Rule 3742-21-17` remains as printed.
+        Single-state titles also support selected short forms for MA, MO, MT, NH and OH.
+        Body checks cover Virginia Administrative Code sections, Maryland COMAR citations and Utah air quality sections such as `R307-101-3`.
         A title match can stand alone. NULL means no title match and no applicable body result.
         `[]` means a body check found no citations and the title added none.
         See `body_evidence_json` for prior results during retries and parser upgrades.
@@ -417,12 +419,12 @@ tables:
         The public column omits that date unless a new check ties it to this state.
         NULL means there is no supported date.
       html_url: "federalregister.gov page for the document."
-      citation_parser_version: "Current version of this jurisdiction's citation parser. NULL for unsupported jurisdictions. The last body check may use an earlier version."
-      title_sha256: "SHA-256 digest of the exact UTF-8 title checked this run. NULL for unsupported jurisdictions."
-      title_citations_json: "JSON array of citations found in the title alone. `[]` means no match. NULL means the jurisdiction has no parser."
+      citation_parser_version: "Current version of the body parser. NULL for title-only jurisdictions. The last body check may use an earlier version."
+      title_sha256: "SHA-256 digest of the exact UTF-8 title checked this run."
+      title_citations_json: "JSON array of citations found in the title alone. `[]` means no supported pattern matched."
       body_status: >-
         This run's body check. `checked` means the builder read the body and checked its contents.
-        `prior` means the next check is pending. `unsupported` means no parser.
+        `prior` means the next check is pending. `unsupported` means no body parser. The title was still checked.
         `missing_locator` means no body URL. `deferred` means the check is due but waiting for capacity.
         `failed` means the attempt failed. Only `checked` confirms the body this run.
       body_evidence_json: >-

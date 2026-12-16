@@ -8,7 +8,7 @@ not establish approval.
 on the allow-list in :mod:`~spicy_regs.transforms.state_programs`; its state(s)
 come from the title. No downloads.
 
-**Phase 2 (state citations).** Check supported titles every run. Fetch up to
+**Phase 2 (state citations).** Check every title on each run. Fetch up to
 :data:`MAX_FETCHES_PER_RUN` bodies, oldest due first. Record the last successful
 body check separately from this run's status. A prior body result can still
 supply citations and a date while a parser upgrade or retry waits. Keep results
@@ -199,12 +199,12 @@ def _prepare(row: dict, previous: Prior, now: str) -> None:
         _title=None,
         _body=None,
     )
-    if state not in CITATION_STATES:
-        return
-
     title = row.get("title") or ""
     row["title_sha256"] = _sha256(title)
     row["_title"] = title_citations(state, title)
+    if state not in CITATION_STATES:
+        return
+
     url = row["_body_html_url"]
     body, due = previous
     can_wait = False
