@@ -20,14 +20,26 @@ written, so a partial fetch can never be published as the whole table.
 from __future__ import annotations
 
 import json
-from datetime import date
+import os
+from contextlib import nullcontext
+from datetime import date, datetime, timezone
+from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 from loguru import logger
 
-from spicy_regs.sources.oira import OiraMeetingsReader, OiraReviewsReader, OiraUnavailable
+from spicy_regs.sources.oira import (
+    AGENCY_LIST_FILE,
+    REPORT_LIST_FILE,
+    OiraMeetingsReader,
+    OiraReviewsReader,
+    OiraUnavailable,
+    meeting_files,
+    parse_report_list,
+)
 
 REVIEWS_OUTPUT = "oira_reviews.parquet"
 MEETINGS_OUTPUT = "oira_meetings.parquet"
@@ -159,17 +171,93 @@ def _shape_meeting(doc: dict, agencies: AgencyMap) -> dict:
     }
 
 
+def _write_source_check(
+    out_file: Path, reader: OiraMeetingsReader | OiraReviewsReader, docs: list[dict]
+) -> bytes | None:
+    """Pair each output row with its one-based position in the original source_file.
+
+    The caller must check the workflow result separately. A local run or an
+    agency-list fallback cannot establish that a scheduled source check passed.
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT")
+    revision = os.environ.get("GITHUB_SHA")
+    required = {REPORT_LIST_FILE, AGENCY_LIST_FILE, *reader.file_counts}
+    success = bool(run_id and attempt and revision and required == reader.original_sha256.keys())
+    check = {
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "revision": revision,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "success": success,
+        "original_sha256": reader.original_sha256,
+        "output": out_file.name,
+        "parquet_sha256": sha256(out_file.read_bytes()).hexdigest(),
+        "xml_positions": [doc["xml_position"] for doc in docs],
+    }
+    body = (json.dumps(check) + "\n").encode()
+    out_file.with_suffix(".source-check.json").write_bytes(body)
+    return body if success else None
+
+
+def meeting_originals_for_upload(output_dir: Path, originals_dir: Path) -> bool:
+    """Check private staging against the local Parquet sent to storage and its separate source check.
+
+    A failed agency lookup or a session-bearing report list leaves the usual
+    check available without sharing any originals. Reject a mixed or stale set.
+    """
+    table = output_dir / MEETINGS_OUTPUT
+    receipt = table.with_suffix(".source-check.json")
+    body = receipt.read_bytes()
+    check = json.loads(body)
+    if check["success"] is not True:
+        return False
+    if (
+        check["run_id"] != os.environ["GITHUB_RUN_ID"]
+        or check["run_attempt"] != os.environ["GITHUB_RUN_ATTEMPT"]
+        or check["revision"] != os.environ["GITHUB_SHA"]
+        or check["output"] != table.name
+        or check["parquet_sha256"] != sha256(table.read_bytes()).hexdigest()
+    ):
+        raise ValueError("OIRA meeting check does not match this attempt and output")
+
+    digests = check["original_sha256"]
+    files = list(originals_dir.iterdir())
+    if (
+        originals_dir.is_symlink()
+        or any(p.is_symlink() or not p.is_file() for p in files)
+        or {p.name for p in files} != {receipt.name, *digests}
+        or (originals_dir / receipt.name).read_bytes() != body
+    ):
+        raise ValueError("Unexpected OIRA meeting originals or check")
+    report = (originals_dir / REPORT_LIST_FILE).read_bytes()
+    listed = parse_report_list(report.decode("utf-8", errors="replace"))
+    if digests.keys() != {REPORT_LIST_FILE, AGENCY_LIST_FILE, *meeting_files(listed)}:
+        raise ValueError("OIRA meeting originals differ from the report list")
+    session = False
+    for name, digest in digests.items():
+        data = report if name == REPORT_LIST_FILE else (originals_dir / name).read_bytes()
+        if not data or sha256(data).hexdigest() != digest:
+            raise ValueError(f"Invalid OIRA meeting original: {name}")
+        session = session or b"jsessionid=" in data.lower()
+    if session:
+        logger.warning("OIRA: withholding originals containing a session identifier")
+        return False
+    return True
+
+
 def build_oira_reviews(output_dir: Path, *, reader: OiraReviewsReader | None = None) -> Path:
     """Build ``oira_reviews.parquet``: every EO 12866 review, concluded and pending."""
+    out_file = output_dir / REVIEWS_OUTPUT
+    out_file.with_suffix(".source-check.json").unlink(missing_ok=True)
     reader = reader or OiraReviewsReader()
     docs = [doc for doc in reader.iter_records() if doc.get("rin")]
     if not docs:
         raise OiraUnavailable("no EO 12866 review records fetched")
+    docs.sort(key=lambda r: (r["received_date"] or "", r["rin"] or ""), reverse=True)
     rows = [_shape_review(doc, reader.agencies) for doc in docs]
-    rows.sort(key=lambda r: (r["received_date"] or "", r["rin"] or ""), reverse=True)
-
-    out_file = output_dir / REVIEWS_OUTPUT
     pq.write_table(pa.Table.from_pylist(rows, schema=_REVIEW_SCHEMA), out_file, compression="zstd")
+    _write_source_check(out_file, reader, docs)
     pending = sum(1 for r in rows if r["review_status"] == UNDER_REVIEW)
     logger.info(
         "OIRA reviews: {:,} rows ({:,} under review) from {} files", len(rows), pending, len(reader.file_counts)
@@ -183,14 +271,31 @@ def build_oira_meetings(output_dir: Path, *, reader: OiraMeetingsReader | None =
     Rows are kept as published, since ``meeting_id`` is not always present and
     a meeting with several requesting parties legitimately spans several rows.
     """
-    reader = reader or OiraMeetingsReader()
-    docs = [doc for doc in reader.iter_records() if doc.get("rin")]
-    if not docs:
-        raise OiraUnavailable("no EO 12866 meeting records fetched")
-    rows = [_shape_meeting(doc, reader.agencies) for doc in docs]
-    rows.sort(key=lambda r: (r["meeting_date"] or "", r["rin"] or "", r["requestor_organization"] or ""), reverse=True)
-
     out_file = output_dir / MEETINGS_OUTPUT
-    pq.write_table(pa.Table.from_pylist(rows, schema=_MEETING_SCHEMA), out_file, compression="zstd")
+    out_file.with_suffix(".source-check.json").unlink(missing_ok=True)
+    reader = reader or OiraMeetingsReader()
+    # The workflow opts in with a fresh, private destination outside output/.
+    # A partial fetch or fallback must never expose a ready-to-upload directory.
+    folder = os.environ.get("OIRA_MEETING_ORIGINALS_DIR")
+    target = Path(folder) if folder else None
+    if target:
+        if target.resolve().is_relative_to(output_dir.resolve()):
+            raise ValueError("Keep OIRA meeting originals outside rollup output")
+        if target.exists() or target.is_symlink():
+            raise FileExistsError("OIRA meeting originals require a fresh destination")
+    with TemporaryDirectory(dir=target.parent) if target else nullcontext() as scratch:
+        stage = Path(scratch) if scratch else None
+        docs = [doc for doc in reader.iter_records(originals_dir=stage) if doc.get("rin")]
+        if not docs:
+            raise OiraUnavailable("no EO 12866 meeting records fetched")
+        docs.sort(
+            key=lambda r: (r["meeting_date"] or "", r["rin"] or "", r["requestor_organization"] or ""), reverse=True
+        )
+        rows = [_shape_meeting(doc, reader.agencies) for doc in docs]
+        pq.write_table(pa.Table.from_pylist(rows, schema=_MEETING_SCHEMA), out_file, compression="zstd")
+        receipt = _write_source_check(out_file, reader, docs)
+        if receipt and stage and target:
+            (stage / out_file.with_suffix(".source-check.json").name).write_bytes(receipt)
+            stage.rename(target)
     logger.info("OIRA meetings: {:,} rows from {} files", len(rows), len(reader.file_counts))
     return out_file

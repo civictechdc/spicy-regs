@@ -75,6 +75,7 @@ jobs:
         run: uv sync
 
       - name: Run rollup
+        id: rollup
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -105,14 +106,54 @@ jobs:
           # step free of any templated string in an executable position.
           COMMAND: ${{ inputs.command }}
           SKIP_UPLOAD: ${{ inputs.skip_upload }}
+          # Only enable after reviewing the originals for the artifact audience.
+          OIRA_MEETING_ORIGINALS_ENABLED: ${{ vars.OIRA_MEETING_ORIGINALS_ENABLED }}
         run: |
+          unset OIRA_MEETING_ORIGINALS_DIR
           if [ "$SKIP_UPLOAD" = "true" ]; then
             UPLOAD_ARG="--skip-upload"
           else
+            # The local R2 helper skips uploads without a key. A scheduled
+            # OIRA run must never save that result as a successful upload.
+            if [[ "$COMMAND" == run-rollup-oira-* && -z "$R2_ACCESS_KEY_ID" ]]; then
+              echo "The OIRA upload requires R2_ACCESS_KEY_ID." >&2
+              exit 1
+            fi
+            # Keep the raw responses out of output/, including on upload failure.
+            if [[ "$COMMAND" == run-rollup-oira-meetings && "$OIRA_MEETING_ORIGINALS_ENABLED" == true ]]; then
+              export OIRA_MEETING_ORIGINALS_DIR="$RUNNER_TEMP/oira-meetings-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            fi
             UPLOAD_ARG="--no-skip-upload"
           fi
           echo "Running: uv run $COMMAND $UPLOAD_ARG"
-          uv run "$COMMAND" "$UPLOAD_ARG"
+          uv run "$COMMAND" "$UPLOAD_ARG" || exit $?
+          if [ -n "${OIRA_MEETING_ORIGINALS_DIR:-}" ]; then
+            uv run python - <<'PY'
+          import os
+          from pathlib import Path
+          from spicy_regs.transforms.build_oira import meeting_originals_for_upload
+          folder = Path(os.environ["OIRA_MEETING_ORIGINALS_DIR"])
+          if meeting_originals_for_upload(Path("output"), folder):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+                  print(f"originals={folder}", file=outputs)
+          PY
+          fi
+
+      - name: Save the OIRA source check for this successful upload
+        if: ${{ success() && !inputs.skip_upload && (inputs.command == 'run-rollup-oira-meetings' || inputs.command == 'run-rollup-oira-reviews') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: oira-source-check-${{ github.run_attempt }}
+          path: ${{ inputs.command == 'run-rollup-oira-meetings' && 'output/oira_meetings.source-check.json' || 'output/oira_reviews.source-check.json' }}
+          if-no-files-found: error
+
+      - name: Save verified OIRA meeting originals
+        if: ${{ success() && !inputs.skip_upload && inputs.command == 'run-rollup-oira-meetings' && steps.rollup.outputs.originals != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: oira-meeting-originals-${{ github.run_attempt }}
+          path: ${{ steps.rollup.outputs.originals }}
+          if-no-files-found: error
 
       - name: Upload artifacts (for debugging)
         if: failure()
