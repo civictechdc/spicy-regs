@@ -287,8 +287,8 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("source_file", "VARCHAR"),
         ("url", "VARCHAR"),
     ],
-    # Built by build_state_program_approvals from federal_register (plus VA/MD
-    # document bodies for the citation columns); one row per document and state.
+    # Built by build_state_program_approvals from federal_register and supported
+    # document bodies. One row per document number, publication date and state.
     "state_program_approvals": [
         ("document_number", "VARCHAR"),
         ("publication_date", "VARCHAR"),
@@ -302,6 +302,12 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("state_citations_json", "VARCHAR"),
         ("state_effective_date", "VARCHAR"),
         ("html_url", "VARCHAR"),
+        ("citation_parser_version", "BIGINT"),
+        ("title_sha256", "VARCHAR"),
+        ("title_citations_json", "VARCHAR"),
+        ("body_status", "VARCHAR"),
+        ("body_evidence_json", "VARCHAR"),
+        ("body_due_at", "VARCHAR"),
     ],
     # Built by build_va_townhall from the Virginia Regulatory Town Hall crawl.
     # Mirrors ACTION_SCHEMA / STAGE_SCHEMA / COMMENT_SCHEMA there.

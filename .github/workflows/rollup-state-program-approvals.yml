@@ -2,8 +2,8 @@ name: Rollup — state_program_approvals
 
 # Decoupled rollup: selects state-program approvals (SIPs, RCRA/UST
 # authorizations, SMCRA state programs, ...) out of federal_register.parquet,
-# then fetches VA/MD document bodies for state code citations. Prior citations
-# carry over from the published table, so a daily run only fetches new docs.
+# then checks supported titles and a limited batch of new or due bodies.
+# The published table carries the last successful body check for each state.
 on:
   schedule:
     # 23:40 UTC: after the federal_register ingest (21:00) has published.

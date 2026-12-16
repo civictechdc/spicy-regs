@@ -5,9 +5,9 @@ Three jobs, each kept separate so it can be tested on fixed strings:
 * :data:`PROGRAM_PARTS` / :func:`program_for` — the CFR-part allow-list that
   decides whether a Federal Register document is a state-program action at all.
 * :func:`states_in_title` — which state(s) a document concerns, from its title.
-* :func:`extract_citations` — phase 2: the state code sections and the state
-  effective date, parsed from the document's full-text HTML. Per-state
-  patterns; only the states in :data:`CITATION_STATES` are supported.
+* :func:`title_citations` and :func:`extract_citations` — the state code
+  sections in the title and body, and the state effective date from the body.
+  Only the states in :data:`CITATION_STATES` are supported.
 """
 
 from __future__ import annotations
@@ -236,6 +236,7 @@ def states_in_title(title: str | None) -> list[str]:
 _BLOCK_TAGS = frozenset(
     {"p", "br", "div", "li", "table", "tr", "td", "th", "caption", "h1", "h2", "h3", "h4", "h5", "h6"}
 )
+_NON_DOCUMENT_TAGS = frozenset({"head", "title", "script", "style", "template", "noscript"})
 
 
 class _Body(HTMLParser):
@@ -247,8 +248,14 @@ class _Body(HTMLParser):
         self.tables: list[list[list[str]]] = []
         self._stack: list[list[list[str]]] = []
         self._cell: list[str] | None = None
+        self._ignored: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
+        # Ignore the entire subtree, including table structure and nested tags.
+        if tag in _NON_DOCUMENT_TAGS:
+            self._ignored.append(tag)
+        if self._ignored:
+            return
         if tag in _BLOCK_TAGS:
             # A hard break, so prose patterns can't join text across blocks or
             # table cells ("...(COMAR)" | "26.11.08 Control of ...").
@@ -261,6 +268,10 @@ class _Body(HTMLParser):
             self._cell = []
 
     def handle_endtag(self, tag: str) -> None:
+        if self._ignored:
+            if tag == self._ignored[-1]:
+                self._ignored.pop()
+            return
         if tag in ("td", "th") and self._cell is not None and self._stack and self._stack[-1]:
             self._stack[-1][-1].append(" ".join("".join(self._cell).split()))
             self._cell = None
@@ -268,6 +279,8 @@ class _Body(HTMLParser):
             self.tables.append(self._stack.pop())
 
     def handle_data(self, data: str) -> None:
+        if self._ignored:
+            return
         self.text.append(data)
         if self._cell is not None:
             self._cell.append(data)
@@ -320,19 +333,26 @@ def _md(text: str, tables: list[list[list[str]]]) -> list[str]:
     return [f"COMAR {c}" for c in out]
 
 
-_CITATION_PARSERS = {"VA": _va, "MD": _md}
+# Utah air quality sections, e.g. R307-101-3 in FR 2020-05004.
+_UT_SECTION = re.compile(r"(?<![\w-])R307-\d+-\d+(?![\w-]|\.\d)")
 
-#: States whose body citations are parsed. Rows for other states keep
+
+def _ut(text: str, tables: list[list[list[str]]]) -> list[str]:
+    return _UT_SECTION.findall(text)
+
+
+# Version 1 assigned document-wide dates. Version 2 requires state-specific
+# evidence on shared notices and limits Utah to citations.
+_CITATION_PARSERS = {"VA": (2, _va), "MD": (2, _md), "UT": (2, _ut)}
+PARSER_VERSIONS = {state: version for state, (version, _) in _CITATION_PARSERS.items()}
+
+#: States whose title and body citations are parsed. Rows for other states keep
 #: ``state_citations_json`` NULL.
 CITATION_STATES: frozenset[str] = frozenset(_CITATION_PARSERS)
 
 #: Programs whose prose "became effective on <date>" refers to the state rule.
 #: Elsewhere (RCRA, UST, SMCRA, ...) it usually dates the federal approval.
 PROSE_DATE_PROGRAMS: frozenset[str] = frozenset({"sip", "state_plan_111d", "title_v", "ocs_air"})
-
-#: Bump when a parser changes so the next build re-fetches and re-parses every
-#: document instead of reusing the prior table's results.
-PARSER_VERSION = 1
 
 _EFFECTIVE_HEADER = re.compile(r"state\s+effective\s+date", re.IGNORECASE)
 
@@ -364,40 +384,90 @@ _PROSE_EFFECTIVE = re.compile(
 )
 
 
-def _effective_date(text: str, tables: list[list[list[str]]], *, prose: bool) -> str | None:
-    """Latest date in the amendatory table's state-effective-date column.
+# Only these states have date rules. Utah's parser supports citations alone.
+_DATE_REFERENCE = {"MD": _MD_PROSE, "VA": _VA_PROSE}
+_FEDERAL = re.compile(r"\b(?:federal|EPA|Environmental Protection Agency)\b", re.IGNORECASE)
 
-    Proposed rules have no amendatory table; for those, fall back to prose
-    ("...and the revision became effective on April 11, 2024"). The document's
-    own effective date is phrased "This final rule is effective on ...", which
-    the prose pattern doesn't match. In RCRA/UST documents "became effective"
-    describes EPA's own approval, so callers turn the fallback off there.
+
+def _effective_date(
+    state: str,
+    text: str,
+    tables: list[list[list[str]]],
+    *,
+    publication_date: str | None,
+    prose: bool,
+    shared: bool,
+) -> str | None:
+    """Prefer eligible table dates, then explicit prose in allowed programs.
+
+    A multi-state document requires a full state citation in the row's first
+    cell or immediately before “became effective”. A group heading alone
+    cannot tie a date to a particular state.
     """
+    reference = _DATE_REFERENCE.get(state)
+    if reference is None:
+        return None
+
     dates: list[date] = []
+
+    def add_date(value: str) -> None:
+        day = _parse_date(value)
+        if day and (not publication_date or day.isoformat() <= publication_date):
+            dates.append(day)
+
     for rows in _state_tables(tables):
         col = None
         for row in rows:
             if col is None:
                 col = next((i for i, cell in enumerate(row) if _EFFECTIVE_HEADER.search(cell)), None)
                 continue
-            if col < len(row) and (d := _parse_date(row[col])) is not None:
-                dates.append(d)
+            if col < len(row) and (not shared or reference.fullmatch(row[0])):
+                add_date(row[col])
     if not dates and prose:
-        dates = [d for m in _PROSE_EFFECTIVE.finditer(text) if (d := _parse_date(m.group(1))) is not None]
+        for sentence in re.split(r"[|;]|[.!?]\s+", text):
+            for match in _PROSE_EFFECTIVE.finditer(sentence):
+                subject = sentence[: match.start()].rstrip()
+                if _FEDERAL.search(subject):
+                    continue
+                if shared and not any(c.end() == len(subject) for c in reference.finditer(subject)):
+                    continue
+                add_date(match.group(1))
     return max(dates).isoformat() if dates else None
 
 
-def extract_citations(state: str, body_html: str, *, prose_dates: bool = True) -> tuple[list[str], str | None]:
+def title_citations(state: str, title: str) -> list[str]:
+    """Apply only this state's prose patterns to the plain-text title."""
+    _, parser = _CITATION_PARSERS[state]
+    return sorted(set(parser(title, [])))
+
+
+class EmptyBody(ValueError):
+    """The response contained no document text to check."""
+
+
+def extract_citations(
+    state: str,
+    body_html: str,
+    *,
+    prose_dates: bool = True,
+    publication_date: str | None = None,
+    shared: bool = False,
+) -> tuple[list[str], str | None]:
     """Parse a document body for ``state``'s code citations and state effective date.
 
     Returns ``(sorted unique citations, ISO state effective date or None)``.
-    ``prose_dates=False`` reads the date from amendatory tables only.
-    Raises ``KeyError`` for a state without a parser (see :data:`CITATION_STATES`).
+    ``publication_date`` bounds dates inclusively. ``shared`` requires state-specific
+    evidence in multi-state documents. ``prose_dates=False`` restricts dates to tables.
+    Raises ``KeyError`` for an unsupported state or ``EmptyBody`` for textless HTML.
     """
-    parser = _CITATION_PARSERS[state]
+    _, parser = _CITATION_PARSERS[state]
     body = _Body()
     body.feed(body_html)
     body.close()
     text = " ".join(unescape("".join(body.text)).split())
+    if not text.strip(" |"):  # Ignore the block separators inserted by _Body.
+        raise EmptyBody("no document text")
     citations = sorted(set(parser(text, body.tables)))
-    return citations, _effective_date(text, body.tables, prose=prose_dates)
+    return citations, _effective_date(
+        state, text, body.tables, publication_date=publication_date, prose=prose_dates, shared=shared
+    )
