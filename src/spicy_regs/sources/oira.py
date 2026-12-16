@@ -311,6 +311,7 @@ class _OiraXmlReader(Reader):
     the build is a full refresh, so a missing file would silently drop rows.
     """
 
+    root_tag: str
     record_tag: str
 
     def __init__(self, *, files: list[str] | None = None, client: httpx.Client | None = None) -> None:
@@ -342,7 +343,16 @@ class _OiraXmlReader(Reader):
         self.original_sha256[name] = sha256(data).hexdigest()
 
     def _elements(self, data: bytes, name: str) -> Iterator[ET.Element]:
-        return ET.fromstring(data).iter(self.record_tag)
+        # A listed export may be empty. A different export or an error page must fail.
+        root = _export_root(data, name, self.root_tag)
+        if (root.text or "").strip():
+            raise OiraUnavailable(f"{name}: unexpected text in <{self.root_tag}> ({len(data)} bytes)")
+        for row in root:
+            if row.tag != self.record_tag or (row.tail or "").strip():
+                raise OiraUnavailable(
+                    f"{name}: expected only <{self.record_tag}> children in <{self.root_tag}> ({len(data)} bytes)"
+                )
+            yield row
 
     def _iter(self, client: httpx.Client) -> Iterator[dict]:
         self.original_sha256.clear()
@@ -385,6 +395,7 @@ class OiraReviewsReader(_OiraXmlReader):
     has its own file are dropped, so each review is read from exactly one file.
     """
 
+    root_tag = "OIRA_DATA"
     record_tag = _REVIEW_TAG
 
     def select_files(self, listed: list[str]) -> list[str]:
@@ -406,17 +417,8 @@ class OiraReviewsReader(_OiraXmlReader):
 class OiraMeetingsReader(_OiraXmlReader):
     """Yields normalized EO 12866 meeting-log dicts from every meeting export listed."""
 
+    root_tag = "RESULTS"
     record_tag = _MEETING_TAG
-
-    def _elements(self, data: bytes, name: str) -> Iterator[ET.Element]:
-        # <RESULTS/> is valid. An error message or a new record shape is not an empty file.
-        root = _export_root(data, name, "RESULTS")
-        if (root.text or "").strip():
-            raise OiraUnavailable(f"{name}: unexpected text in <RESULTS> ({len(data)} bytes)")
-        for row in root:
-            if row.tag != self.record_tag or (row.tail or "").strip():
-                raise OiraUnavailable(f"{name}: expected only <ROW> children in <RESULTS> ({len(data)} bytes)")
-            yield row
 
     def iter_records(self, *, originals_dir: Path | None = None) -> Iterator[dict]:
         """Optionally stage exactly the responses used by this iteration in a fresh directory."""

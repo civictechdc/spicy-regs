@@ -280,6 +280,25 @@ def test_is_xml(body, expected):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        _MEETINGS_H1,
+        _AGENCIES,
+        b"<OIRA_DATA><ERROR>unavailable</ERROR></OIRA_DATA>",
+        b"<OIRA_DATA><REGACT/>unexpected_marker</OIRA_DATA>",
+        b"<OIRA_DATA><REGACT></OIRA_DATA>",
+    ],
+)
+def test_wrong_annual_export_cannot_silently_drop_concluded_reviews(tmp_path, content):
+    annual = "EO_RULE_COMPLETED_2025.xml"
+    client, _ = _client({**_FILES, annual: content})
+    with pytest.raises(OiraUnavailable, match=annual) as error:
+        build_oira_reviews(tmp_path, reader=OiraReviewsReader(client=client))
+    assert "unexpected_marker" not in str(error.value)
+    assert not list(tmp_path.iterdir())
+
+
 def test_reviews_reader_parses_and_drops_ytd_overlap():
     client, requested = _client()
     reader = OiraReviewsReader(client=client)
