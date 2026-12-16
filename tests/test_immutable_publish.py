@@ -280,11 +280,11 @@ def test_table_generation_noop_and_heartbeat_touch(tmp_path: Path, monkeypatch: 
 @pytest.mark.parametrize("during", ["commit", "cleanup"])
 def test_concurrent_writer_cannot_overwrite_or_reactivate_during_cleanup(tmp_path, monkeypatch, during):
     store = _wire_r2(monkeypatch)
-    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "abc"]
+    files = [_write_parquet(tmp_path / x / "dockets.parquet", [{"id": x}]) for x in "abc"]
 
     def publish(i, day):
         return immutable_publish.publish_table_generation(
-            files[i], "comments", now=_BASE_TIME + timedelta(days=day), retention_days=1
+            files[i], "dockets", now=_BASE_TIME + timedelta(days=day), retention_days=1
         )
 
     first = publish(0, 0)["current"]["key"]
@@ -304,7 +304,7 @@ def test_concurrent_writer_cannot_overwrite_or_reactivate_during_cleanup(tmp_pat
     monkeypatch.setattr(store, operation, conflict)
     latest = publish(2, 4)
     assert len(attempts) == 1
-    assert store.objects[latest["current"]["key"]] == store.objects["comments.parquet"] == files[2].read_bytes()
+    assert store.objects[latest["current"]["key"]] == store.objects["dockets.parquet"] == files[2].read_bytes()
     assert first not in store.objects
     assert publish(0, 5)["current"]["key"] == first
     assert store.objects[first] == files[0].read_bytes()
@@ -313,10 +313,10 @@ def test_concurrent_writer_cannot_overwrite_or_reactivate_during_cleanup(tmp_pat
 @pytest.mark.parametrize("rollback", [False, True])
 def test_cleanup_failure_does_not_fail_commit_and_retries_safely(tmp_path, monkeypatch, rollback):
     store = _wire_r2(monkeypatch)
-    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "ab"]
+    files = [_write_parquet(tmp_path / x / "dockets.parquet", [{"id": x}]) for x in "ab"]
 
     def publish(i):
-        return immutable_publish.publish_table_generation(files[i], "comments", now=_BASE_TIME, retention_days=0)
+        return immutable_publish.publish_table_generation(files[i], "dockets", now=_BASE_TIME, retention_days=0)
 
     first = publish(0)["current"]["key"]
     store.delete_error_code = "InternalError"
@@ -333,27 +333,27 @@ def test_cleanup_failure_does_not_fail_commit_and_retries_safely(tmp_path, monke
 
 def test_unchanged_generation_repairs_overwritten_legacy_file(tmp_path, monkeypatch):
     store = _wire_r2(monkeypatch)
-    path = _write_parquet(tmp_path / "comments.parquet", [{"id": "real"}])
-    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
-    store.objects["comments.parquet"] = b"x" * path.stat().st_size
-    store.metadata.pop("comments.parquet")
+    path = _write_parquet(tmp_path / "dockets.parquet", [{"id": "real"}])
+    immutable_publish.publish_table_generation(path, "dockets", now=_BASE_TIME)
+    store.objects["dockets.parquet"] = b"x" * path.stat().st_size
+    store.metadata.pop("dockets.parquet")
     store.events.clear()
-    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
-    assert store.objects["comments.parquet"] == path.read_bytes()
-    assert [key for action, key in store.events if action == "upload"] == ["comments.parquet"]
+    immutable_publish.publish_table_generation(path, "dockets", now=_BASE_TIME)
+    assert store.objects["dockets.parquet"] == path.read_bytes()
+    assert [key for action, key in store.events if action == "upload"] == ["dockets.parquet"]
 
 
 def test_failed_manifest_cannot_shorten_retention_on_retry(tmp_path, monkeypatch):
     store = _wire_r2(monkeypatch)
-    files = [_write_parquet(tmp_path / x / "comments.parquet", [{"id": x}]) for x in "ab"]
-    original = immutable_publish.publish_table_generation(files[0], "comments", now=_BASE_TIME)
+    files = [_write_parquet(tmp_path / x / "dockets.parquet", [{"id": x}]) for x in "ab"]
+    original = immutable_publish.publish_table_generation(files[0], "dockets", now=_BASE_TIME)
     assert original is not None
     key = original["current"]["key"]
-    store.fail_put_key = "generations/comments/manifest.json"
+    store.fail_put_key = "generations/dockets/manifest.json"
     with pytest.raises(RuntimeError, match="Injected put failure"):
-        immutable_publish.publish_table_generation(files[1], "comments", now=_BASE_TIME, retention_days=0)
+        immutable_publish.publish_table_generation(files[1], "dockets", now=_BASE_TIME, retention_days=0)
     store.fail_put_key = None
-    latest = immutable_publish.publish_table_generation(files[1], "comments", now=_BASE_TIME, retention_days=7)
+    latest = immutable_publish.publish_table_generation(files[1], "dockets", now=_BASE_TIME, retention_days=7)
     assert latest is not None
     assert [entry["key"] for entry in latest["history"]] == [key]
     assert store.objects[key] == files[0].read_bytes()
@@ -361,21 +361,21 @@ def test_failed_manifest_cannot_shorten_retention_on_retry(tmp_path, monkeypatch
 
 def test_missing_active_file_is_restored_without_changing_its_key(tmp_path, monkeypatch):
     store = _wire_r2(monkeypatch)
-    path = _write_parquet(tmp_path / "comments.parquet", [{"id": "real"}])
-    result = immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    path = _write_parquet(tmp_path / "dockets.parquet", [{"id": "real"}])
+    result = immutable_publish.publish_table_generation(path, "dockets", now=_BASE_TIME)
     assert result is not None
     key = result["current"]["key"]
     del store.objects[key]
-    immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+    immutable_publish.publish_table_generation(path, "dockets", now=_BASE_TIME)
     assert store.objects[key] == path.read_bytes()
     store.objects[key] = b"wrong size"
     with pytest.raises(ValueError, match="Unexpected size"):
-        immutable_publish.publish_table_generation(path, "comments", now=_BASE_TIME)
+        immutable_publish.publish_table_generation(path, "dockets", now=_BASE_TIME)
 
 
 def test_racing_initial_claim_and_stale_release_cannot_take_ownership(monkeypatch):
     store = _wire_r2(monkeypatch)
-    spec = immutable_publish._make_spec("comments", is_sharded=False)
+    spec = immutable_publish._make_spec("dockets", is_sharded=False)
     key = spec.manifest_key + ".writer"
     original = store.put_object
 
