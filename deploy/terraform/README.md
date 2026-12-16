@@ -39,6 +39,8 @@ Cloudflare quirk.
   Edge-caching parquet corrupts DuckDB's concurrent byte-range reads (see
   `sources/r2.py`, which serves parquet `no-cache`); the resource stays so
   Terraform owns the disabled state and an `apply` can't re-enable the corruption.
+  Once immutable content-addressed publishing is live, a follow-up can safely narrow
+  and enable this rule exclusively for immutable `.parquet` paths (see `main.tf`).
 
 ## Not importable (provider limitation)
 
