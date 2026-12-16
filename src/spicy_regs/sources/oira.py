@@ -231,10 +231,21 @@ def _iso_date(value: str | None) -> str | None:
     return None
 
 
+def _export_root(data: bytes, name: str, expected: str) -> ET.Element:
+    """Reject a substituted document without echoing the response in logs."""
+    try:
+        root = ET.fromstring(data)
+    except (ET.ParseError, LookupError, ValueError):
+        raise OiraUnavailable(f"{name}: invalid XML ({len(data)} bytes)") from None
+    if root.tag != expected:
+        raise OiraUnavailable(f"{name}: expected XML root <{expected}> ({len(data)} bytes)")
+    return root
+
+
 def parse_agency_list(data: bytes) -> dict[str, tuple[str | None, str | None]]:
     """Map numeric agency code (``"2060"``) to ``(acronym, name)`` from ``AGY_AGENCY_LIST.xml``."""
     out: dict[str, tuple[str | None, str | None]] = {}
-    for agency in ET.fromstring(data).iter("AGENCY"):
+    for agency in _export_root(data, AGENCY_LIST_FILE, "OIRA_DATA").iter("AGENCY"):
         code = _text(agency, "AGENCY_CODE")
         if code:
             out[code] = (_text(agency, "ACRONYM"), _text(agency, "NAME"))
@@ -330,6 +341,9 @@ class _OiraXmlReader(Reader):
     def _record_original(self, name: str, data: bytes) -> None:
         self.original_sha256[name] = sha256(data).hexdigest()
 
+    def _elements(self, data: bytes, name: str) -> Iterator[ET.Element]:
+        return ET.fromstring(data).iter(self.record_tag)
+
     def _iter(self, client: httpx.Client) -> Iterator[dict]:
         self.original_sha256.clear()
         self.file_counts.clear()
@@ -340,7 +354,7 @@ class _OiraXmlReader(Reader):
             data = download_file(client, name)
             self._record_original(name, data)
             count = 0
-            for position, elem in enumerate(ET.fromstring(data).iter(self.record_tag), start=1):
+            for position, elem in enumerate(self._elements(data, name), start=1):
                 record = self.normalize(elem, name)
                 if record is None:
                     continue
@@ -358,7 +372,7 @@ class _OiraXmlReader(Reader):
             if agencies:
                 self._record_original(AGENCY_LIST_FILE, data)
             return agencies
-        except (OiraUnavailable, ET.ParseError) as exc:
+        except OiraUnavailable as exc:
             logger.warning("OIRA: agency list unavailable ({}); agency_code falls back to the numeric code", exc)
             return {}
 
@@ -393,6 +407,16 @@ class OiraMeetingsReader(_OiraXmlReader):
     """Yields normalized EO 12866 meeting-log dicts from every meeting export listed."""
 
     record_tag = _MEETING_TAG
+
+    def _elements(self, data: bytes, name: str) -> Iterator[ET.Element]:
+        # <RESULTS/> is valid. An error message or a new record shape is not an empty file.
+        root = _export_root(data, name, "RESULTS")
+        if (root.text or "").strip():
+            raise OiraUnavailable(f"{name}: unexpected text in <RESULTS> ({len(data)} bytes)")
+        for row in root:
+            if row.tag != self.record_tag or (row.tail or "").strip():
+                raise OiraUnavailable(f"{name}: expected only <ROW> children in <RESULTS> ({len(data)} bytes)")
+            yield row
 
     def iter_records(self, *, originals_dir: Path | None = None) -> Iterator[dict]:
         """Optionally stage exactly the responses used by this iteration in a fresh directory."""
@@ -467,5 +491,5 @@ def download_file(client: httpx.Client, name: str) -> bytes:
     time.sleep(_REQUEST_DELAY_S)
     data = _get(client, XML_EXPORT_ENDPOINT, params={"f": name}, what=name)
     if not _is_xml(data):
-        raise OiraUnavailable(f"{name} did not return XML (got {len(data)} bytes starting {data[:60]!r})")
+        raise OiraUnavailable(f"{name} did not return XML (got {len(data)} bytes)")
     return data

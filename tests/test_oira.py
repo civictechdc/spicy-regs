@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
 
 import httpx
@@ -500,6 +501,56 @@ def meeting_run(tmp_output, monkeypatch):
     originals = tmp_output.parent / "oira-meetings-4567-2"
     monkeypatch.setenv("OIRA_MEETING_ORIGINALS_DIR", str(originals))
     return tmp_output, originals
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _AGENCIES,
+        b"<RESULTS><ERROR/></RESULTS>",
+        b"<RESULTS><ROW><RIN>1234-AA01</RIN></ROW><ERROR/></RESULTS>",
+        b"<RESULTS>Unavailable</RESULTS>",
+    ],
+    ids=["wrong-root", "unexpected-child", "mixed-children", "error-text"],
+)
+def test_unexpected_meeting_xml_blocks_partial_build(meeting_run, body):
+    output, originals = meeting_run
+    second = meeting_files(parse_report_list(_REPORT_LIST))[1]
+    client, _ = _client({**_FILES, second: body})
+    with pytest.raises(OiraUnavailable, match=second):
+        build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+    assert not list(output.iterdir())
+    assert not originals.exists()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _AGENCIES.replace(b"OIRA_DATA", b"unexpected_marker"),
+        b"<html>unexpected_marker</html>",
+        b'<?xml version="1.0" encoding="unexpected_marker"?><OIRA_DATA/>',
+    ],
+    ids=["wrong-root-with-agencies", "html-error", "invalid-encoding"],
+)
+def test_unexpected_agency_response_uses_fallback_without_logging_body(meeting_run, body):
+    output, originals = meeting_run
+    client, _ = _client({**_FILES, oira.AGENCY_LIST_FILE: body})
+    warnings = StringIO()
+    sink = oira.logger.add(warnings, level="WARNING", format="{message}")
+    try:
+        path = build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+    finally:
+        oira.logger.remove(sink)
+    table = pq.read_table(path)
+    assert table["agency_name"].to_pylist() == [None, None, None]
+    assert table["agency_code"].to_pylist() == ["FWS", "AMS", "AMS"]
+    receipt = json.loads(path.with_suffix(".source-check.json").read_bytes())
+    assert receipt["success"] is False
+    assert oira.AGENCY_LIST_FILE not in receipt["original_sha256"]
+    assert not originals.exists()
+    message = warnings.getvalue()
+    assert oira.AGENCY_LIST_FILE in message and f"{len(body)} bytes" in message
+    assert "unexpected_marker" not in message
 
 
 def test_meeting_originals_match_sorted_rows_once_per_attempt(meeting_run, monkeypatch):
