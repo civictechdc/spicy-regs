@@ -12,11 +12,16 @@ by ``httpx.MockTransport``.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx
 import pyarrow.parquet as pq
 import pytest
+import yaml
 
 from spicy_regs.sources import oira
 from spicy_regs.sources.oira import (
@@ -33,6 +38,7 @@ from spicy_regs.transforms.build_oira import (
     REVIEW_COLUMNS,
     build_oira_meetings,
     build_oira_reviews,
+    meeting_originals_for_upload,
 )
 
 _REPORT_LIST = """
@@ -197,17 +203,23 @@ _FILES = {
 
 @pytest.fixture(autouse=True)
 def _no_delay(monkeypatch):
+    monkeypatch.delenv("OIRA_MEETING_ORIGINALS_DIR", raising=False)
     monkeypatch.setattr(oira, "_REQUEST_DELAY_S", 0)
     monkeypatch.setattr(oira.time, "sleep", lambda _s: None)
 
 
-def _client(files: dict[str, bytes] | None = None, *, on_file: Callable[[str], httpx.Response] | None = None):
+def _client(
+    files: dict[str, bytes] | None = None,
+    *,
+    on_file: Callable[[str], httpx.Response] | None = None,
+    report: str = _REPORT_LIST,
+):
     files = _FILES if files is None else files
     requested: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/XMLReportList"):
-            return httpx.Response(200, text=_REPORT_LIST)
+            return httpx.Response(200, text=report)
         name = request.url.params["f"]
         requested.append(name)
         if on_file is not None:
@@ -478,3 +490,157 @@ def test_new_run_changes_original_hash_and_cannot_leave_stale_success(tmp_path, 
     with pytest.raises(OiraUnavailable):
         build_oira_meetings(tmp_path, reader=reader)
     assert not result.exists()
+
+
+@pytest.fixture
+def meeting_run(tmp_output, monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "4567")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    originals = tmp_output.parent / "oira-meetings-4567-2"
+    monkeypatch.setenv("OIRA_MEETING_ORIGINALS_DIR", str(originals))
+    return tmp_output, originals
+
+
+def test_meeting_originals_match_sorted_rows_once_per_attempt(meeting_run, monkeypatch):
+    output, originals = meeting_run
+    first, second = meeting_files(parse_report_list(_REPORT_LIST))
+    files = dict(_FILES)
+    client, _ = _client(files)
+    calls = []
+    client.event_hooks["request"].append(lambda req: calls.append(req.url.params.get("f", oira.REPORT_LIST_FILE)))
+    reader = OiraMeetingsReader(client=client)
+
+    for attempt, stage in enumerate([originals, originals.parent / "retry"], start=2):
+        monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
+        monkeypatch.setenv("OIRA_MEETING_ORIGINALS_DIR", str(stage))
+        path = build_oira_meetings(output, reader=reader)
+        receipt = path.with_suffix(".source-check.json")
+        assert meeting_originals_for_upload(output, stage)
+        assert calls == [oira.REPORT_LIST_FILE, oira.AGENCY_LIST_FILE, first, second]
+        assert {p.name for p in output.iterdir()} == {path.name, receipt.name}
+        assert {p.name: p.read_bytes() for p in stage.iterdir()} == {
+            receipt.name: receipt.read_bytes(),
+            oira.REPORT_LIST_FILE: _REPORT_LIST.encode(),
+            **{name: files[name] for name in calls[1:]},
+        }
+        rows = pq.read_table(path).to_pylist()
+        positions = json.loads(receipt.read_bytes())["xml_positions"]
+        located = [(row["source_file"], pos) for row, pos in zip(rows, positions, strict=True)]
+        if attempt == 2:
+            assert located == [(second, 1), (first, 2), (first, 1)]
+            # A valid empty XML still belongs in this attempt's complete inventory.
+            files[second] = b"<RESULTS/>"
+            calls.clear()
+        else:
+            assert located == [(first, 2), (first, 1)]
+            with pytest.raises(ValueError, match="originals or check"):
+                meeting_originals_for_upload(output, originals)
+    assert (originals / second).read_bytes() == _MEETINGS_H2
+
+
+def test_meeting_originals_reject_substitution_and_stale_attempt(meeting_run, monkeypatch):
+    output, originals = meeting_run
+    client, _ = _client()
+    path = build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+    for variable in ("GITHUB_RUN_ATTEMPT", "GITHUB_RUN_ID", "GITHUB_SHA"):
+        with monkeypatch.context() as changed:
+            changed.setenv(variable, "3")
+            with pytest.raises(ValueError, match="attempt"):
+                meeting_originals_for_upload(output, originals)
+    first, second = meeting_files(parse_report_list(_REPORT_LIST))
+    (originals / first).write_bytes((originals / second).read_bytes())
+    with pytest.raises(ValueError, match=first):
+        meeting_originals_for_upload(output, originals)
+    (originals / first).unlink()
+    with pytest.raises(ValueError, match="originals"):
+        meeting_originals_for_upload(output, originals)
+    (originals / first).write_bytes(_MEETINGS_H1)
+    (originals / "extra").touch()
+    with pytest.raises(ValueError, match="originals"):
+        meeting_originals_for_upload(output, originals)
+    (originals / "extra").unlink()
+    path.write_bytes(b"different output")
+    with pytest.raises(ValueError, match="attempt and output"):
+        meeting_originals_for_upload(output, originals)
+    with pytest.raises(FileExistsError, match="fresh"):
+        build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+
+
+def test_no_meeting_bundle_for_fallback_missing_xml_or_reviews(meeting_run):
+    output, originals = meeting_run
+    files = dict(_FILES)
+    del files[oira.AGENCY_LIST_FILE]
+    client, _ = _client(files)
+    reader = OiraMeetingsReader(client=client)
+    path = build_oira_meetings(output, reader=reader)
+    assert not meeting_originals_for_upload(output, originals)
+    assert not originals.exists()
+    files[oira.AGENCY_LIST_FILE] = _AGENCIES
+    files[meeting_files(parse_report_list(_REPORT_LIST))[0]] = b""
+    with pytest.raises(OiraUnavailable, match="did not return XML"):
+        build_oira_meetings(output, reader=reader)
+    assert not path.with_suffix(".source-check.json").exists()
+    build_oira_reviews(output, reader=OiraReviewsReader(client=client))
+    assert list(output.parent.iterdir()) == [output]
+
+
+def test_meeting_stage_rejects_paths_outside_the_originals_directory(meeting_run):
+    output, originals = meeting_run
+    name = "../elsewhere.xml"
+    client, _ = _client({**_FILES, name: _MEETINGS_H1})
+    with pytest.raises(ValueError, match="filename"):
+        build_oira_meetings(output, reader=OiraMeetingsReader(client=client, files=[name]))
+    assert not originals.exists() and not (output.parent / "elsewhere.xml").exists()
+
+
+def test_private_capture_withholds_session_urls_without_rewriting_them(meeting_run):
+    output, originals = meeting_run
+    page = _REPORT_LIST + '<link href="style;JSESSIONID=placeholder">'
+    client, _ = _client(report=page)
+    build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+    assert not meeting_originals_for_upload(output, originals)
+    assert (originals / oira.REPORT_LIST_FILE).read_bytes() == page.encode()
+
+
+def test_rollup_only_releases_originals_after_opted_in_meetings_upload(meeting_run):
+    output, originals = meeting_run
+    client, _ = _client()
+    build_oira_meetings(output, reader=OiraMeetingsReader(client=client))
+    workflow = Path(__file__).parents[1] / ".github/workflows/_rollup.yml"
+    steps = yaml.safe_load(workflow.read_bytes())["jobs"]["rollup"]["steps"]
+    run = next(step for step in steps if step.get("id") == "rollup")
+    save = next(step for step in steps if step.get("with", {}).get("name", "").startswith("oira-meeting-originals-"))
+    assert "success()" in save["if"] and "steps.rollup.outputs.originals != ''" in save["if"]
+    assert save["with"]["path"] == "${{ steps.rollup.outputs.originals }}"
+    # Execute the real shell with a stub for the rollup's exit status. Use the
+    # actual verifier on the files above. No network or real upload.
+    script = """
+    uv() {
+        if [ "$2" = python ]; then "$PYTHON" -; else return "$UPLOAD_STATUS"; fi
+    }
+    """ + run["run"]
+    result = output.parent / "step-output"
+    for command, skip, enabled, status in [
+        ("meetings", "true", "true", 0),
+        ("reviews", "false", "true", 0),
+        ("meetings", "false", "", 0),
+        ("meetings", "false", "true", 1),
+        ("meetings", "false", "true", 0),
+    ]:
+        result.write_text("")
+        env = dict(
+            os.environ,
+            COMMAND=f"run-rollup-oira-{command}",
+            SKIP_UPLOAD=skip,
+            OIRA_MEETING_ORIGINALS_ENABLED=enabled,
+            RUNNER_TEMP=str(output.parent),
+            GITHUB_OUTPUT=str(result),
+            UPLOAD_STATUS=str(status),
+            R2_ACCESS_KEY_ID="fake",
+            PYTHON=sys.executable,
+        )
+        proc = subprocess.run(["bash", "-ec", script], cwd=output.parent, env=env)
+        assert proc.returncode == status
+        expected = command == "meetings" and skip == "false" and enabled == "true" and status == 0
+        assert result.read_text() == (f"originals={originals}\n" if expected else "")
