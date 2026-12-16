@@ -82,7 +82,9 @@ def build_fr_docket_links(output_dir: Path) -> Path:
         with TemporaryDirectory(dir=output_dir) as scratch:
             candidate = Path(scratch) / out_file.name
             batches = con.execute(query).fetch_record_batch(16_384)
-            with pq.ParquetWriter(candidate, batches.schema, compression="zstd") as writer:
+            with pq.ParquetWriter(
+                candidate, batches.schema, compression="zstd", compression_level=8, use_dictionary=False
+            ) as writer:
                 for batch in batches:
                     writer.write_batch(batch)
             candidate.replace(out_file)
