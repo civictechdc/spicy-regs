@@ -88,6 +88,13 @@ def test_program_for_rejects(refs):
         ("Air Plan Approval; ID, Updates to Incorporations by Reference", ["ID"]),
         ("Air Plan Approval; OR; Regional Haze Plan", ["OR"]),
         ("Approval of State Plans for Designated Facilities; City of Memphis, TN; Hospital Incinerators", ["TN"]),
+        # The list can be part of a sentence, as in E9-26325.
+        (
+            "Approval and Promulgation of Implementation Plans; Corrections to the Arizona and Nevada "
+            "State Implementation Plans",
+            ["AZ", "NV"],
+        ),
+        ("Approval of the District of Columbia, Maryland, and Virginia State Implementation Plans", ["DC", "MD", "VA"]),
         # No segment: first mention wins.
         ("Revisions to the California State Implementation Plan, South Coast AQMD", ["CA"]),
         ("Virginia Regulatory Program", ["VA"]),
@@ -424,6 +431,61 @@ def test_date_scope_depends_on_the_title_even_when_documents_share_a_url(tmp_pat
         assert [row["state_effective_date"] for row in rows] == ["1999-12-05", None]
 
 
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Approval of the Maryland and Virginia State Implementation Plans",
+        "Approval of the Maryland and the Commonwealth of Virginia State Implementation Plans",
+        "Approval of the Maryland and VA State Implementation Plans",
+        "Air Plan Approval; Maryland and Virginia State Implementation Plans",
+        "Air Plan Approval; MD and VA State Implementation Plans",
+    ],
+)
+def test_inline_plan_list_separates_dates_in_tables_and_prose(title):
+    body = (
+        "<table><tr><th>State citation</th><th>State effective date</th></tr>"
+        "<tr><td>9 VAC 5-10-20</td><td>04/11/2024</td></tr></table>"
+    )
+    rows = [_row("A", state) | {"title": title} for state in states_in_title(title)]
+    assert bspa.attach_citations(rows, {}, lambda _: body) == (1, 0)
+    assert {r["jurisdiction"]: r["state_effective_date"] for r in rows} == {"MD": None, "VA": "2024-04-11"}
+
+    prose = "<p>COMAR 26.11.27 became effective on July 6, 2021.</p>"
+    assert bspa.attach_citations(rows, {}, lambda _: prose) == (1, 0)
+    assert {r["jurisdiction"]: r["state_effective_date"] for r in rows} == {"MD": "2021-07-06", "VA": None}
+
+
+def test_other_jurisdictions_require_a_date_citation_but_area_and_company_names_do_not():
+    title = (
+        "State and Local Jurisdictions Where a Federal Operating Permits Program Became Effective "
+        "on December 1, 2001-Connecticut; Maryland"
+    )
+    rows = [
+        _row("02-2834", "MD") | {"title": title, "publication_date": "2002-02-06"},
+        _row("B", "VA") | {"title": "Air Plan Approval; Virginia; Source-Specific Permits in Metropolitan Washington"},
+        _row("C", "VA") | {"title": "Air Plan Approval; Virginia; Opacity Limit at Georgia-Pacific Corporation"},
+    ]
+    body = "<p>The revision became effective on July 31, 1996.</p>"
+    assert bspa.attach_citations(rows, {}, lambda _: body, pause_s=0) == (3, 0)
+    assert [r["state_effective_date"] for r in rows] == [None, "1996-07-31", "1996-07-31"]
+
+
+def test_foreign_citations_cannot_supply_dates_even_if_the_title_selects_one_state():
+    table = (
+        "<table><tr><th>State citation</th><th>State effective date</th></tr>"
+        "<tr><td>9 VAC 5-10-20</td><td>04/11/2024</td></tr></table>"
+    )
+    prose = (
+        "<p>9 VAC 5-10-20 became effective on April 11, 2024.</p>"
+        "<p>COMAR 26.11.27 became effective on July 6, 2021.</p>"
+    )
+    assert extract_citations("MD", table) == ([], None)
+    assert extract_citations("MD", prose) == (["COMAR 26.11.27"], "2021-07-06")
+    assert extract_citations("VA", prose.replace("2021", "2025")) == (["9VAC5-10-20"], "2024-04-11")
+    assert extract_citations("MD", table + prose) == (["COMAR 26.11.27"], "2021-07-06")
+    assert extract_citations("MD", table.replace("9 VAC 5-10-20", "R307-101-3")) == ([], None)
+
+
 def test_federal_prose_and_unattributed_utah_dates():
     federal = "<p>The prior federal rule became effective on July 5, 2022.</p>"
     approval = "<p>A program revision application was approved by EPA and became effective on November 10, 2025.</p>"
@@ -623,6 +685,37 @@ def test_prior_utah_date_is_withheld_then_rechecked_even_when_bytes_match(tmp_pa
     assert json.loads(row["body_evidence_json"]) == draft | {"date_used": False}
     assert bspa.attach_citations([row], _prior(tmp_path, [row]), lambda _: body) == (1, 0)
     assert row["state_effective_date"] is json.loads(row["body_evidence_json"])["state_effective_date"] is None
+
+
+@pytest.mark.parametrize(
+    "title, version",
+    [
+        ("Approval of the Maryland and Virginia State Implementation Plans", 1),
+        ("Approval of the Maryland and Virginia State Implementation Plans", 2),
+        ("Approval of the Maryland State Implementation Plan and the Virginia State Implementation Plan", 2),
+    ],
+)
+def test_inline_plan_list_withholds_old_date_until_recheck(tmp_path, title, version):
+    row = _row("A", "MD") | {"title": title}
+    body = "<p>9 VAC 5-10-20 became effective on April 11, 2024.</p>"
+    bspa.attach_citations([row], {}, lambda _: body)
+    old = json.loads(row["body_evidence_json"]) | {"parser_version": version, "state_effective_date": "2024-04-11"}
+    row["body_evidence_json"] = json.dumps(old)
+    assert bspa.attach_citations([row], _prior(tmp_path, [row]), _unavailable, max_fetches=0) == (0, 0)
+    assert row["body_status"] == "deferred" and row["state_effective_date"] is None
+    assert json.loads(row["body_evidence_json"]) == old | {"date_used": False}
+    assert bspa.attach_citations([row], _prior(tmp_path, [row]), lambda _: body) == (1, 0)
+    assert row["state_effective_date"] is json.loads(row["body_evidence_json"])["state_effective_date"] is None
+
+
+def test_prior_check_that_already_required_a_citation_keeps_its_date(tmp_path):
+    row = _row("A", "MD") | {"title": "Air Plan Approval; Maryland and Virginia"}
+    bspa.attach_citations([row], {}, lambda _: "<p>COMAR 26.11.27 became effective on July 6, 2021.</p>")
+    old = json.loads(row["body_evidence_json"]) | {"parser_version": 2}
+    row["body_evidence_json"] = json.dumps(old)
+    assert bspa.attach_citations([row], _prior(tmp_path, [row]), _unavailable) == (0, 1)
+    assert row["state_effective_date"] == "2021-07-06"
+    assert json.loads(row["body_evidence_json"]) == old
 
 
 def test_parser_change_rechecks_only_affected_state_preserving_old_success(tmp_path, monkeypatch):

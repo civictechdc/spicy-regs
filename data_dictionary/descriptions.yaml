@@ -384,7 +384,7 @@ tables:
       Federal Register rules and proposals concerning state programs, including
       EPA state implementation plans (SIPs), hazardous waste programs and
       workplace safety plans. Each row identifies a document number, publication
-      date and jurisdiction. A document naming several states has a row for each.
+      date and jurisdiction. The script creates one row for each state it identifies in the title.
       `build_state_program_approvals` selects federal actions by Code of Federal
       Regulations (CFR) part and reads the state from the title. A citation alone
       does not establish approval. Check `document_type` for proposals and
@@ -411,11 +411,16 @@ tables:
       state_effective_date: >-
         Date the Maryland or Virginia rule took effect (YYYY-MM-DD). Utah has citation support only.
         Use the latest state effective date in the table on or before publication.
-        A single-state notice can supply a date even when no citation matches.
+        The script can accept an uncited date when it finds only one state in the title.
+        It rejects a date if it recognizes a citation to another state in the first cell
+        of the row or immediately before “became effective”. It recognizes Maryland,
+        Virginia and Utah citations in the body.
         If no eligible table date exists, Clean Air Act programs (`sip`, `state_plan_111d`, `title_v`, `ocs_air`)
         can use a “became effective” statement that does not describe a federal action.
-        If the title names several states, a matching state citation must appear in the first cell of the same
-        table row or immediately before “became effective”. Older checks applied a date to the whole notice.
+        When the script detects several states in the title, it requires a matching state citation
+        in the first cell of the same table row or immediately before “became effective”.
+        This check applies even if the script can create a row for only one of those states.
+        Older checks applied a date to the whole notice.
         The public column omits that date unless a new check ties it to this state.
         NULL means there is no supported date.
       html_url: "federalregister.gov page for the document."

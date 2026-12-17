@@ -16,6 +16,7 @@ import re
 from datetime import date, datetime
 from html import unescape
 from html.parser import HTMLParser
+from itertools import pairwise
 
 # -- CFR allow-list -----------------------------------------------------------
 
@@ -174,6 +175,8 @@ _MENTION = re.compile(
 
 
 _WASHINGTON_DC = re.compile(r"\bWashington,?\s*D\.\s?C\.|\bWashington,?\s*DC\b")
+_PLAN_SUBJECT = re.compile(r"\s+(?:(?:State|Air\s+Quality)\s+)?Implementation\s+Plans\b", re.IGNORECASE)
+_STATE_SEPARATOR = re.compile(r",|\band\b|&")
 
 
 def _leads_with_state(segment: str) -> bool:
@@ -191,30 +194,16 @@ def _piece_code(piece: str) -> str | None:
     return _BY_LOWER[m.group(1).lower()] if m else None
 
 
-def states_in_title(title: str | None) -> list[str]:
-    """USPS codes of the state(s) a state-program document's title concerns.
+def _segment_states(title: str) -> list[str]:
+    """FR often lists states between semicolons, as in "Air Plan Approval; FL; GA; KY: ...".
 
-    1. **Segments.** FR titles separate the state from the subject with
-       semicolons or colons: ``Air Plan Approval; Virginia; ...``,
-       ``...; District of Columbia, Maryland, and Virginia; ...``,
-       ``Air Plan Approval; FL; GA; KY: ...``. A segment counts only when every
-       comma/``and``-separated piece of it is a state, so area names such as
-       ``Cincinnati, Ohio-Kentucky-Indiana Area`` don't add states. A leading
-       state piece also counts (``Air Plan Approval; ID, Updates to ...``), as
-       does a trailing USPS code (``City of Memphis, TN``).
-    2. **First mention.** Otherwise, the first state name in the title
-       (``Revisions to the California State Implementation Plan, ...``,
-       ``Kentucky Regulatory Program``). Only the first: later mentions are
-       usually area or company names.
-
-    Returns ``[]`` for national rules that name no state.
+    Accept complete lists, leading states ("ID, Updates to ...") and trailing USPS
+    codes ("City of Memphis, TN"). Area names such as "Cincinnati, Ohio-Kentucky-Indiana
+    Area" don't add states.
     """
-    if not title:
-        return []
-    title = _WASHINGTON_DC.sub("District of Columbia", title)
     found: list[str] = []
     for i, segment in enumerate(re.split(r"[;:]", title)):
-        pieces = [p for p in re.split(r",|\band\b|&", segment) if p.strip()]
+        pieces = [p for p in _STATE_SEPARATOR.split(segment) if p.strip()]
         codes = [_piece_code(p) for p in pieces]
         if pieces and all(codes):
             found.extend(c for c in codes if c)
@@ -223,11 +212,55 @@ def states_in_title(title: str | None) -> list[str]:
         elif len(pieces) > 1 and pieces[-1].strip() in _CODES:
             # A sub-state jurisdiction tagged with its state: "City of Memphis, TN".
             found.append(pieces[-1].strip())
-    if not found:
-        m = _MENTION.search(title)
-        if m:
-            found.append(_BY_LOWER[m.group(1).lower()])
     return list(dict.fromkeys(found))
+
+
+def _title_scope(title: str | None) -> tuple[list[str], int]:
+    """Return the states and the first parser version that checked each date against a citation.
+
+    Single-state notices (version 0) may supply a date without a citation.
+    Version 2 checked explicit state segments and version 3 also catches lists in sentences.
+    """
+    if not title:
+        return [], 0
+    title = _WASHINGTON_DC.sub("District of Columbia", title)
+    states = _segment_states(title)
+    if len(states) > 1:
+        return states, 2
+
+    mentions = list(_MENTION.finditer(title))
+    if not states:
+        if not mentions:
+            return [], 0
+        states = [STATE_CODES[mentions[0][1]]]
+
+    # "Corrections to the Arizona and Nevada State Implementation Plans" (E9-26325).
+    # Start with the selected state, which may be a postal code ("MD and VA").
+    first = next((m for m in mentions if STATE_CODES[m[1]] == states[0]), None)
+    first = first or re.search(rf"\b{states[0]}\b", title)
+    if first and (plans := _PLAN_SUBJECT.search(title, first.end())):
+        names = title[first.start() : plans.start()]
+        codes = [_piece_code(p) for p in _STATE_SEPARATOR.split(names) if p.strip()]
+        if all(codes) and len(set(codes)) > 1:
+            return list(dict.fromkeys(c for c in codes if c)), 3
+
+    # A list inside a sentence may lack a clear plan name. Even then it is
+    # unsafe to give one state's date to another ("...-Connecticut; Maryland").
+    for left, right in pairwise(mentions):
+        between = title[left.end() : right.start()].strip()
+        if left[1] != right[1] and (between in {",", ";", ":", "&"} or re.search(r"\band\b", between, re.I)):
+            return states, 3
+    return states, 0
+
+
+def states_in_title(title: str | None) -> list[str]:
+    """Return the state codes selected by a title, or an empty list for national rules."""
+    return _title_scope(title)[0]
+
+
+def date_reference_version(title: str) -> int:
+    """Earliest body parser that could assign a date to this state, or zero for a single state."""
+    return _title_scope(title)[1]
 
 
 # -- Phase 2: state citations from the document body -------------------------
@@ -342,12 +375,12 @@ def _ut(text: str, tables: list[list[list[str]]]) -> list[str]:
 
 
 # Version 1 assigned document-wide dates. Version 2 requires state-specific
-# evidence on shared notices and limits Utah to citations.
-_CITATION_PARSERS = {"VA": (2, _va), "MD": (2, _md), "UT": (2, _ut)}
+# evidence on segmented lists and limits Utah to citations. Version 3 also
+# recognizes lists embedded in sentences when assigning dates.
+_CITATION_PARSERS = {"VA": (3, _va), "MD": (3, _md), "UT": (2, _ut)}
 PARSER_VERSIONS = {state: version for state, (version, _) in _CITATION_PARSERS.items()}
 
-#: States whose title and body citations are parsed. Rows for other states keep
-#: ``state_citations_json`` NULL.
+#: States with body parsers. All states get a title check.
 CITATION_STATES: frozenset[str] = frozenset(_CITATION_PARSERS)
 
 #: Programs whose prose "became effective on <date>" refers to the state rule.
@@ -384,8 +417,7 @@ _PROSE_EFFECTIVE = re.compile(
 )
 
 
-# Only these states have date rules. Utah's parser supports citations alone.
-_DATE_REFERENCE = {"MD": _MD_PROSE, "VA": _VA_PROSE}
+_STATE_REFERENCE = {"MD": _MD_PROSE, "VA": _VA_PROSE, "UT": _UT_SECTION}
 _FEDERAL = re.compile(r"\b(?:federal|EPA|Environmental Protection Agency)\b", re.IGNORECASE)
 
 
@@ -404,11 +436,22 @@ def _effective_date(
     cell or immediately before “became effective”. A group heading alone
     cannot tie a date to a particular state.
     """
-    reference = _DATE_REFERENCE.get(state)
-    if reference is None:
+    if state not in {"MD", "VA"}:  # Utah supports citations only.
         return None
 
     dates: list[date] = []
+
+    def applies_to_state(subject: str, *, cell: bool) -> bool:
+        # A single-state title allows an uncited date, never one attributed
+        # to another state. For shared tables require a complete citation.
+        if shared and cell:
+            return _STATE_REFERENCE[state].fullmatch(subject) is not None
+        owners = {
+            owner
+            for owner, pattern in _STATE_REFERENCE.items()
+            if any(cell or m.end() == len(subject) for m in pattern.finditer(subject))
+        }
+        return owners == {state} or (not shared and not owners)
 
     def add_date(value: str) -> None:
         day = _parse_date(value)
@@ -421,17 +464,14 @@ def _effective_date(
             if col is None:
                 col = next((i for i, cell in enumerate(row) if _EFFECTIVE_HEADER.search(cell)), None)
                 continue
-            if col < len(row) and (not shared or reference.fullmatch(row[0])):
+            if col < len(row) and applies_to_state(row[0], cell=True):
                 add_date(row[col])
     if not dates and prose:
         for sentence in re.split(r"[|;]|[.!?]\s+", text):
             for match in _PROSE_EFFECTIVE.finditer(sentence):
                 subject = sentence[: match.start()].rstrip()
-                if _FEDERAL.search(subject):
-                    continue
-                if shared and not any(c.end() == len(subject) for c in reference.finditer(subject)):
-                    continue
-                add_date(match.group(1))
+                if not _FEDERAL.search(subject) and applies_to_state(subject, cell=False):
+                    add_date(match.group(1))
     return max(dates).isoformat() if dates else None
 
 

@@ -36,6 +36,7 @@ from spicy_regs.transforms.state_programs import (
     PARSER_VERSIONS,
     PROSE_DATE_PROGRAMS,
     EmptyBody,
+    date_reference_version,
     extract_citations,
     program_for,
     states_in_title,
@@ -218,12 +219,12 @@ def _prepare(row: dict, previous: Prior, now: str) -> None:
             and body["program"] == row.get("program")
         )
         row["_body"] = body | {"used": used}
-        # Keep legacy citations while withholding dates the old parser could
-        # not tie to this state. A later upgrade retains qualified v2 dates.
+        # Keep earlier citations but withhold dates until a parser that
+        # recognizes this kind of shared title has checked the body.
         if (
             used
             and body["state_effective_date"]
-            and (state == "UT" or ((body["parser_version"] or 0) < 2 and len(states_in_title(title)) > 1))
+            and (state == "UT" or (body["parser_version"] or 0) < date_reference_version(title))
         ):
             row["_body"]["date_used"] = False
         can_wait = used and body["sha256"] and body["parser_version"] == row["citation_parser_version"]
@@ -250,8 +251,7 @@ def _check_body(row: dict, html: str, digest: str, now: str) -> None:
         html,
         prose_dates=program in PROSE_DATE_PROGRAMS,
         publication_date=row["publication_date"],
-        # Use the title that selected the jurisdictions, including unsupported ones.
-        shared=len(states_in_title(row.get("title"))) > 1,
+        shared=bool(date_reference_version(row.get("title") or "")),
     )
     row["_body"] = {
         "url": row["_body_html_url"],
