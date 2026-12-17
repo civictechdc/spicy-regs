@@ -381,19 +381,17 @@ tables:
       modify_date: "Processing/modification date carried from the prior published table; null for rows freshly ingested via the REST API (which does not expose it)."
   state_program_approvals:
     summary: >-
-      Federal Register rules and proposed rules in which a federal agency
-      approves, authorizes or incorporates a state's own rules or program —
-      mostly EPA state implementation plan (SIP) actions, plus RCRA and UST
-      authorizations, SMCRA state programs and OSHA state plans. One row per
-      (document, state); a document naming several states has a row for each.
-      Selected from `federal_register` by an allow-list of state-program CFR
-      parts, with the state read from the title. Covers only programs where a
-      federal agency acts on state rules: it says nothing about state rules
-      that never go to a federal agency. Sorted by `jurisdiction`, so
-      `WHERE jurisdiction = ?` prunes row groups. Built by
-      `build_state_program_approvals`.
+      Federal Register rules and proposals concerning state programs, including
+      EPA state implementation plans (SIPs), hazardous waste programs and
+      workplace safety plans. Each row identifies a document number, publication
+      date and jurisdiction. The script creates one row for each state it identifies in the title.
+      `build_state_program_approvals` selects federal actions by Code of Federal
+      Regulations (CFR) part and reads the state from the title. A citation alone
+      does not establish approval. Check `document_type` for proposals and
+      `body_status` for the latest check. Rows are sorted by `jurisdiction`
+      so a state filter can skip unrelated row groups.
     columns:
-      document_number: "Federal Register document number (joins `federal_register.document_number`)."
+      document_number: "Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`."
       publication_date: "Date the document published in the Federal Register (YYYY-MM-DD)."
       document_type: "`Rule` or `Proposed Rule`."
       title: "FR document title."
@@ -402,9 +400,52 @@ tables:
       cfr_title: "CFR title of the allow-listed reference that selected the document."
       cfr_part: "CFR part of the allow-listed reference that selected the document."
       docket_ids_json: "JSON array of docket IDs from the FR document (e.g. `EPA-R03-OAR-2025-0225`). Unnest it to join `dockets.docket_id` and reach the regulations.gov comments."
-      state_citations_json: "JSON array of state code sections the document cites, parsed from its full text, e.g. `[\"9VAC5-10-20\"]` or `[\"COMAR 26.11.08.10\"]`. Parsed for Virginia and Maryland only so far. NULL when the body was not parsed (other states; a fetch that failed; or an older document not yet reached, since each run parses at most 200 new bodies, newest first); `[]` when parsed and nothing was found."
-      state_effective_date: "State effective date of the approved rule (YYYY-MM-DD): the latest date in the document's state-effective-date table column, or, when there is no such table (e.g. proposed rules), the date in a \"became effective on\" sentence, for Clean Air Act programs only (`sip`, `state_plan_111d`, `title_v`, `ocs_air`). Dates after `publication_date` are dropped, since they come from text about the federal action. Parsed for Virginia and Maryland only; NULL otherwise or when not found."
+      state_citations_json: >-
+        Sorted, unique state citations from the current title and the last applicable body result.
+        Titles can supply explicitly named codes for any jurisdiction. For example, `Ohio Administrative Code Rule 3742-21-17` remains as printed.
+        Single-state titles also support selected short forms for MA, MO, MT, NH and OH.
+        Body checks cover Virginia Administrative Code sections, Maryland COMAR citations and Utah air quality sections such as `R307-101-3`.
+        A title match can stand alone. NULL means no title match and no applicable body result.
+        `[]` means a body check found no citations and the title added none.
+        See `body_evidence_json` for prior results during retries and parser upgrades.
+      state_effective_date: >-
+        Date the Maryland or Virginia rule took effect (YYYY-MM-DD). Utah has citation support only.
+        Use the latest state effective date in the table on or before publication.
+        The script can accept an uncited date when it finds only one state in the title.
+        It rejects a date if it recognizes a citation to another state in the first cell
+        of the row or immediately before “became effective”. It recognizes Maryland,
+        Virginia and Utah citations in the body.
+        If no eligible table date exists, Clean Air Act programs (`sip`, `state_plan_111d`, `title_v`, `ocs_air`)
+        can use a “became effective” statement that does not describe a federal action.
+        When the script detects several states in the title, it requires a matching state citation
+        in the first cell of the same table row or immediately before “became effective”.
+        This check applies even if the script can create a row for only one of those states.
+        Older checks applied a date to the whole notice.
+        The public column omits that date unless a new check ties it to this state.
+        NULL means there is no supported date.
       html_url: "federalregister.gov page for the document."
+      citation_parser_version: "Current version of the body parser. NULL for title-only jurisdictions. The last body check may use an earlier version."
+      title_sha256: "SHA-256 digest of the exact UTF-8 title checked this run."
+      title_citations_json: "JSON array of citations found in the title alone. `[]` means no supported pattern matched."
+      body_status: >-
+        This run's body check. `checked` means the builder read the body and checked its contents.
+        `prior` means the next check is pending. `unsupported` means no body parser. The title was still checked.
+        `missing_locator` means no body URL. `deferred` means the check is due but waiting for capacity.
+        `failed` means the attempt failed. Only `checked` confirms the body this run.
+      body_evidence_json: >-
+        Last successful body result, or NULL if none. The object records `url`, `sha256` of the decoded HTML
+        encoded as UTF-8, `checked_at` (UTC), `parser_version`, `title_sha256`, `program`, `citations`
+        and `state_effective_date`. When `used` is false the public values exclude this earlier result
+        because the inputs changed or the URL is missing. When `date_used` is false, the earlier date
+        lacks support for this state. This applies to older multi-state notices and earlier Utah dates.
+        Until the next successful check, the date stays in this object, and `state_effective_date` stays NULL.
+        Other evidence, including a checked empty citation list, can still apply.
+        Older results lack a body URL, body digest and check time.
+        They remain available while waiting for a new check if the title and program match and a body URL is present.
+      body_due_at: >-
+        Earliest UTC time for the next body check, or NULL if unsupported or missing a URL.
+        Successful checks are due again after 30 days. Input and parser changes trigger earlier checks.
+        Each run fetches at most 200 bodies, oldest due first and newest publication first on ties.
 
   state_actions:
     summary: >-
