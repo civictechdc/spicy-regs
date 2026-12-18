@@ -157,6 +157,23 @@ def candidate_editions(today: date | None = None, *, count: int = MAX_LOOKBACK_E
     return out
 
 
+def editions_since(oldest: str, *, today: date | None = None) -> list[str]:
+    """Return every candidate edition from ``oldest`` to this year's Fall, oldest-first.
+
+    The candidate list for a historical backfill (#172): ``oldest`` is a
+    ``YYYYMM`` edition like ``"201604"``, and the result is every Spring/Fall
+    edition from there through the current year. Like :func:`candidate_editions`
+    this only *enumerates* — which of these reginfo.gov actually publishes is a
+    live question answered by :func:`probe_edition`, so the caller probes each
+    before fetching (no HTML-index scraping, matching this module's stance).
+    """
+    if len(oldest) != 6 or not oldest.isdigit() or oldest[4:] not in EDITION_MONTHS:
+        raise ValueError(f"oldest must be YYYYMM with month in {EDITION_MONTHS}, got {oldest!r}")
+    this_year = (today or date.today()).year
+    out = [f"{y}{month}" for y in range(int(oldest[:4]), this_year + 1) for month in sorted(EDITION_MONTHS)]
+    return [edition for edition in out if edition >= oldest]
+
+
 def probe_edition(client: httpx.Client, edition: str) -> bool:
     """Return whether ``edition``'s XML export is published, reading only its first bytes.
 
