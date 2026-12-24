@@ -356,7 +356,8 @@ def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
     sort_cols = [c for c in ("agency_code", "modify_date") if c in record_type.schema]
     if record_type.dedup_key in record_type.schema and record_type.dedup_key not in sort_cols:
         sort_cols.append(record_type.dedup_key)
-    order_by = f"ORDER BY {', '.join(f'"{c}"' for c in sort_cols)}" if sort_cols else ""
+    quoted_sort_cols = ", ".join(f'"{c}"' for c in sort_cols)
+    order_by = f"ORDER BY {quoted_sort_cols}" if sort_cols else ""
 
     write_query(con.sql(f"SELECT * FROM {_qualified(record_type)} {order_by}"), out_file, row_group_size=100_000)
     return out_file
