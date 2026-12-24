@@ -177,6 +177,24 @@ def _qualified(record_type: RecordType) -> str:
     return f'{_schema_ref()}."{record_type.name}"'
 
 
+def _refuse_if_swap_pending(con, record_type: RecordType) -> None:
+    """Stop a merge or export while a :func:`dedupe_table` swap is unfinished.
+
+    The swap drops the live table before refilling it from the deduped sibling.
+    Writing in between would recreate the table empty, and an export would then
+    overwrite the public snapshot with only the newest rows.
+    """
+    marker = f'{_schema_ref()}."{record_type.name}_dedup_swap"'
+    try:
+        con.execute(f"SELECT 1 FROM {marker} LIMIT 1")
+    except Exception:
+        return
+    raise RuntimeError(
+        f"an interrupted rebuild of {record_type.name} is pending ({marker} exists); "
+        f"re-run the dedupe workflow for this table before merging or exporting it"
+    )
+
+
 def _ensure_table(con, record_type: RecordType) -> None:
     """Create the namespace + table (all columns VARCHAR) if they don't exist.
 
@@ -679,6 +697,7 @@ def merge_comments(staging_dir: Path, output_dir: Path, record_type: RecordType)
         return None
 
     def work(con) -> Path:
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         logger.info(
             "iceberg: MERGE {} staging file(s) into {}",
@@ -752,6 +771,7 @@ def export_public_comments(output_dir: Path, record_type: RecordType) -> dict[st
     con = _connect()
     try:
         _tune_for_export(con)
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         total = con.execute(f"SELECT count(*) FROM {_qualified(record_type)}").fetchone()[0]
         logger.info("iceberg: exporting {:,} catalog rows to the public comments mirror", total)
@@ -787,7 +807,7 @@ def audit_duplicates(con, record_type: RecordType) -> list[tuple[str, int, int]]
     return [(r[0], r[1], r[2]) for r in rows]
 
 
-def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
+def dedupe_table(con, record_type: RecordType, *, whole_table: bool = False) -> tuple[int, int]:
     """Collapse the catalog table to one row per ``dedup_key`` (latest modify_date).
 
     Builds a fresh deduped sibling table one agency at a time, then replaces the
@@ -821,6 +841,20 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
     healthy one: on 2026-09-13 a re-run rebuilt from a live table holding 103 of
     179 agencies and dropped the sibling that still held all of them (#197).
 
+    The rebuild is also how a table is compacted: every daily merge commits a new
+    data file plus delete files, and DuckDB's Iceberg engine has no
+    ``rewrite_data_files``/``expire_snapshots``, so without a rebuild every scan
+    keeps paying for every merge since the table was created.
+
+    ``whole_table=True`` is for a table small enough to hold in local memory (the
+    ~280k-row ``dockets``). It reads the live table once into a local temp table
+    and writes the sibling and the rebuilt live table as **one** commit each,
+    instead of one per agency. The per-agency path below exists because
+    ``comments`` (tens of millions of rows) OOMs the runner in a single statement;
+    for a small, heavily fragmented table it is the wrong trade, since each of
+    ~180 per-agency reads would re-scan every accumulated file and the result
+    would still be ~180 small files.
+
     Returns ``(rows_before, rows_after)``; ``rows_after`` equals the number of
     distinct keys when the rebuild succeeds.
     """
@@ -845,43 +879,48 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
     def _where(agency) -> str:
         return "agency_code IS NULL" if agency is None else f"agency_code = '{_sql_str(agency)}'"
 
-    def _copy_agency(agency, expected_rows: int) -> None:
-        # One agency's INSERT from the sibling, retried on a transient catalog
-        # error (the 2026-09-06 swap died on a single 502). Each INSERT is one
-        # Iceberg commit, so after a failure the agency holds either none of its
-        # rows or all of them; re-check before retrying so a commit that landed
-        # despite the error isn't inserted twice.
+    def _copy(where: str, expected_rows: int, label: str) -> None:
+        # One INSERT from the sibling (an agency's rows, or the whole table),
+        # retried on a transient catalog error (the 2026-09-06 swap died on a
+        # single 502). Each INSERT is one Iceberg commit, so after a failure the
+        # slice holds either none of its rows or all of them; re-check before
+        # retrying so a commit that landed despite the error isn't inserted twice.
         attempts = int(getenv("DEDUP_SWAP_RETRIES", "3"))
         for attempt in range(1, attempts + 1):
             try:
-                con.execute(
-                    f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {dedup_tbl} WHERE {_where(agency)};"
-                )
+                con.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {dedup_tbl} WHERE {where};")
                 return
             except Exception as e:
-                have = con.execute(f"SELECT count(*) FROM {tbl} WHERE {_where(agency)}").fetchone()[0]
+                have = con.execute(f"SELECT count(*) FROM {tbl} WHERE {where}").fetchone()[0]
                 if have == expected_rows:
                     return
                 if have != 0 or attempt == attempts:
                     raise
-                logger.warning("iceberg: swap INSERT for {} failed ({}); retry {}/{}", agency, e, attempt, attempts - 1)
+                logger.warning("iceberg: swap INSERT for {} failed ({}); retry {}/{}", label, e, attempt, attempts - 1)
                 time.sleep(2**attempt)
 
     def _replace_live_from_sibling() -> int:
         # Swap without RENAME: rebuild the live table from the deduped sibling
-        # using DROP/CREATE/INSERT (per-agency, so no whole-table statement). The
+        # using DROP/CREATE/INSERT (per agency, or in one INSERT for a
+        # ``whole_table`` rebuild). The
         # sibling still holds every row throughout, so this is safe to re-run if
         # interrupted; the marker and then the sibling are dropped only once the
         # rebuilt row count matches.
         expected = con.execute(f"SELECT count(*) FROM {dedup_tbl}").fetchone()[0]
-        per_agency = con.execute(f"SELECT agency_code, count(*) FROM {dedup_tbl} GROUP BY agency_code").fetchall()
+        per_agency = (
+            []
+            if whole_table
+            else con.execute(f"SELECT agency_code, count(*) FROM {dedup_tbl} GROUP BY agency_code").fetchall()
+        )
         if not _exists(marker_tbl):
             con.execute(f"CREATE TABLE IF NOT EXISTS {marker_tbl} (expected_rows BIGINT);")
             con.execute(f"INSERT INTO {marker_tbl} VALUES ({int(expected)});")
         con.execute(f"DROP TABLE IF EXISTS {tbl};")
         con.execute(f"CREATE TABLE {tbl} ({col_defs});")
+        if whole_table:
+            _copy("TRUE", expected, "the whole table")
         for agency, n in per_agency:
-            _copy_agency(agency, n)
+            _copy(_where(agency), n, str(agency))
         rebuilt = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
         if rebuilt != expected:
             raise RuntimeError(
@@ -921,6 +960,31 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
                 f"partly-refilled interrupted swap. Refusing to discard the sibling — restore "
                 f"the live table from it before re-running."
             )
+
+    if whole_table:
+        # One read of the (possibly very fragmented) live table into local memory,
+        # then one commit for the sibling. Everything after reads the sibling.
+        local = f"_compact_{name}"
+        con.execute(f"CREATE OR REPLACE TEMP TABLE {local} AS SELECT {col_list} FROM {tbl};")
+        before = con.execute(f"SELECT count(*) FROM {local}").fetchone()[0]
+        con.execute(f"DROP TABLE IF EXISTS {dedup_tbl};")
+        con.execute(f"CREATE TABLE {dedup_tbl} ({col_defs});")
+        con.execute(
+            f"""
+            INSERT INTO {dedup_tbl} ({col_list})
+            SELECT {col_list}
+            FROM {local}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY "{key}"
+                ORDER BY modify_date DESC NULLS LAST
+            ) = 1;
+            """
+        )
+        con.execute(f"DROP TABLE IF EXISTS {local};")
+        after = con.execute(f"SELECT count(*) FROM {dedup_tbl}").fetchone()[0]
+        logger.info("iceberg: swapping rebuilt {} into place in one commit ({:,} -> {:,} rows)", name, before, after)
+        _replace_live_from_sibling()
+        return before, after
 
     before = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
 
@@ -979,6 +1043,7 @@ def merge_and_export(staging_dir: Path, output_dir: Path, record_type: RecordTyp
         return None
 
     def work(con) -> Path:
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         logger.info(
             "iceberg: MERGE {} staging file(s) into {}",
