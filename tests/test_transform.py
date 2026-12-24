@@ -527,13 +527,23 @@ class TestPartitionComments:
         assert len(fda) == 1  # C-003
 
     def test_partitions_are_sorted(self, tmp_output, sample_comments):
-        write_parquet_from_dicts(tmp_output / "comments.parquet", sample_comments, COMMENT_SCHEMA)
+        # Include out-of-order rows with tied (docket_id, posted_date) to verify the full tie-break order.
+        base = sample_comments[0]
+        rows = [
+            {**base, "comment_id": "C-009", "docket_id": "EPA-2024-0002", "posted_date": "2024-07-01"},
+            {**base, "comment_id": "C-005", "docket_id": "EPA-2024-0001", "posted_date": "2024-06-20"},
+            {**base, "comment_id": "C-002", "docket_id": "EPA-2024-0001", "posted_date": "2024-06-21"},
+            {**base, "comment_id": "C-001", "docket_id": "EPA-2024-0001", "posted_date": "2024-06-20"},
+        ]
+        write_parquet_from_dicts(tmp_output / "comments.parquet", rows, COMMENT_SCHEMA)
         partition_dir = partition_comments(tmp_output)
 
         epa = pl.read_parquet(partition_dir / "agency_code=EPA" / "part-0.parquet")
-        docket_ids = epa["docket_id"].to_list()
-        # EPA-2024-0001 comments should come before EPA-2024-0002
-        assert docket_ids == sorted(docket_ids)
+        order_keys = list(
+            zip(epa["docket_id"].to_list(), epa["posted_date"].to_list(), epa["comment_id"].to_list(), strict=True)
+        )
+        assert order_keys == sorted(order_keys)
+        assert epa["comment_id"].to_list() == ["C-001", "C-005", "C-002", "C-009"]
 
     def test_preserves_all_rows(self, tmp_output, sample_comments):
         write_parquet_from_dicts(tmp_output / "comments.parquet", sample_comments, COMMENT_SCHEMA)
@@ -559,6 +569,13 @@ class TestPartitionComments:
         pf = pq.ParquetFile(partition_dir / "agency_code=EPA" / "part-0.parquet")
         col_names = [f.name for f in pf.schema_arrow]
         assert "agency_code" not in col_names
+        rg = pf.metadata.row_group(0)
+        cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+        assert all(c.has_offset_index for c in cols.values())
+        assert cols["docket_id"].has_column_index
+        assert cols["comment_id"].has_column_index
+        assert not cols["comment"].is_stats_set
+        assert not cols["text_content"].is_stats_set
 
 
 class TestBuildFeedSummary:
@@ -874,6 +891,13 @@ class TestDocumentAttachmentColumns:
                 "size": 239826,
             }
         ]
+        rg = pq.read_metadata(output / "documents.parquet").row_group(0)
+        cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+        assert all(c.has_offset_index for c in cols.values())
+        assert cols["document_id"].has_column_index
+        assert cols["docket_id"].has_column_index
+        assert not cols["text_content"].is_stats_set
+        assert not cols["attachments_json"].is_stats_set
 
     def test_merge_unions_new_attachment_columns_into_existing_output(self, tmp_path):
         # Schema evolution: an existing documents.parquet written before these

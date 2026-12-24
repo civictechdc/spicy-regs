@@ -5,6 +5,8 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from loguru import logger
 
+from spicy_regs.parquet_layout import write_query
+
 
 def merge_staging_files(
     staging_dir: Path,
@@ -114,16 +116,13 @@ def merge_staging_files(
         sort_clause = 'ORDER BY "docket_id"' if "docket_id" in target_columns and "docket_id" in present_columns else ""
 
         query = f"""
-        COPY (
-            SELECT {col_select}
-            FROM read_parquet([{files_sql}], union_by_name=true)
-            QUALIFY ROW_NUMBER() OVER (
-                PARTITION BY "{key_col}"
-                ORDER BY modify_date DESC NULLS LAST
-            ) = 1
-            {sort_clause}
-        ) TO '{str(temp_output).replace(chr(39), chr(39) * 2)}'
-        (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+        SELECT {col_select}
+        FROM read_parquet([{files_sql}], union_by_name=true)
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY "{key_col}"
+            ORDER BY modify_date DESC NULLS LAST
+        ) = 1
+        {sort_clause}
         """
 
         spill_dir = output_dir / ".duckdb_tmp"
@@ -135,13 +134,11 @@ def merge_staging_files(
             con.execute("SET preserve_insertion_order=false")
             con.execute("SET threads=2")
             con.execute(f"SET temp_directory='{spill_dir}'")
-            con.execute(query)
+            write_query(con.sql(query), temp_output, row_group_size=100_000)
         finally:
             con.close()
 
-        if output_file.exists():
-            output_file.unlink()
-        temp_output.rename(output_file)
+        temp_output.replace(output_file)
 
         total_rows = pq.ParquetFile(output_file).metadata.num_rows
         logger.info(

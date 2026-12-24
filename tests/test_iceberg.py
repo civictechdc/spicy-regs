@@ -14,6 +14,7 @@ from pathlib import Path
 
 import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 from spicy_regs.schemas import COMMENT, DOCKET
@@ -201,6 +202,13 @@ def test_export_parquet_matches_published_shape(tmp_path, local_catalog) -> None
     assert df.columns == list(DOCKET.schema)
     assert df["docket_id"].to_list() == ["EPA-1", "EPA-2"]
 
+    rg = pq.read_metadata(out_file).row_group(0)
+    cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+    assert all(c.has_offset_index for c in cols.values())
+    assert cols["docket_id"].has_column_index
+    assert cols["agency_code"].has_column_index
+    assert not cols["abstract"].is_stats_set
+
 
 def test_merge_and_export_noop_without_staging(tmp_path) -> None:
     # No staging files for dockets -> returns None and never touches the catalog.
@@ -244,6 +252,9 @@ def test_build_comments_index_counts_per_partition(tmp_path, local_catalog) -> N
         ("EPA", "EPA-1", 2025, 2): 1,
         ("EPA", "EPA-2", 2025, 1): 1,
     }
+
+    rg = pq.read_metadata(index_file).row_group(0)
+    assert all(rg.column(i).has_offset_index and rg.column(i).has_column_index for i in range(rg.num_columns))
 
 
 def test_build_comments_index_rebuilds_after_merge(tmp_path, local_catalog) -> None:
@@ -985,6 +996,9 @@ class _FailFirstMerges:
                     raise outer._error(outer._message)
                 return outer._con.execute(sql, *args)
 
+            def sql(self, query: str, *args):
+                return outer._con.sql(query, *args)
+
             def close(self) -> None:  # the fixture owns the real connection
                 pass
 
@@ -1114,15 +1128,22 @@ def test_export_parquet_by_agency_matches_global_sort(tmp_path, local_catalog) -
     assert result == out / "comments.parquet"
     assert not (out / ".comments_by_agency").exists()
     assert not (out / "comments.tmp.parquet").exists()
+    assert not list(out.glob(".*.partial"))
 
     expected = pl.read_parquet(iceberg._export_parquet(con, COMMENT, tmp_path / "global"))
     got = pl.read_parquet(result)
     assert got.columns == expected.columns
     assert got.height == 60
-    # Same (agency_code, modify_date) sequence; ties within it may differ in order.
-    assert got.select("agency_code", "modify_date").rows() == expected.select("agency_code", "modify_date").rows()
-    assert sorted(got.rows(), key=str) == sorted(expected.rows(), key=str)
+    # Same (agency_code, modify_date, comment_id) deterministic order.
+    assert got.rows() == expected.rows()
     assert got["agency_code"][-1] is None
+
+    for path in (result, tmp_path / "global" / "comments.parquet"):
+        rg = pq.read_metadata(path).row_group(0)
+        cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+        assert all(c.has_offset_index for c in cols.values())
+        assert all(cols[c].has_column_index for c in ("comment_id", "docket_id", "agency_code"))
+        assert not any(cols[c].is_stats_set for c in ("comment", "text_content", "attachments_json"))
 
 
 def test_export_parquet_by_agency_empty_table(tmp_path, local_catalog) -> None:
