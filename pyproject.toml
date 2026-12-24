@@ -30,7 +30,6 @@ dev = [
     "ipykernel",
     "matplotlib",
     "pre-commit",
-    "pyrefly",
     "pytest",
     "ruff",
     "scikit-learn",
@@ -96,11 +95,6 @@ line-length = 120
 target-version = "py312"
 exclude = [
     "notebooks"
-]
-
-[tool.pyrefly]
-project-includes = [
-    "**/*.py*"
 ]
 
 [tool.ty.environment]
