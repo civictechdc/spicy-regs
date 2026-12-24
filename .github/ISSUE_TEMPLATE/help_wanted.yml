@@ -1,6 +1,6 @@
 name: I want to help — where do I start?
 description: New to the project and looking for a way to contribute? Tell us about yourself.
-labels: ["help wanted", "onboarding"]
+labels: ["help wanted"]
 body:
   - type: markdown
     attributes:
