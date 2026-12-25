@@ -1,9 +1,8 @@
-"""Rollup pipeline: state_program_approvals.parquet (FR documents ↔ the state rules they approve).
+"""Rollup pipeline for state-program rules and proposals in the Federal Register.
 
-Reads ``federal_register.parquet`` from R2 as a base input. For states with a
-citation parser (Virginia, Maryland) it also fetches document bodies from
-federalregister.gov and carries prior results over from the published table,
-so steady-state runs fetch only newly published documents.
+Reads ``federal_register.parquet`` from R2. For supported states, the builder
+checks titles and a bounded batch of new or due bodies. The published table
+keeps the evidence from the last successful body checks between runs.
 """
 
 from pathlib import Path

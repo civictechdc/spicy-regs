@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -42,9 +45,11 @@ from spicy_regs.sources.unified_agenda import (
     UnifiedAgendaReader,
     UnifiedAgendaUnavailable,
     discover_editions,
+    publication_id,
 )
 
 OUTPUT = "unified_agenda.parquet"
+_ROW_GROUP_SIZE = 16_384
 
 # The published schema: 17 columns, all VARCHAR; array-valued fields serialized
 # as JSON strings. Primary / dedup key is (rin, agenda_edition).
@@ -92,12 +97,41 @@ def _iso_dates(timetable: list) -> list[str]:
         m = _MDY.match(raw.strip())
         if not m:
             continue
-        month, day, year = int(m.group(1)), int(m.group(2)), m.group(3)
-        if not 1 <= month <= 12:
+        month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        # The exports contain placeholder years such as 0000 and 9999.
+        # Keep the source strings in timetable_json, including month-only days.
+        if not 1900 <= year <= 2100:
             continue
-        day = min(max(day, 1), 31)  # clamp; ``00`` (month-only) becomes the 1st
-        dates.add(f"{year}-{month:02d}-{day:02d}")
+        try:
+            dates.add(date(year, month, day or 1).isoformat())
+        except ValueError:
+            continue
     return sorted(dates)
+
+
+def _action_dates(timetable: list) -> tuple[str | None, str | None]:
+    dates = _iso_dates(timetable)
+    return (dates[0] if dates else None, dates[1] if len(dates) > 1 else None)
+
+
+def _correct_prior_dates(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Earlier exports used invalid years in derived fields. Keep every source field."""
+    columns = ("first_action_date", "next_action_date")
+    first, second = (batch.column(name).to_pylist() for name in columns)
+    changed = False
+    for i, pair in enumerate(zip(first, second, strict=True)):
+        try:
+            if all(value is None or 1900 <= date.fromisoformat(value).year <= 2100 for value in pair):
+                continue
+        except ValueError:
+            pass
+        raw = batch.column("timetable_json")[i].as_py()
+        first[i], second[i] = _action_dates(json.loads(raw or "[]"))
+        changed = True
+    if changed:
+        for name, values in zip(columns, (first, second), strict=True):
+            batch = batch.set_column(batch.schema.get_field_index(name), name, pa.array(values, type=pa.string()))
+    return batch
 
 
 def _shape(doc: dict) -> dict:
@@ -109,12 +143,7 @@ def _shape(doc: dict) -> dict:
     ``url`` is the deterministic per-RIN reginfo detail page.
     """
     timetable = doc.get("timetable") or []
-    dates = _iso_dates(timetable)
-    first_action = dates[0] if dates else None
-    next_action = None
-    if dates:
-        earliest = dates[0]  # str, not str | None — keeps the comparison well-typed
-        next_action = next((d for d in dates if d > earliest), None)
+    first_action, next_action = _action_dates(timetable)
 
     rin = _s(doc.get("rin"))
     edition = _s(doc.get("agenda_edition"))
@@ -165,13 +194,15 @@ def _prior_max_edition(prior_file: Path) -> str | None:
     return str(row[0])
 
 
-def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None = None) -> Path:
+def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None = None, xml: Path | None = None) -> Path:
     """Build ``unified_agenda.parquet`` (incremental merge with the prior table).
 
     ``editions`` overrides discovery and fetches exactly those editions.
     """
     import duckdb
 
+    if xml is not None and (not editions or len(editions) != 1):
+        raise ValueError("A local XML export requires exactly one edition")
     out_file = output_dir / OUTPUT
     prior_file = output_dir / "_ua_prior.parquet"
     new_file = output_dir / "_ua_new.parquet"
@@ -197,7 +228,8 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
         rows: list[dict] = []
         if editions:
             reader = UnifiedAgendaReader(editions=editions)
-            rows = [_shape(doc) for doc in reader.iter_records()]
+            records = reader.iter_records() if xml is None else reader.read_edition(editions[0], xml.read_bytes())
+            rows = [_shape(doc) for doc in records]
             # Every edition here was requested explicitly or probed as published, so
             # an empty one is a failed download, not a missing edition. Abort rather
             # than publish without it: the next run would treat it as already stored
@@ -230,22 +262,26 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
         else:
             union = f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
 
-        con.execute(
-            f"""
-            COPY (
-                SELECT {cols} FROM (
-                    SELECT {cols}, ROW_NUMBER() OVER (
-                        PARTITION BY rin, agenda_edition ORDER BY _src DESC
-                    ) AS _rn
-                    FROM ({union})
-                    WHERE rin IS NOT NULL
-                )
-                WHERE _rn = 1
-                ORDER BY agenda_edition DESC, rin
-            ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
-            """
-        )
-        con.close()
+        # Keep the newest edition together. Group the remaining history by
+        # RIN. Arrow writes string bounds so readers can skip unrelated groups.
+        query = f"""
+            SELECT {cols} FROM (
+                SELECT {cols}, ROW_NUMBER() OVER (
+                    PARTITION BY rin, agenda_edition ORDER BY _src DESC
+                ) AS _rn
+                FROM ({union})
+                WHERE rin IS NOT NULL
+            )
+            WHERE _rn = 1
+            ORDER BY (agenda_edition = max(agenda_edition) OVER ()) DESC, rin, agenda_edition DESC
+        """
+        try:
+            batches = con.execute(query).fetch_record_batch(_ROW_GROUP_SIZE)
+            with pq.ParquetWriter(out_file, _SCHEMA, compression="zstd") as writer:
+                for batch in batches:
+                    writer.write_batch(_correct_prior_dates(batch))
+        finally:
+            con.close()
     finally:
         # Housekeeping, on success *and* on the raise paths above: a leftover
         # _ua_prior.parquet would be reused as a stale prior by a later local run.
@@ -255,3 +291,47 @@ def build_unified_agenda(output_dir: Path, *, editions: tuple[str, ...] | None =
     total = pq.ParquetFile(out_file).metadata.num_rows
     logger.info("Unified Agenda: {:,} rows", total)
     return out_file
+
+
+def _valid_edition(edition: str) -> bool:
+    return bool(re.fullmatch(_EDITION_RE, edition or "")) and "199510" <= edition <= f"{date.today().year}10"
+
+
+def _check_recovery_prior(path: Path, requested: str) -> None:
+    """The merge must preserve every prior row and add a previously missing edition."""
+    with pq.ParquetFile(path) as source:
+        if not source.metadata.num_rows or source.schema_arrow != _SCHEMA:
+            raise ValueError("Expected a nonempty published Unified Agenda table")
+        seen = set()
+        for batch in source.iter_batches(columns=["rin", "agenda_edition", "publication_id"]):
+            for row in batch.to_pylist():
+                rin, edition = row["rin"], row["agenda_edition"]
+                if not rin or rin != rin.strip() or (rin, edition) in seen:
+                    raise ValueError(f"Invalid or duplicate prior key {(rin, edition)}")
+                if not _valid_edition(edition) or row["publication_id"] != edition:
+                    raise ValueError(f"Invalid prior edition for {rin}: {edition!r}")
+                if edition == requested:
+                    raise ValueError(f"Edition {requested} already present in the prior table")
+                seen.add((rin, edition))
+
+
+def recover_edition(*, edition: str, prior: Path, output_dir: Path, xml: Path | None = None) -> Path:
+    """Build a separate candidate with one missing edition. Never upload it."""
+    expected = publication_id(edition)
+    if not _valid_edition(expected):
+        raise ValueError("Expected YYYY04 or YYYY10 from 199510 onward, or the legacy 2012 filename")
+
+    result = output_dir / OUTPUT
+    if result.exists():
+        raise FileExistsError(f"Choose a fresh output directory to preserve {result}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir) as scratch:
+        work = Path(scratch)
+        # The incremental builder consumes its scratch prior, even on failure.
+        baseline = work / "_ua_prior.parquet"
+        copyfile(prior, baseline)
+        _check_recovery_prior(baseline, expected)
+        candidate = build_unified_agenda(work, editions=(edition,), xml=xml)
+        # Link only a complete candidate, without overwriting a concurrent result.
+        result.hardlink_to(candidate)
+    return result

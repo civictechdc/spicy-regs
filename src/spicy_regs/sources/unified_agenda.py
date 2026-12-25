@@ -81,6 +81,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from datetime import date
+from hashlib import sha256
 
 import httpx
 from loguru import logger
@@ -130,6 +131,38 @@ class UnifiedAgendaUnavailable(RuntimeError):
     """reginfo.gov could not be reached, or answered with no recognizable export."""
 
 
+def publication_id(edition: str) -> str:
+    """The one-off REGINFO_RIN_DATA_2012.xml labels its records 201210."""
+    return "201210" if edition == "2012" else edition
+
+
+# Each complete 2004 file has one illegal XML byte inside a possessive in
+# an abstract. Match the original bytes, not just the filename or the text.
+# Values are SHA-256, byte length, zero-based offset and the affected RIN.
+_APOSTROPHES = {
+    "200404": ("df0cc8d24c544b3a2d9a0b025cb91973cf598e7cfa9181efa6af4494bbc24562", 17865654, 7120218, "1084-AA00"),
+    "200410": ("8f780d499359754ed24dc9aca9f954d7ea4e0df4f772b4e26e59d8a766a48cb5", 17349457, 6095969, "1010-AD16"),
+}
+
+
+def _parse_copy(data: bytes, edition: str) -> bytes:
+    if edition not in _APOSTROPHES or b"\x19" not in data:
+        return data
+    digest, size, offset, rin = _APOSTROPHES[edition]
+    if len(data) != size or sha256(data).hexdigest() != digest or data[offset : offset + 1] != b"\x19":
+        raise UnifiedAgendaUnavailable(f"Unrecognized malformed XML for {edition}")
+    readable = data[:offset] + "’".encode() + data[offset + 1 :]
+    logger.warning(
+        "Unified Agenda {} RIN {} byte {}: interpreting 0x19 as U+2019 in memory. Original SHA-256 {}. Parse copy SHA-256 {}",
+        edition,
+        rin,
+        offset,
+        digest,
+        sha256(readable).hexdigest(),
+    )
+    return readable
+
+
 def _is_xml(data: bytes) -> bool:
     """True if ``data`` starts (after whitespace) like an XML document.
 
@@ -155,6 +188,23 @@ def candidate_editions(today: date | None = None, *, count: int = MAX_LOOKBACK_E
             out.append(f"{year}{month}")
         year -= 1
     return out
+
+
+def editions_since(oldest: str, *, today: date | None = None) -> list[str]:
+    """Return every candidate edition from ``oldest`` to this year's Fall, oldest-first.
+
+    The candidate list for a historical backfill (#172): ``oldest`` is a
+    ``YYYYMM`` edition like ``"201604"``, and the result is every Spring/Fall
+    edition from there through the current year. Like :func:`candidate_editions`
+    this only *enumerates* — which of these reginfo.gov actually publishes is a
+    live question answered by :func:`probe_edition`, so the caller probes each
+    before fetching (no HTML-index scraping, matching this module's stance).
+    """
+    if len(oldest) != 6 or not oldest.isdigit() or oldest[4:] not in EDITION_MONTHS:
+        raise ValueError(f"oldest must be YYYYMM with month in {EDITION_MONTHS}, got {oldest!r}")
+    this_year = (today or date.today()).year
+    out = [f"{y}{month}" for y in range(int(oldest[:4]), this_year + 1) for month in sorted(EDITION_MONTHS)]
+    return [edition for edition in out if edition >= oldest]
 
 
 def probe_edition(client: httpx.Client, edition: str) -> bool:
@@ -302,20 +352,34 @@ class UnifiedAgendaReader(Reader):
         """
         self.edition_counts[edition] = 0
         data = self._download(edition)
-        if data is None:
-            return
-        collected = 0
+        if data is not None:
+            yield from self.read_edition(edition, data)
+
+    def read_edition(self, edition: str, data: bytes) -> Iterator[dict]:
+        """Check each record against the requested edition, including retained XML."""
+        self.edition_counts[edition] = 0
+        expected = publication_id(edition)
+        rins: set[str] = set()
 
         # iterparse over the in-memory bytes; grab the root on the first event so
         # we can drop processed record shells and keep the tree from growing.
-        context = ET.iterparse(io.BytesIO(data), events=("start", "end"))
+        context = ET.iterparse(io.BytesIO(_parse_copy(data, expected)), events=("start", "end"))
         _, root = next(context)  # first ("start", <REGINFO_RIN_DATA>)
+        if root.tag != _ROOT_TAG:
+            raise UnifiedAgendaUnavailable(f"Expected {_ROOT_TAG} for edition {edition}")
         for event, elem in context:
             if event != "end" or elem.tag != _RECORD_TAG:
                 continue
-            record = _normalize(elem, edition)
-            collected += 1
-            self.edition_counts[edition] = collected
+            record = _normalize(elem, expected)
+            if len(elem.findall("PUBLICATION/PUBLICATION_ID")) != 1 or record["publication_id"] != expected:
+                raise UnifiedAgendaUnavailable(
+                    f"Expected PUBLICATION_ID {expected}, found {record['publication_id']!r}"
+                )
+            rin = record["rin"]
+            if len(elem.findall("RIN")) != 1 or not rin or rin in rins:
+                raise UnifiedAgendaUnavailable(f"Missing or duplicate RIN {rin!r} in edition {expected}")
+            rins.add(rin)
+            self.edition_counts[edition] = len(rins)
             self._seen += 1
             if self._seen % _PROGRESS_EVERY == 0:
                 logger.info("Unified Agenda: {:,} records so far...", self._seen)
@@ -323,7 +387,7 @@ class UnifiedAgendaReader(Reader):
             # Free this record's subtree and the root's accumulated child shells.
             elem.clear()
             root.clear()
-        logger.info("Unified Agenda: edition {} yielded {:,} records", edition, collected)
+        logger.info("Unified Agenda: edition {} yielded {:,} records", edition, len(rins))
 
     def _download(self, edition: str) -> bytes | None:
         """GET one edition's XML file with bounded retries + exponential backoff.

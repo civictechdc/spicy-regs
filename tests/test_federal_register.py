@@ -10,8 +10,11 @@ from __future__ import annotations
 import json
 from datetime import date
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from spicy_regs.sources.federal_register import FederalRegisterReader
-from spicy_regs.transforms.build_federal_register import COLUMNS, _shape
+from spicy_regs.transforms.build_federal_register import _SCHEMA, COLUMNS, _shape, build_federal_register
 
 _RAW_DOC = {
     "document_number": "2024-00001",
@@ -97,3 +100,38 @@ def test_window_subdivides_on_truncation(monkeypatch):
     # _fetch_window doesn't need the httpx client once _page_window is stubbed.
     got = [d["document_number"] for d in reader._fetch_window(date(2024, 1, 1), date(2024, 1, 2))]
     assert sorted(got) == ["D1", "D2"]
+
+
+def _row(number: str | None, day: str, title: str) -> dict:
+    return {**dict.fromkeys(COLUMNS), "document_number": number, "publication_date": day, "title": title}
+
+
+def test_merge_keeps_one_row_per_document_and_prefers_the_new_one(monkeypatch, tmp_path):
+    prior = [
+        _row("A", "2024-01-03", "old A"),
+        _row("B", "2024-01-02", "old B"),
+        _row("C", "2024-01-02", "old C"),
+        _row(None, "2024-01-01", "no number"),
+    ]
+    pq.write_table(pa.Table.from_pylist(prior, schema=_SCHEMA), tmp_path / "_fr_prior.parquet")
+    fetched = [
+        {"document_number": "A", "publication_date": "2024-01-03", "title": "new A"},
+        {"document_number": "D", "publication_date": "2024-01-04", "title": "new D"},
+    ]
+    monkeypatch.setattr(FederalRegisterReader, "iter_records", lambda self: iter(fetched))
+
+    out = pq.read_table(build_federal_register(tmp_path))
+
+    # Newest first, then by number; fetched rows win; rows without a number drop.
+    assert out.column("title").to_pylist() == ["new D", "new A", "old B", "old C"]
+    assert out.column_names == list(COLUMNS)
+
+
+def test_merge_without_a_prior_table(monkeypatch, tmp_path):
+    fetched = [{"document_number": "A", "publication_date": "2024-01-03", "title": "new A"}]
+    monkeypatch.setattr("spicy_regs.sources.r2.download", lambda *_: False)
+    monkeypatch.setattr(FederalRegisterReader, "iter_records", lambda self: iter(fetched))
+
+    out = pq.read_table(build_federal_register(tmp_path, since=date(2024, 1, 1)))
+
+    assert out.column("title").to_pylist() == ["new A"]

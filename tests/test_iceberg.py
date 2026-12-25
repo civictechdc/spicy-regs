@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 
 from spicy_regs.schemas import COMMENT, DOCKET
@@ -146,6 +147,71 @@ def test_connect_succeeds_and_tolerates_avro_error(monkeypatch, avro_fails: bool
     assert "INSTALL iceberg; LOAD iceberg;" in executed
     assert executed.index("INSTALL avro; LOAD avro;") < executed.index("INSTALL iceberg; LOAD iceberg;")
     assert any(sql.startswith("ATTACH ") for sql in executed)
+
+
+class _GuardProbeCon:
+    """Fake DuckDB connection that records SQL and optionally fails guard SETs."""
+
+    def __init__(self, on_guard: Exception | None = None) -> None:
+        self.on_guard = on_guard
+        self.executed: list[str] = []
+        self.closed = False
+
+    def execute(self, sql: str, *args):
+        self.executed.append(sql)
+        if self.on_guard is not None and sql.startswith("SET ignore_"):
+            raise self.on_guard
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _set_catalog_env(monkeypatch) -> None:
+    monkeypatch.setenv("R2_CATALOG_URI", "https://catalog.cloudflarestorage.com/a/b")
+    monkeypatch.setenv("R2_CATALOG_WAREHOUSE", "w")
+    monkeypatch.setenv("R2_CATALOG_TOKEN", "t")
+
+
+def test_connect_sets_partitioned_write_guards_before_attach(monkeypatch) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon()
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    con = iceberg._connect()
+    assert con is probe
+    assert probe.closed is False
+
+    httpfs_i = probe.executed.index("INSTALL httpfs; LOAD httpfs;")
+    attach_i = next(i for i, sql in enumerate(probe.executed) if sql.startswith("ATTACH "))
+    for setting in iceberg._PARTITIONED_WRITE_GUARDS:
+        assert httpfs_i < probe.executed.index(f"SET {setting} = true;") < attach_i
+
+
+@pytest.mark.parametrize("exc_cls", [duckdb.CatalogException, duckdb.InvalidInputException])
+@pytest.mark.parametrize("message", ["unrecognized configuration parameter", "unknown configuration parameter"])
+def test_connect_tolerates_unsupported_write_guards(monkeypatch, exc_cls, message: str) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon(on_guard=exc_cls(message))
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    iceberg._connect()
+    assert any(sql.startswith("ATTACH ") for sql in probe.executed)
+    assert probe.closed is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [duckdb.CatalogException("boom"), duckdb.InvalidInputException("bad"), duckdb.IOException("disk full")],
+)
+def test_connect_propagates_unexpected_guard_errors_and_closes(monkeypatch, exc: Exception) -> None:
+    _set_catalog_env(monkeypatch)
+    probe = _GuardProbeCon(on_guard=exc)
+    monkeypatch.setattr(duckdb, "connect", lambda: probe)
+
+    with pytest.raises(type(exc)):
+        iceberg._connect()
+    assert probe.closed is True
 
 
 def test_merge_inserts_then_dedups(tmp_path, local_catalog) -> None:
@@ -340,6 +406,13 @@ def test_export_parquet_matches_published_shape(tmp_path, local_catalog) -> None
     assert df.columns == list(DOCKET.schema)
     assert df["docket_id"].to_list() == ["EPA-1", "EPA-2"]
 
+    rg = pq.read_metadata(out_file).row_group(0)
+    cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+    assert all(c.has_offset_index for c in cols.values())
+    assert cols["docket_id"].has_column_index
+    assert cols["agency_code"].has_column_index
+    assert not cols["abstract"].is_stats_set
+
 
 def test_merge_and_export_noop_without_staging(tmp_path) -> None:
     # No staging files for dockets -> returns None and never touches the catalog.
@@ -383,6 +456,9 @@ def test_build_comments_index_counts_per_partition(tmp_path, local_catalog) -> N
         ("EPA", "EPA-1", 2025, 2): 1,
         ("EPA", "EPA-2", 2025, 1): 1,
     }
+
+    rg = pq.read_metadata(index_file).row_group(0)
+    assert all(rg.column(i).has_offset_index and rg.column(i).has_column_index for i in range(rg.num_columns))
 
 
 def test_build_comments_index_rebuilds_after_merge(tmp_path, local_catalog) -> None:
@@ -1235,6 +1311,9 @@ class _FailFirstMerges:
                     raise outer._error(outer._message)
                 return outer._con.execute(sql, *args)
 
+            def sql(self, query: str, *args):
+                return outer._con.sql(query, *args)
+
             def close(self) -> None:  # the fixture owns the real connection
                 pass
 
@@ -1364,15 +1443,22 @@ def test_export_parquet_by_agency_matches_global_sort(tmp_path, local_catalog) -
     assert result == out / "comments.parquet"
     assert not (out / ".comments_by_agency").exists()
     assert not (out / "comments.tmp.parquet").exists()
+    assert not list(out.glob(".*.partial"))
 
     expected = pl.read_parquet(iceberg._export_parquet(con, COMMENT, tmp_path / "global"))
     got = pl.read_parquet(result)
     assert got.columns == expected.columns
     assert got.height == 60
-    # Same (agency_code, modify_date) sequence; ties within it may differ in order.
-    assert got.select("agency_code", "modify_date").rows() == expected.select("agency_code", "modify_date").rows()
-    assert sorted(got.rows(), key=str) == sorted(expected.rows(), key=str)
+    # Same (agency_code, modify_date, comment_id) deterministic order.
+    assert got.rows() == expected.rows()
     assert got["agency_code"][-1] is None
+
+    for path in (result, tmp_path / "global" / "comments.parquet"):
+        rg = pq.read_metadata(path).row_group(0)
+        cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+        assert all(c.has_offset_index for c in cols.values())
+        assert all(cols[c].has_column_index for c in ("comment_id", "docket_id", "agency_code"))
+        assert not any(cols[c].is_stats_set for c in ("comment", "text_content", "attachments_json"))
 
 
 def test_export_parquet_by_agency_empty_table(tmp_path, local_catalog) -> None:
@@ -1402,3 +1488,121 @@ def test_export_parquet_by_agency_many_buckets_multi_file(tmp_path, local_catalo
     keys = got.select("agency_code", "modify_date").rows()
     assert len(keys) == 120
     assert keys == sorted(keys)
+
+
+# --- whole-table rebuild (dockets compaction) --------------------------------
+
+
+class _RecordingCon:
+    """Proxy a DuckDB connection and keep every statement it runs."""
+
+    def __init__(self, con) -> None:
+        self._con, self.sql = con, []
+
+    def execute(self, sql: str, *args):
+        self.sql.append(sql)
+        return self._con.execute(sql, *args)
+
+
+def _seed_dockets(tmp_path, con, rows: list[dict], name: str = "seed") -> None:
+    iceberg._ensure_table(con, DOCKET)
+    path = tmp_path / f"{name}.parquet"
+    pl.DataFrame(rows, schema=DOCKET.schema).write_parquet(path)
+    iceberg.seed_comments_from_parquet(con, str(path), DOCKET)
+
+
+def _inserts_into(rec: _RecordingCon, ident: str) -> int:
+    return sum(1 for s in rec.sql if s.lstrip().startswith(f"INSERT INTO {ident} ("))
+
+
+def test_dedupe_table_whole_table_rebuilds_in_one_commit_each(tmp_path, local_catalog) -> None:
+    """whole_table dedups like the per-agency path but writes the sibling and the
+    rebuilt live table with one INSERT each, whatever the number of agencies."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "Old", "2025-01-01T00:00:00Z"),
+        _docket("EPA-2", "EPA", "Two", "2025-01-02T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+        _docket("FWS-1", "FWS", "One", "2025-02-02T00:00:00Z"),
+    ]
+    _seed_dockets(tmp_path, con, rows)
+    _seed_dockets(tmp_path, con, rows)  # every row twice
+    _seed_dockets(tmp_path, con, [_docket("EPA-1", "EPA", "New", "2025-03-09T00:00:00Z")], name="newer")
+
+    rec = _RecordingCon(con)
+    before, after = iceberg.dedupe_table(rec, DOCKET, whole_table=True)
+
+    assert (before, after) == (9, 4)
+    tbl = iceberg._qualified(DOCKET)
+    assert _inserts_into(rec, f'{iceberg._schema_ref()}."dockets_dedup"') == 1
+    assert _inserts_into(rec, tbl) == 1
+    assert iceberg.audit_duplicates(con, DOCKET) == []
+    kept = con.execute(f"SELECT title, modify_date FROM {tbl} WHERE docket_id = 'EPA-1'").fetchone()
+    assert kept == ("New", "2025-03-09T00:00:00Z")
+    # Sibling and marker are gone, and the local copy was dropped.
+    for leftover in ("dockets_dedup", "dockets_dedup_swap"):
+        with pytest.raises(duckdb.Error):
+            con.execute(f'SELECT 1 FROM {iceberg._schema_ref()}."{leftover}" LIMIT 1')
+    with pytest.raises(duckdb.Error):
+        con.execute("SELECT 1 FROM _compact_dockets LIMIT 1")
+
+
+def test_dedupe_table_whole_table_compacts_a_clean_table(tmp_path, local_catalog) -> None:
+    """With no duplicates the rebuild still runs (that is the compaction) and keeps every row."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+        {**_docket("", "", "Keyless", "2025-02-03T00:00:00Z"), "docket_id": None, "agency_code": None},
+    ]
+    _seed_dockets(tmp_path, con, rows)
+
+    before, after = iceberg.dedupe_table(con, DOCKET, whole_table=True)
+
+    assert (before, after) == (3, 3)
+    got = con.execute(
+        f"SELECT docket_id, title FROM {iceberg._qualified(DOCKET)} ORDER BY docket_id NULLS FIRST"
+    ).fetchall()
+    assert got == [(None, "Keyless"), ("EPA-1", "One"), ("OMB-1", "One")]
+
+
+def test_dedupe_table_whole_table_resumes_a_partly_refilled_swap(tmp_path, local_catalog) -> None:
+    """A whole-table swap that died after the DROP is resumed from the sibling."""
+    con = local_catalog
+    rows = [
+        _docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z"),
+        _docket("OMB-1", "OMB", "One", "2025-02-01T00:00:00Z"),
+    ]
+    _seed_dockets(tmp_path, con, rows)
+    tbl = iceberg._qualified(DOCKET)
+    dedup_tbl = f'{iceberg._schema_ref()}."dockets_dedup"'
+    marker = f'{iceberg._schema_ref()}."dockets_dedup_swap"'
+    col_defs = ", ".join(f'"{c}" VARCHAR' for c in DOCKET.schema)
+    con.execute(f"CREATE TABLE {dedup_tbl} ({col_defs});")
+    con.execute(f"INSERT INTO {dedup_tbl} SELECT * FROM {tbl};")
+    con.execute(f"CREATE TABLE {marker} (expected_rows BIGINT);")
+    con.execute(f"INSERT INTO {marker} VALUES (2);")
+    con.execute(f"DELETE FROM {tbl} WHERE agency_code = 'OMB';")  # partly refilled
+
+    before, after = iceberg.dedupe_table(con, DOCKET, whole_table=True)
+
+    assert (before, after) == (2, 2)
+    assert con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0] == 2
+    with pytest.raises(duckdb.Error):
+        con.execute(f"SELECT 1 FROM {marker} LIMIT 1")
+
+
+def test_merge_and_export_refuses_while_a_swap_is_pending(tmp_path, local_catalog, monkeypatch) -> None:
+    """A merge during an unfinished swap would recreate the live table empty and
+    export only the new rows over the public snapshot; it must stop instead."""
+    con = local_catalog
+    _seed_dockets(tmp_path, con, [_docket("EPA-1", "EPA", "One", "2025-01-01T00:00:00Z")])
+    con.execute(f'CREATE TABLE {iceberg._schema_ref()}."dockets_dedup_swap" (expected_rows BIGINT);')
+    con.execute(f"DROP TABLE {iceberg._qualified(DOCKET)};")
+    monkeypatch.setattr(iceberg, "_connect", _FailFirstMerges(con, n=0).connect)
+    staging = tmp_path / "staging"
+    _write_staging(staging, "OMB", [_docket("OMB-1", "OMB", "New", "2025-03-01T00:00:00Z")])
+
+    with pytest.raises(RuntimeError, match="interrupted rebuild of dockets"):
+        iceberg.merge_and_export(staging, tmp_path / "out", DOCKET)
+    assert not (tmp_path / "out" / "dockets.parquet").exists()

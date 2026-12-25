@@ -35,10 +35,15 @@ Cloudflare quirk.
 
 - `cloudflare_r2_bucket.corpus` — the `spicy-regs` bucket.
 - `cloudflare_r2_data_catalog.corpus` — the Iceberg catalog (comments system of record).
+  Compaction, snapshot expiration, and `agency_code` partition evolution are managed outside Terraform; see
+  [docs/iceberg-maintenance.md](../../docs/iceberg-maintenance.md) and the read-only
+  `scripts/profile_iceberg_catalog.py` profiler.
 - `cloudflare_ruleset.r2_cache` — the edge cache rule, **kept `enabled = false`**.
   Edge-caching parquet corrupts DuckDB's concurrent byte-range reads (see
   `sources/r2.py`, which serves parquet `no-cache`); the resource stays so
   Terraform owns the disabled state and an `apply` can't re-enable the corruption.
+  Once immutable content-addressed publishing is live, a follow-up can safely narrow
+  and enable this rule exclusively for immutable `.parquet` paths (see `main.tf`).
 
 ## Not importable (provider limitation)
 
