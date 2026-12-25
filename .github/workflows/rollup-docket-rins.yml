@@ -1,0 +1,24 @@
+name: Rollup — docket_rins
+
+# Decoupled rollup: rebuilds docket_rins.parquet by exploding
+# federal_register.parquet's docket_ids_json × regulation_id_numbers_json.
+# federal_register.parquet is produced by a separate ingestion path; this reads
+# it from R2 as a base input.
+on:
+  schedule:
+    - cron: '45 23 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-docket-rins
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}

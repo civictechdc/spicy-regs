@@ -19,7 +19,7 @@ from typing import ClassVar
 from loguru import logger
 
 from spicy_regs.pipelines.rollups.base import RollupPipeline, make_rollup_app
-from spicy_regs.sources import r2
+from spicy_regs.sources import immutable_publish, r2
 from spicy_regs.transforms.build_va_townhall import (
     DEFAULT_MAX_MINUTES,
     STAGES_OUTPUT,
@@ -57,7 +57,7 @@ class VaTownHallRollup(RollupPipeline):
         else:
             ingested_at = datetime.now(timezone.utc).isoformat()
             for path in result.tables:
-                r2.upload_file(path, remote_key=path.name, ingested_at=ingested_at)
+                immutable_publish.publish_table_generation(path, path.stem, ingested_at=ingested_at)
             r2.upload_file(result.state_file, remote_key=STATE_KEY, ingested_at=ingested_at)
 
         if result.error:

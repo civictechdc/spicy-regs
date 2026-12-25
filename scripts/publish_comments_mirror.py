@@ -7,8 +7,8 @@ writes rows into the catalog and only republishes the small
 ``comments_index.parquet`` — so the public surface the UI actually reads goes
 stale:
 
-* ``comments.parquet``                                  — the flat monolith (UI full scans)
-* ``comments/agency/agency_code={X}/part-0.parquet``    — the per-agency tree (UI agency/docket views)
+* ``comments.parquet`` + ``generations/comments/manifest.json``          — the flat monolith (UI full scans)
+* ``comments/agency/agency_code={X}/part-<sha12>.parquet`` + ``manifest.json`` (plus legacy ``part-0.parquet``) — the per-agency tree (UI agency/docket views)
 
 This regenerates that whole mirror from the catalog (the write-side system of
 record) and uploads it, restoring the dual model for comments so the UI serves
@@ -38,13 +38,14 @@ from __future__ import annotations
 
 import argparse
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pyarrow.parquet as pq
 from loguru import logger
 
 from spicy_regs.schemas.regulations import RECORD_TYPES
-from spicy_regs.sources import iceberg, r2
+from spicy_regs.sources import iceberg, immutable_publish, r2
 from spicy_regs.transforms import partition_comments
 
 # The mirror runs with R2_ALLOW_SHRINK=1 (see the workflow): re-exporting from the
@@ -194,10 +195,19 @@ def main() -> int:
         logger.info("--skip-upload set; mirror left in {}", output_dir)
         return 0
 
-    # 3. Publish: monolith, then the partitions + refreshed index.
-    r2.upload_file(result["comments"], remote_key="comments.parquet")
-    r2.upload_comment_partitions(output_dir, agency_files)
-    logger.info("Published comments mirror: monolith + {} partition(s) + index", len(agency_files))
+    # 3. Publish refreshed index and per-agency shards BEFORE committing the
+    # comments monolith generation: check_rollup_freshness treats
+    # generations/comments/manifest.json as the mirror heartbeat, so advancing
+    # it last guarantees a green freshness check only after the full mirror
+    # succeeded (touch_manifest_on_noop keeps freshness green without
+    # re-uploading an unchanged 4.6 GB comments monolith).
+    ingested_at = datetime.now(timezone.utc).isoformat()
+    immutable_publish.publish_table_generation(result["index"], "comments_index", ingested_at=ingested_at)
+    immutable_publish.publish_agency_shards(output_dir, agency_files, ingested_at=ingested_at)
+    immutable_publish.publish_table_generation(
+        result["comments"], "comments", ingested_at=ingested_at, touch_manifest_on_noop=True
+    )
+    logger.info("Published comments mirror: index + {} partition(s) + monolith", len(agency_files))
     return 0
 
 

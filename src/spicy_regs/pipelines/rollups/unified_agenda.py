@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from spicy_regs.pipelines.rollups.base import RollupPipeline, make_rollup_app
-from spicy_regs.transforms import build_unified_agenda
+from spicy_regs.transforms.build_unified_agenda import build_unified_agenda, recover_edition
 
 
 class UnifiedAgendaRollup(RollupPipeline):
@@ -20,11 +20,24 @@ class UnifiedAgendaRollup(RollupPipeline):
     inputs: ClassVar[tuple[str, ...]] = ()
     output: ClassVar[str] = "unified_agenda.parquet"
 
+    def __init__(self, *, editions: tuple[str, ...] | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.editions = editions
+
     def build(self, output_dir: Path) -> Path:
-        return build_unified_agenda(output_dir)
+        # editions=None (the cron default) discovers the latest; a backfill run
+        # (scripts/backfill_unified_agenda.py) passes an explicit historical set.
+        return build_unified_agenda(output_dir, editions=self.editions)
 
 
 app = make_rollup_app(UnifiedAgendaRollup)
+
+
+@app.command
+def recover(*, edition: str, prior: Path, output_dir: Path, xml: Path | None = None) -> None:
+    """Add one missing edition to a local copy of the prior table, without uploading."""
+    recover_edition(edition=edition, prior=prior, output_dir=output_dir, xml=xml)
+
 
 if __name__ == "__main__":
     app()

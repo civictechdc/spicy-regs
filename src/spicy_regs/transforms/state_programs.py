@@ -5,9 +5,9 @@ Three jobs, each kept separate so it can be tested on fixed strings:
 * :data:`PROGRAM_PARTS` / :func:`program_for` — the CFR-part allow-list that
   decides whether a Federal Register document is a state-program action at all.
 * :func:`states_in_title` — which state(s) a document concerns, from its title.
-* :func:`extract_citations` — phase 2: the state code sections and the state
-  effective date, parsed from the document's full-text HTML. Per-state
-  patterns; only the states in :data:`CITATION_STATES` are supported.
+* :func:`title_citations` and :func:`extract_citations` — the state code
+  sections in the title and body, and the state effective date from the body.
+  Every jurisdiction gets a title check. Only :data:`CITATION_STATES` get body checks.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import re
 from datetime import date, datetime
 from html import unescape
 from html.parser import HTMLParser
+from itertools import pairwise
 
 # -- CFR allow-list -----------------------------------------------------------
 
@@ -174,6 +175,8 @@ _MENTION = re.compile(
 
 
 _WASHINGTON_DC = re.compile(r"\bWashington,?\s*D\.\s?C\.|\bWashington,?\s*DC\b")
+_PLAN_SUBJECT = re.compile(r"\s+(?:(?:State|Air\s+Quality)\s+)?Implementation\s+Plans\b", re.IGNORECASE)
+_STATE_SEPARATOR = re.compile(r",|\band\b|&")
 
 
 def _leads_with_state(segment: str) -> bool:
@@ -191,30 +194,16 @@ def _piece_code(piece: str) -> str | None:
     return _BY_LOWER[m.group(1).lower()] if m else None
 
 
-def states_in_title(title: str | None) -> list[str]:
-    """USPS codes of the state(s) a state-program document's title concerns.
+def _segment_states(title: str) -> list[str]:
+    """FR often lists states between semicolons, as in "Air Plan Approval; FL; GA; KY: ...".
 
-    1. **Segments.** FR titles separate the state from the subject with
-       semicolons or colons: ``Air Plan Approval; Virginia; ...``,
-       ``...; District of Columbia, Maryland, and Virginia; ...``,
-       ``Air Plan Approval; FL; GA; KY: ...``. A segment counts only when every
-       comma/``and``-separated piece of it is a state, so area names such as
-       ``Cincinnati, Ohio-Kentucky-Indiana Area`` don't add states. A leading
-       state piece also counts (``Air Plan Approval; ID, Updates to ...``), as
-       does a trailing USPS code (``City of Memphis, TN``).
-    2. **First mention.** Otherwise, the first state name in the title
-       (``Revisions to the California State Implementation Plan, ...``,
-       ``Kentucky Regulatory Program``). Only the first: later mentions are
-       usually area or company names.
-
-    Returns ``[]`` for national rules that name no state.
+    Accept complete lists, leading states ("ID, Updates to ...") and trailing USPS
+    codes ("City of Memphis, TN"). Area names such as "Cincinnati, Ohio-Kentucky-Indiana
+    Area" don't add states.
     """
-    if not title:
-        return []
-    title = _WASHINGTON_DC.sub("District of Columbia", title)
     found: list[str] = []
     for i, segment in enumerate(re.split(r"[;:]", title)):
-        pieces = [p for p in re.split(r",|\band\b|&", segment) if p.strip()]
+        pieces = [p for p in _STATE_SEPARATOR.split(segment) if p.strip()]
         codes = [_piece_code(p) for p in pieces]
         if pieces and all(codes):
             found.extend(c for c in codes if c)
@@ -223,11 +212,55 @@ def states_in_title(title: str | None) -> list[str]:
         elif len(pieces) > 1 and pieces[-1].strip() in _CODES:
             # A sub-state jurisdiction tagged with its state: "City of Memphis, TN".
             found.append(pieces[-1].strip())
-    if not found:
-        m = _MENTION.search(title)
-        if m:
-            found.append(_BY_LOWER[m.group(1).lower()])
     return list(dict.fromkeys(found))
+
+
+def _title_scope(title: str | None) -> tuple[list[str], int]:
+    """Return the states and the first parser version that checked each date against a citation.
+
+    Single-state notices (version 0) may supply a date without a citation.
+    Version 2 checked explicit state segments and version 3 also catches lists in sentences.
+    """
+    if not title:
+        return [], 0
+    title = _WASHINGTON_DC.sub("District of Columbia", title)
+    states = _segment_states(title)
+    if len(states) > 1:
+        return states, 2
+
+    mentions = list(_MENTION.finditer(title))
+    if not states:
+        if not mentions:
+            return [], 0
+        states = [STATE_CODES[mentions[0][1]]]
+
+    # "Corrections to the Arizona and Nevada State Implementation Plans" (E9-26325).
+    # Start with the selected state, which may be a postal code ("MD and VA").
+    first = next((m for m in mentions if STATE_CODES[m[1]] == states[0]), None)
+    first = first or re.search(rf"\b{states[0]}\b", title)
+    if first and (plans := _PLAN_SUBJECT.search(title, first.end())):
+        names = title[first.start() : plans.start()]
+        codes = [_piece_code(p) for p in _STATE_SEPARATOR.split(names) if p.strip()]
+        if all(codes) and len(set(codes)) > 1:
+            return list(dict.fromkeys(c for c in codes if c)), 3
+
+    # A list inside a sentence may lack a clear plan name. Even then it is
+    # unsafe to give one state's date to another ("...-Connecticut; Maryland").
+    for left, right in pairwise(mentions):
+        between = title[left.end() : right.start()].strip()
+        if left[1] != right[1] and (between in {",", ";", ":", "&"} or re.search(r"\band\b", between, re.I)):
+            return states, 3
+    return states, 0
+
+
+def states_in_title(title: str | None) -> list[str]:
+    """Return the state codes selected by a title, or an empty list for national rules."""
+    return _title_scope(title)[0]
+
+
+def date_reference_version(title: str) -> int:
+    """Earliest body parser that could assign a date to this state, or zero for a single state."""
+    return _title_scope(title)[1]
 
 
 # -- Phase 2: state citations from the document body -------------------------
@@ -236,6 +269,7 @@ def states_in_title(title: str | None) -> list[str]:
 _BLOCK_TAGS = frozenset(
     {"p", "br", "div", "li", "table", "tr", "td", "th", "caption", "h1", "h2", "h3", "h4", "h5", "h6"}
 )
+_NON_DOCUMENT_TAGS = frozenset({"head", "title", "script", "style", "template", "noscript"})
 
 
 class _Body(HTMLParser):
@@ -247,8 +281,14 @@ class _Body(HTMLParser):
         self.tables: list[list[list[str]]] = []
         self._stack: list[list[list[str]]] = []
         self._cell: list[str] | None = None
+        self._ignored: list[str] = []
 
     def handle_starttag(self, tag: str, attrs) -> None:
+        # Ignore the entire subtree, including table structure and nested tags.
+        if tag in _NON_DOCUMENT_TAGS:
+            self._ignored.append(tag)
+        if self._ignored:
+            return
         if tag in _BLOCK_TAGS:
             # A hard break, so prose patterns can't join text across blocks or
             # table cells ("...(COMAR)" | "26.11.08 Control of ...").
@@ -261,6 +301,10 @@ class _Body(HTMLParser):
             self._cell = []
 
     def handle_endtag(self, tag: str) -> None:
+        if self._ignored:
+            if tag == self._ignored[-1]:
+                self._ignored.pop()
+            return
         if tag in ("td", "th") and self._cell is not None and self._stack and self._stack[-1]:
             self._stack[-1][-1].append(" ".join("".join(self._cell).split()))
             self._cell = None
@@ -268,6 +312,8 @@ class _Body(HTMLParser):
             self.tables.append(self._stack.pop())
 
     def handle_data(self, data: str) -> None:
+        if self._ignored:
+            return
         self.text.append(data)
         if self._cell is not None:
             self._cell.append(data)
@@ -320,19 +366,26 @@ def _md(text: str, tables: list[list[list[str]]]) -> list[str]:
     return [f"COMAR {c}" for c in out]
 
 
-_CITATION_PARSERS = {"VA": _va, "MD": _md}
+# Utah air quality sections, e.g. R307-101-3 in FR 2020-05004.
+_UT_SECTION = re.compile(r"(?<![\w-])R307-\d+-\d+(?![\w-]|\.\d)")
 
-#: States whose body citations are parsed. Rows for other states keep
-#: ``state_citations_json`` NULL.
+
+def _ut(text: str, tables: list[list[list[str]]]) -> list[str]:
+    return _UT_SECTION.findall(text)
+
+
+# Version 1 assigned document-wide dates. Version 2 requires state-specific
+# evidence on segmented lists and limits Utah to citations. Version 3 also
+# recognizes lists embedded in sentences when assigning dates.
+_CITATION_PARSERS = {"VA": (3, _va), "MD": (3, _md), "UT": (2, _ut)}
+PARSER_VERSIONS = {state: version for state, (version, _) in _CITATION_PARSERS.items()}
+
+#: States with body parsers. All states get a title check.
 CITATION_STATES: frozenset[str] = frozenset(_CITATION_PARSERS)
 
 #: Programs whose prose "became effective on <date>" refers to the state rule.
 #: Elsewhere (RCRA, UST, SMCRA, ...) it usually dates the federal approval.
 PROSE_DATE_PROGRAMS: frozenset[str] = frozenset({"sip", "state_plan_111d", "title_v", "ocs_air"})
-
-#: Bump when a parser changes so the next build re-fetches and re-parses every
-#: document instead of reusing the prior table's results.
-PARSER_VERSION = 1
 
 _EFFECTIVE_HEADER = re.compile(r"state\s+effective\s+date", re.IGNORECASE)
 
@@ -364,40 +417,124 @@ _PROSE_EFFECTIVE = re.compile(
 )
 
 
-def _effective_date(text: str, tables: list[list[list[str]]], *, prose: bool) -> str | None:
-    """Latest date in the amendatory table's state-effective-date column.
+_STATE_REFERENCE = {"MD": _MD_PROSE, "VA": _VA_PROSE, "UT": _UT_SECTION}
+_FEDERAL = re.compile(r"\b(?:federal|EPA|Environmental Protection Agency)\b", re.IGNORECASE)
 
-    Proposed rules have no amendatory table; for those, fall back to prose
-    ("...and the revision became effective on April 11, 2024"). The document's
-    own effective date is phrased "This final rule is effective on ...", which
-    the prose pattern doesn't match. In RCRA/UST documents "became effective"
-    describes EPA's own approval, so callers turn the fallback off there.
+
+def _effective_date(
+    state: str,
+    text: str,
+    tables: list[list[list[str]]],
+    *,
+    publication_date: str | None,
+    prose: bool,
+    shared: bool,
+) -> str | None:
+    """Prefer eligible table dates, then explicit prose in allowed programs.
+
+    A multi-state document requires a full state citation in the row's first
+    cell or immediately before “became effective”. A group heading alone
+    cannot tie a date to a particular state.
     """
+    if state not in {"MD", "VA"}:  # Utah supports citations only.
+        return None
+
     dates: list[date] = []
+
+    def applies_to_state(subject: str, *, cell: bool) -> bool:
+        # A single-state title allows an uncited date, never one attributed
+        # to another state. For shared tables require a complete citation.
+        if shared and cell:
+            return _STATE_REFERENCE[state].fullmatch(subject) is not None
+        owners = {
+            owner
+            for owner, pattern in _STATE_REFERENCE.items()
+            if any(cell or m.end() == len(subject) for m in pattern.finditer(subject))
+        }
+        return owners == {state} or (not shared and not owners)
+
+    def add_date(value: str) -> None:
+        day = _parse_date(value)
+        if day and (not publication_date or day.isoformat() <= publication_date):
+            dates.append(day)
+
     for rows in _state_tables(tables):
         col = None
         for row in rows:
             if col is None:
                 col = next((i for i, cell in enumerate(row) if _EFFECTIVE_HEADER.search(cell)), None)
                 continue
-            if col < len(row) and (d := _parse_date(row[col])) is not None:
-                dates.append(d)
+            if col < len(row) and applies_to_state(row[0], cell=True):
+                add_date(row[col])
     if not dates and prose:
-        dates = [d for m in _PROSE_EFFECTIVE.finditer(text) if (d := _parse_date(m.group(1))) is not None]
+        for sentence in re.split(r"[|;]|[.!?]\s+", text):
+            for match in _PROSE_EFFECTIVE.finditer(sentence):
+                subject = sentence[: match.start()].rstrip()
+                if not _FEDERAL.search(subject) and applies_to_state(subject, cell=False):
+                    add_date(match.group(1))
     return max(dates).isoformat() if dates else None
 
 
-def extract_citations(state: str, body_html: str, *, prose_dates: bool = True) -> tuple[list[str], str | None]:
+# Keep the printed reference. A bare "Section 110" can refer to federal law.
+# Match the complete jurisdiction name first so West Virginia never supplies a
+# citation to Virginia, including in notices that mention both.
+_TITLE_END = r"(?![\w:()/-]|\.\w)"
+_NAMED_CODE = re.compile(
+    rf"\b(?P<state>{_NAME_ALT})\s+"
+    r"(?:Administrative Code|Code of Regulations|Municipal Regulations|Administrative Rules)"
+    r"\s+(?:(?:Rule|Section|Chapter|Part)\s+|§\s*)?\d+(?:[.:-]\d+)+" + _TITLE_END,
+    re.IGNORECASE,
+)
+
+# Abbreviations seen on specific Register titles. Only apply the short form
+# when the title identifies a single jurisdiction.
+_TITLE_PATTERNS = {
+    "MA": re.compile(r"\b\d+ CMR \d+\.\d+" + _TITLE_END),
+    "MO": re.compile(r"\b\d+ CSR \d+-\d+\.\d+" + _TITLE_END),
+    "MT": re.compile(r"\bAdministrative Rule Revisions: (\d+\.\d+\.\d+)" + _TITLE_END),
+    "NH": re.compile(r"\bEnv-A \d+(?:\.\d+)?" + _TITLE_END),
+    "OH": re.compile(r"\bOAC Chapter \d+-\d+" + _TITLE_END),
+}
+
+
+def title_citations(state: str, title: str) -> list[str]:
+    """Check explicit state references even when we cannot parse the body."""
+    citations = {m.group() for m in _NAMED_CODE.finditer(title) if _BY_LOWER[m["state"].lower()] == state}
+    if state in _CITATION_PARSERS:
+        _, parser = _CITATION_PARSERS[state]
+        citations.update(parser(title, []))
+    if state in _TITLE_PATTERNS and states_in_title(title) == [state]:
+        citations.update(_TITLE_PATTERNS[state].findall(title))
+    return sorted(citations)
+
+
+class EmptyBody(ValueError):
+    """The response contained no document text to check."""
+
+
+def extract_citations(
+    state: str,
+    body_html: str,
+    *,
+    prose_dates: bool = True,
+    publication_date: str | None = None,
+    shared: bool = False,
+) -> tuple[list[str], str | None]:
     """Parse a document body for ``state``'s code citations and state effective date.
 
     Returns ``(sorted unique citations, ISO state effective date or None)``.
-    ``prose_dates=False`` reads the date from amendatory tables only.
-    Raises ``KeyError`` for a state without a parser (see :data:`CITATION_STATES`).
+    ``publication_date`` bounds dates inclusively. ``shared`` requires state-specific
+    evidence in multi-state documents. ``prose_dates=False`` restricts dates to tables.
+    Raises ``KeyError`` for an unsupported state or ``EmptyBody`` for textless HTML.
     """
-    parser = _CITATION_PARSERS[state]
+    _, parser = _CITATION_PARSERS[state]
     body = _Body()
     body.feed(body_html)
     body.close()
     text = " ".join(unescape("".join(body.text)).split())
+    if not text.strip(" |"):  # Ignore the block separators inserted by _Body.
+        raise EmptyBody("no document text")
     citations = sorted(set(parser(text, body.tables)))
-    return citations, _effective_date(text, body.tables, prose=prose_dates)
+    return citations, _effective_date(
+        state, text, body.tables, publication_date=publication_date, prose=prose_dates, shared=shared
+    )

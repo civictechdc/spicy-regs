@@ -53,6 +53,15 @@ _CATALOG_ALIAS = "reg_catalog"
 # Required environment variables for the catalog connection.
 _REQUIRED_ENV = ("R2_CATALOG_URI", "R2_CATALOG_WAREHOUSE", "R2_CATALOG_TOKEN")
 
+# DuckDB 1.5 rejects writes to partitioned Iceberg tables carrying
+# write.target-file-size-bytes or write.parquet.row-group-size-bytes unless
+# these settings are on; harmless on unpartitioned tables, skipped on versions
+# without them.
+_PARTITIONED_WRITE_GUARDS = (
+    "ignore_target_file_size_for_partitioned_tables",
+    "ignore_row_group_size_for_partitioned_tables",
+)
+
 
 def is_configured() -> bool:
     """True when every credential needed to reach the catalog is present."""
@@ -95,20 +104,32 @@ def _connect():
     token = getenv("R2_CATALOG_TOKEN", "")
 
     con = duckdb.connect()
-    # avro is installed explicitly before iceberg: DuckDB 1.5's iceberg extension
-    # pulls in `avro` to read Iceberg manifests and otherwise auto-installs it
-    # lazily during LOAD, a nested install that fails in sandboxes without a
-    # writable home directory. Provisioning it on the top-level path avoids that.
-    # Best-effort: older DuckDB (<1.5) has no separate avro extension, so ignore
-    # the error there and let iceberg use its bundled Avro path.
     try:
-        con.execute("INSTALL avro; LOAD avro;")
-    except duckdb.Error as avro_exc:
-        logger.info("avro not separately provisioned ({}); using iceberg's bundled path", avro_exc)
-    con.execute("INSTALL iceberg; LOAD iceberg;")
-    con.execute("INSTALL httpfs; LOAD httpfs;")
-    con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
-    con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+        # avro is installed explicitly before iceberg: DuckDB 1.5's iceberg extension
+        # pulls in `avro` to read Iceberg manifests and otherwise auto-installs it
+        # lazily during LOAD, a nested install that fails in sandboxes without a
+        # writable home directory. Provisioning it on the top-level path avoids that.
+        # Best-effort: older DuckDB (<1.5) has no separate avro extension, so ignore
+        # the error there and let iceberg use its bundled Avro path.
+        try:
+            con.execute("INSTALL avro; LOAD avro;")
+        except duckdb.Error as avro_exc:
+            logger.info("avro not separately provisioned ({}); using iceberg's bundled path", avro_exc)
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        con.execute("INSTALL httpfs; LOAD httpfs;")
+        for setting in _PARTITIONED_WRITE_GUARDS:
+            try:
+                con.execute(f"SET {setting} = true;")
+            except (duckdb.CatalogException, duckdb.InvalidInputException) as exc:
+                msg = str(exc).lower()
+                if "unrecognized configuration parameter" not in msg and "unknown configuration parameter" not in msg:
+                    raise
+                logger.debug("iceberg: skipping unsupported DuckDB setting {} ({})", setting, exc)
+        con.execute(f"CREATE OR REPLACE SECRET r2_catalog_secret (TYPE ICEBERG, TOKEN '{_sql_str(token)}');")
+        con.execute(f"ATTACH '{_sql_str(warehouse)}' AS {_CATALOG_ALIAS} (TYPE ICEBERG, ENDPOINT '{_sql_str(uri)}');")
+    except BaseException:
+        con.close()
+        raise
     return con
 
 
@@ -175,6 +196,24 @@ def _with_catalog_retry(what: str, work: Callable[[Any], _T]) -> _T:
 def _qualified(record_type: RecordType) -> str:
     """Fully-qualified catalog table identifier: ``alias."namespace"."name"``."""
     return f'{_schema_ref()}."{record_type.name}"'
+
+
+def _refuse_if_swap_pending(con, record_type: RecordType) -> None:
+    """Stop a merge or export while a :func:`dedupe_table` swap is unfinished.
+
+    The swap drops the live table before refilling it from the deduped sibling.
+    Writing in between would recreate the table empty, and an export would then
+    overwrite the public snapshot with only the newest rows.
+    """
+    marker = f'{_schema_ref()}."{record_type.name}_dedup_swap"'
+    try:
+        con.execute(f"SELECT 1 FROM {marker} LIMIT 1")
+    except Exception:
+        return
+    raise RuntimeError(
+        f"an interrupted rebuild of {record_type.name} is pending ({marker} exists); "
+        f"re-run the dedupe workflow for this table before merging or exporting it"
+    )
 
 
 def _ensure_table(con, record_type: RecordType) -> None:
@@ -304,24 +343,23 @@ def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
     """Write the full table back out as the public ``{name}.parquet`` snapshot.
 
     Reuses the published layout's sort + compression (zstd, sorted by
-    ``agency_code, modify_date`` for dockets) so downstream consumers — the CLI
-    ``download`` and the anonymous MCP server — see byte-for-byte the same shape
+    ``agency_code, modify_date`` plus the dedup key) with page indexes so downstream
+    consumers — the CLI ``download`` and the anonymous MCP server — see the same shape
     they do today. This is what makes the "dual model" work: Iceberg is the
     system of record, public Parquet is the read mirror.
     """
+    from spicy_regs.parquet_layout import write_query
+
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"{record_type.name}.parquet"
 
     sort_cols = [c for c in ("agency_code", "modify_date") if c in record_type.schema]
-    order_by = f"ORDER BY {', '.join(sort_cols)}" if sort_cols else ""
+    if record_type.dedup_key in record_type.schema and record_type.dedup_key not in sort_cols:
+        sort_cols.append(record_type.dedup_key)
+    quoted_sort_cols = ", ".join(f'"{c}"' for c in sort_cols)
+    order_by = f"ORDER BY {quoted_sort_cols}" if sort_cols else ""
 
-    con.execute(
-        f"""
-        COPY (SELECT * FROM {_qualified(record_type)} {order_by})
-        TO '{_sql_str(str(out_file))}'
-        (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
-        """
-    )
+    write_query(con.sql(f"SELECT * FROM {_qualified(record_type)} {order_by}"), out_file, row_group_size=100_000)
     return out_file
 
 
@@ -329,25 +367,25 @@ def _export_parquet(con, record_type: RecordType, output_dir: Path) -> Path:
 # flushes it. DuckDB's default (524,288) is sized for narrow rows; with comment
 # text and ~180 agencies open at once that buffering alone can exhaust the runner.
 _BUCKET_FLUSH_ROWS = 50_000
-# Rows per batch streamed from each agency's sort into the monolith writer; also
-# the monolith's row-group size, matching _export_parquet.
-_MONOLITH_BATCH_ROWS = 100_000
+# Stream small chunks into BufferedParquetWriter; row groups stay capped at 100k rows / 32 MiB.
+_MONOLITH_BATCH_ROWS = 4_096
+_MONOLITH_GROUP_ROWS = 100_000
 
 
 def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) -> Path:
     """Write ``{name}.parquet`` sorted by ``agency_code, modify_date`` without a global sort.
 
     Produces the same file as :func:`_export_parquet` (same columns, zstd, rows
-    ordered by agency_code with NULLs last, then modify_date) but bounds memory by
-    the largest agency rather than the whole table, which is what OOM'd the comments
-    mirror once the table passed ~27M rows:
+    ordered by agency_code with NULLs last, then modify_date and dedup key) but
+    bounds memory by the largest agency rather than the whole table, which is what
+    OOM'd the comments mirror once the table passed ~27M rows:
 
     1. One scan of the catalog table, bucketed to local Parquet by agency rank
        (``PARTITION_BY``). Ranks come from the same statement's ``DISTINCT``, so
        they match the rows written. The Iceberg table is unpartitioned, so scanning
        it once beats one filtered scan per agency.
-    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``
-       (spilling as needed) and stream them into a single ``ParquetWriter``. Each
+    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``,
+       then dedup key (spilling as needed) and stream them via ``write_queries``. Each
        bucket is deleted once appended, so local disk peaks at about twice the
        compressed table.
 
@@ -356,19 +394,18 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     """
     import shutil
 
-    import pyarrow as pa
-    import pyarrow.parquet as pq
+    from spicy_regs.parquet_layout import write_queries
 
     if "agency_code" not in record_type.schema or "modify_date" not in record_type.schema:
         return _export_parquet(con, record_type, output_dir)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"{record_type.name}.parquet"
-    tmp_file = out_file.with_suffix(".tmp.parquet")
     buckets_dir = output_dir / f".{record_type.name}_by_agency"
     shutil.rmtree(buckets_dir, ignore_errors=True)
 
     tbl = _qualified(record_type)
+    key = record_type.dedup_key
     col_list = ", ".join(f'"{c}"' for c in record_type.schema)
     con.execute(f"SET partitioned_write_flush_threshold={_BUCKET_FLUSH_ROWS}")
     try:
@@ -397,27 +434,21 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
             return _export_parquet(con, record_type, output_dir)
 
         logger.info("iceberg: writing {} sorted by agency across {} bucket(s)", out_file.name, len(buckets))
-        writer = None
-        try:
+
+        def _bucket_queries():
             for bucket in buckets:
                 glob = _sql_str(str(bucket / "*.parquet"))
-                reader = con.execute(
-                    f"SELECT {col_list} FROM read_parquet('{glob}', hive_partitioning=false) ORDER BY modify_date"
-                ).fetch_record_batch(_MONOLITH_BATCH_ROWS)
-                for batch in reader:
-                    if writer is None:
-                        writer = pq.ParquetWriter(tmp_file, batch.schema, compression="zstd")
-                    writer.write_table(pa.Table.from_batches([batch]), row_group_size=_MONOLITH_BATCH_ROWS)
+                yield con.sql(
+                    f"SELECT {col_list} FROM read_parquet('{glob}', hive_partitioning=false) "
+                    f'ORDER BY modify_date, "{key}"'
+                )
                 shutil.rmtree(bucket)
-        finally:
-            if writer is not None:
-                writer.close()
-        tmp_file.replace(out_file)
+
+        write_queries(_bucket_queries(), out_file, row_group_size=_MONOLITH_GROUP_ROWS, batch_size=_MONOLITH_BATCH_ROWS)
         return out_file
     finally:
         con.execute("RESET partitioned_write_flush_threshold")
         shutil.rmtree(buckets_dir, ignore_errors=True)
-        tmp_file.unlink(missing_ok=True)
 
 
 def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
@@ -436,12 +467,13 @@ def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Pat
     reason. Written atomically via a temp file so a crashed rebuild can't leave a
     half-written index in place.
     """
+    from spicy_regs.parquet_layout import write_query
+
     index_file = output_dir / "comments_index.parquet"
-    tmp_file = index_file.with_suffix(".tmp.parquet")
     output_dir.mkdir(parents=True, exist_ok=True)
-    con.execute(
-        f"""
-        COPY (
+    write_query(
+        con.sql(
+            f"""
             SELECT
                 agency_code,
                 TRIM(docket_id, '"') AS docket_id,
@@ -453,10 +485,10 @@ def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Pat
               AND agency_code IS NOT NULL
               AND docket_id IS NOT NULL
             GROUP BY 1, 2, 3, 4
-        ) TO '{_sql_str(str(tmp_file))}' (FORMAT PARQUET, COMPRESSION ZSTD);
-        """
+            """
+        ),
+        index_file,
     )
-    tmp_file.replace(index_file)
     return index_file
 
 
@@ -679,6 +711,7 @@ def merge_comments(staging_dir: Path, output_dir: Path, record_type: RecordType)
         return None
 
     def work(con) -> Path:
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         logger.info(
             "iceberg: MERGE {} staging file(s) into {}",
@@ -752,6 +785,7 @@ def export_public_comments(output_dir: Path, record_type: RecordType) -> dict[st
     con = _connect()
     try:
         _tune_for_export(con)
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         total = con.execute(f"SELECT count(*) FROM {_qualified(record_type)}").fetchone()[0]
         logger.info("iceberg: exporting {:,} catalog rows to the public comments mirror", total)
@@ -787,7 +821,7 @@ def audit_duplicates(con, record_type: RecordType) -> list[tuple[str, int, int]]
     return [(r[0], r[1], r[2]) for r in rows]
 
 
-def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
+def dedupe_table(con, record_type: RecordType, *, whole_table: bool = False) -> tuple[int, int]:
     """Collapse the catalog table to one row per ``dedup_key`` (latest modify_date).
 
     Builds a fresh deduped sibling table one agency at a time, then replaces the
@@ -821,6 +855,20 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
     healthy one: on 2026-09-13 a re-run rebuilt from a live table holding 103 of
     179 agencies and dropped the sibling that still held all of them (#197).
 
+    The rebuild is also how a table is compacted: every daily merge commits a new
+    data file plus delete files, and DuckDB's Iceberg engine has no
+    ``rewrite_data_files``/``expire_snapshots``, so without a rebuild every scan
+    keeps paying for every merge since the table was created.
+
+    ``whole_table=True`` is for a table small enough to hold in local memory (the
+    ~280k-row ``dockets``). It reads the live table once into a local temp table
+    and writes the sibling and the rebuilt live table as **one** commit each,
+    instead of one per agency. The per-agency path below exists because
+    ``comments`` (tens of millions of rows) OOMs the runner in a single statement;
+    for a small, heavily fragmented table it is the wrong trade, since each of
+    ~180 per-agency reads would re-scan every accumulated file and the result
+    would still be ~180 small files.
+
     Returns ``(rows_before, rows_after)``; ``rows_after`` equals the number of
     distinct keys when the rebuild succeeds.
     """
@@ -845,43 +893,48 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
     def _where(agency) -> str:
         return "agency_code IS NULL" if agency is None else f"agency_code = '{_sql_str(agency)}'"
 
-    def _copy_agency(agency, expected_rows: int) -> None:
-        # One agency's INSERT from the sibling, retried on a transient catalog
-        # error (the 2026-09-06 swap died on a single 502). Each INSERT is one
-        # Iceberg commit, so after a failure the agency holds either none of its
-        # rows or all of them; re-check before retrying so a commit that landed
-        # despite the error isn't inserted twice.
+    def _copy(where: str, expected_rows: int, label: str) -> None:
+        # One INSERT from the sibling (an agency's rows, or the whole table),
+        # retried on a transient catalog error (the 2026-09-06 swap died on a
+        # single 502). Each INSERT is one Iceberg commit, so after a failure the
+        # slice holds either none of its rows or all of them; re-check before
+        # retrying so a commit that landed despite the error isn't inserted twice.
         attempts = int(getenv("DEDUP_SWAP_RETRIES", "3"))
         for attempt in range(1, attempts + 1):
             try:
-                con.execute(
-                    f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {dedup_tbl} WHERE {_where(agency)};"
-                )
+                con.execute(f"INSERT INTO {tbl} ({col_list}) SELECT {col_list} FROM {dedup_tbl} WHERE {where};")
                 return
             except Exception as e:
-                have = con.execute(f"SELECT count(*) FROM {tbl} WHERE {_where(agency)}").fetchone()[0]
+                have = con.execute(f"SELECT count(*) FROM {tbl} WHERE {where}").fetchone()[0]
                 if have == expected_rows:
                     return
                 if have != 0 or attempt == attempts:
                     raise
-                logger.warning("iceberg: swap INSERT for {} failed ({}); retry {}/{}", agency, e, attempt, attempts - 1)
+                logger.warning("iceberg: swap INSERT for {} failed ({}); retry {}/{}", label, e, attempt, attempts - 1)
                 time.sleep(2**attempt)
 
     def _replace_live_from_sibling() -> int:
         # Swap without RENAME: rebuild the live table from the deduped sibling
-        # using DROP/CREATE/INSERT (per-agency, so no whole-table statement). The
+        # using DROP/CREATE/INSERT (per agency, or in one INSERT for a
+        # ``whole_table`` rebuild). The
         # sibling still holds every row throughout, so this is safe to re-run if
         # interrupted; the marker and then the sibling are dropped only once the
         # rebuilt row count matches.
         expected = con.execute(f"SELECT count(*) FROM {dedup_tbl}").fetchone()[0]
-        per_agency = con.execute(f"SELECT agency_code, count(*) FROM {dedup_tbl} GROUP BY agency_code").fetchall()
+        per_agency = (
+            []
+            if whole_table
+            else con.execute(f"SELECT agency_code, count(*) FROM {dedup_tbl} GROUP BY agency_code").fetchall()
+        )
         if not _exists(marker_tbl):
             con.execute(f"CREATE TABLE IF NOT EXISTS {marker_tbl} (expected_rows BIGINT);")
             con.execute(f"INSERT INTO {marker_tbl} VALUES ({int(expected)});")
         con.execute(f"DROP TABLE IF EXISTS {tbl};")
         con.execute(f"CREATE TABLE {tbl} ({col_defs});")
+        if whole_table:
+            _copy("TRUE", expected, "the whole table")
         for agency, n in per_agency:
-            _copy_agency(agency, n)
+            _copy(_where(agency), n, str(agency))
         rebuilt = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
         if rebuilt != expected:
             raise RuntimeError(
@@ -921,6 +974,31 @@ def dedupe_table(con, record_type: RecordType) -> tuple[int, int]:
                 f"partly-refilled interrupted swap. Refusing to discard the sibling — restore "
                 f"the live table from it before re-running."
             )
+
+    if whole_table:
+        # One read of the (possibly very fragmented) live table into local memory,
+        # then one commit for the sibling. Everything after reads the sibling.
+        local = f"_compact_{name}"
+        con.execute(f"CREATE OR REPLACE TEMP TABLE {local} AS SELECT {col_list} FROM {tbl};")
+        before = con.execute(f"SELECT count(*) FROM {local}").fetchone()[0]
+        con.execute(f"DROP TABLE IF EXISTS {dedup_tbl};")
+        con.execute(f"CREATE TABLE {dedup_tbl} ({col_defs});")
+        con.execute(
+            f"""
+            INSERT INTO {dedup_tbl} ({col_list})
+            SELECT {col_list}
+            FROM {local}
+            QUALIFY ROW_NUMBER() OVER (
+                PARTITION BY "{key}"
+                ORDER BY modify_date DESC NULLS LAST
+            ) = 1;
+            """
+        )
+        con.execute(f"DROP TABLE IF EXISTS {local};")
+        after = con.execute(f"SELECT count(*) FROM {dedup_tbl}").fetchone()[0]
+        logger.info("iceberg: swapping rebuilt {} into place in one commit ({:,} -> {:,} rows)", name, before, after)
+        _replace_live_from_sibling()
+        return before, after
 
     before = con.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
 
@@ -979,6 +1057,7 @@ def merge_and_export(staging_dir: Path, output_dir: Path, record_type: RecordTyp
         return None
 
     def work(con) -> Path:
+        _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         logger.info(
             "iceberg: MERGE {} staging file(s) into {}",

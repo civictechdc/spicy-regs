@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 from datetime import date
 
+import pyarrow.parquet as pq
+
 from spicy_regs.sources.federal_register import FederalRegisterReader
-from spicy_regs.transforms.build_federal_register import COLUMNS, _shape
+from spicy_regs.transforms.build_federal_register import _shape, build_federal_register
 
 _RAW_DOC = {
     "document_number": "2024-00001",
@@ -103,10 +105,9 @@ def test_split_with_missing_document_keeps_prior(tmp_path, monkeypatch):
     import shutil
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
     import pytest
 
-    from spicy_regs.transforms.build_federal_register import OUTPUT, _SCHEMA, build_federal_register, r2
+    from spicy_regs.transforms.build_federal_register import OUTPUT, _SCHEMA, r2
 
     target = tmp_path / OUTPUT
     pq.write_table(pa.Table.from_pylist([_shape(_RAW_DOC)], schema=_SCHEMA), target)
@@ -148,8 +149,9 @@ def test_split_counts_only_the_current_window_and_respects_the_cap(monkeypatch):
 
 def test_backfill_keeps_reused_numbers_and_daily_refresh_keeps_history(tmp_path, monkeypatch):
     import shutil
-    import pyarrow.parquet as pq
+
     import pyarrow as pa
+
     from spicy_regs.pipelines.rollups.federal_register import FederalRegisterRollup
     from spicy_regs.transforms.build_federal_register import _SCHEMA, r2
 
@@ -192,7 +194,8 @@ def test_backfill_keeps_reused_numbers_and_daily_refresh_keeps_history(tmp_path,
 
 def test_failed_or_incomplete_day_does_not_replace_prior(tmp_path, monkeypatch):
     import pytest
-    from spicy_regs.transforms.build_federal_register import build_federal_register, r2, OUTPUT
+
+    from spicy_regs.transforms.build_federal_register import OUTPUT, r2
 
     monkeypatch.setattr(r2, "download", lambda *_: False)
     target = tmp_path / OUTPUT
@@ -243,11 +246,12 @@ def test_reader_rejects_a_whole_empty_month(monkeypatch):
 
 def test_docket_id_survives_old_schema_and_refresh_by_issue(tmp_path, monkeypatch):
     import shutil
+
     import pyarrow as pa
-    import pyarrow.parquet as pq
     import pytest
+
     from spicy_regs.sources.federal_register import FIELDS
-    from spicy_regs.transforms.build_federal_register import _SCHEMA, build_federal_register, r2
+    from spicy_regs.transforms.build_federal_register import _SCHEMA, r2
 
     assert "regulations_dot_gov_info" in FIELDS
     field = "regulations_dot_gov_docket_id"
@@ -277,3 +281,13 @@ def test_docket_id_survives_old_schema_and_refresh_by_issue(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="docket_id"):
         build_federal_register(tmp_path)
     assert result.read_bytes() == old.read_bytes()
+
+
+def test_merge_without_a_prior_table(monkeypatch, tmp_path):
+    fetched = [{"document_number": "A", "publication_date": "2024-01-03", "title": "new A"}]
+    monkeypatch.setattr("spicy_regs.sources.r2.download", lambda *_: False)
+    monkeypatch.setattr(FederalRegisterReader, "iter_records", lambda self: iter(fetched))
+
+    out = pq.read_table(build_federal_register(tmp_path))
+
+    assert out.column("title").to_pylist() == ["new A"]

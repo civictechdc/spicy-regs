@@ -41,6 +41,7 @@ TABLES = (
     "docket_daily_comment_volume",
     "rulemaking_lifecycles",
     "fr_docket_links",
+    "docket_rins",
     "discovery_signals",
     "cfr_sections",
     "congress_bills",
