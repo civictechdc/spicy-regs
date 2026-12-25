@@ -251,6 +251,29 @@ Use `ORDER BY agenda_edition DESC` for a chronological list.
 Regular rollups default to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 full list and for what adding a new external source touches.
 
+### Recovering processed comments missing from the catalog
+
+Run **Reconcile processed comments** with an agency and optional docket.
+The workflow only audits. It lists processed Mirrulations keys whose comment
+IDs are absent from the Iceberg comments table. A row in `missing.csv` is
+a candidate for recovery. The audit cannot find keys the manifest never
+listed or explain earlier failures.
+
+Review the report and stop other catalog writers before applying a repair.
+Finish any interrupted dedupe swap first. An authorized operator can then
+run the script with the same scope and a fresh report directory.
+
+```sh
+uv run python scripts/reconcile_comments.py --agency CMS --docket CMS-2025-1393 --apply --reports cms-repair
+```
+
+The script checks for missing IDs again, reads up to 50,000 source records
+and inserts only verified, absent rows. It preserves existing comments and
+the manifest. If a record fails verification, the script writes `rejected.csv`
+and exits with an error. Other rows can still commit. Audit again after a
+failure or interruption. The nightly mirror publishes the recovered rows.
+Attachment text follows the usual backfill.
+
 ### Backfilling comment text
 
 The ETL fills `text_content` inline only for comments it processes fresh — the

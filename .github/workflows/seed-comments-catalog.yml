@@ -38,6 +38,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: comments-catalog-write
+  cancel-in-progress: false
+
 jobs:
   seed:
     runs-on: ubuntu-latest
