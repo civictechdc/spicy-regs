@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib
 import json
 from datetime import date
+from hashlib import sha256
 from unittest.mock import patch
 
 import httpx
@@ -22,6 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from spicy_regs.pipelines.rollups.unified_agenda import app
 from spicy_regs.sources import unified_agenda
 from spicy_regs.sources.unified_agenda import (
     UnifiedAgendaReader,
@@ -30,7 +32,7 @@ from spicy_regs.sources.unified_agenda import (
     discover_editions,
     probe_edition,
 )
-from spicy_regs.transforms.build_unified_agenda import COLUMNS, _SCHEMA, _prior_max_edition, _shape
+from spicy_regs.transforms.build_unified_agenda import _SCHEMA, COLUMNS, _prior_max_edition, _shape
 
 # ``spicy_regs.transforms`` re-exports the build *function* under the module's
 # name, so fetch the module itself to monkeypatch its globals.
@@ -420,7 +422,7 @@ def test_probe_uses_a_short_timeout():
 
 def test_reader_without_editions_discovers_latest(monkeypatch):
     monkeypatch.setattr(unified_agenda, "discover_editions", lambda **_kw: ("202604",))
-    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda self, ed: _FIXTURE_XML)
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda self, ed: _FIXTURE_XML.replace(b"202510", ed.encode()))
     reader = UnifiedAgendaReader()
     records = list(reader.iter_records())
     assert {r["agenda_edition"] for r in records} == {"202604"}
@@ -435,7 +437,8 @@ def test_reader_without_editions_discovers_latest(monkeypatch):
 def _write_prior(output_dir, editions: list[str], rins: tuple[str, ...] = ("0000-AA00",)) -> None:
     """Write a prior table with one row per (rin, edition), each RIN distinct within an edition."""
     rows = [
-        {c: None for c in COLUMNS} | {"rin": rin, "agenda_edition": ed, "title": f"prior {rin} {ed}"}
+        {c: None for c in COLUMNS}
+        | {"rin": rin, "agenda_edition": ed, "publication_id": ed, "title": f"prior {rin} {ed}"}
         for ed in editions
         for rin in rins
     ]
@@ -469,7 +472,7 @@ def test_build_fetches_editions_newer_than_stored(tmp_output, monkeypatch):
 
     def fake_download(self, ed):
         fetched.append(ed)
-        return _FIXTURE_XML
+        return _FIXTURE_XML.replace(b"202510", ed.encode())
 
     monkeypatch.setattr(build_mod, "discover_editions", fake_discover)
     monkeypatch.setattr(UnifiedAgendaReader, "_download", fake_download)
@@ -491,7 +494,7 @@ def test_build_fetches_editions_newer_than_stored(tmp_output, monkeypatch):
 def test_build_new_row_replaces_same_rin_and_edition(tmp_output, monkeypatch):
     # The prior already holds 2060-AV12 @ 202604; re-fetching it refreshes in place.
     _write_prior(tmp_output, ["202510", "202604"], rins=("2060-AV12",))
-    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda self, ed: _FIXTURE_XML)
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda self, ed: _FIXTURE_XML.replace(b"202510", ed.encode()))
     out = build_mod.build_unified_agenda(tmp_output, editions=("202604",))
     table = pq.read_table(out)
     # 202510/2060-AV12 (prior) + 202604/{2060-AV12, 1234-AB56} (new) = 3; no duplicate.
@@ -551,3 +554,141 @@ def test_build_fails_when_a_published_edition_downloads_empty(tmp_output, monkey
     assert not (tmp_output / build_mod.OUTPUT).exists()
     # Scratch files are cleaned up on the raise path too (no stale prior left behind).
     assert _scratch_left(tmp_output) == []
+
+
+@pytest.mark.parametrize(("filename", "edition"), [("202504", "202504"), ("2012", "201210")])
+def test_recover_one_edition_locally(tmp_output, monkeypatch, filename, edition):
+    _write_prior(tmp_output, ["202510"], rins=("2060-AV12",))
+    prior = tmp_output / "_ua_prior.parquet"
+    before = prior.read_bytes()
+    fetched = []
+
+    def download(self, label):
+        fetched.append(label)
+        return _FIXTURE_XML.replace(b"202510", edition.encode())
+
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", download)
+    monkeypatch.setattr(build_mod.r2, "upload_file", lambda *a, **kw: pytest.fail("unexpected upload"))
+    monkeypatch.setattr(build_mod.r2, "download", lambda *a, **kw: pytest.fail("unexpected prior download"))
+    out = tmp_output / "candidate"
+    args = ["recover", "--edition", filename, "--prior", str(prior), "--output-dir", str(out)]
+    app(args, result_action="return_value")
+    result = out / build_mod.OUTPUT
+    rows = pq.read_table(result).to_pylist()
+    assert rows[0] == pq.read_table(prior).to_pylist()[0]
+    assert len(rows) == 3 and all(row["publication_id"] == row["agenda_edition"] == edition for row in rows[1:])
+    with pytest.raises(FileExistsError):
+        app(args, result_action="return_value")
+    with pytest.raises(ValueError, match="already present"):
+        build_mod.recover_edition(edition=filename, prior=result, output_dir=tmp_output / "again")
+    assert fetched == [filename] and prior.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _FIXTURE_XML.replace(b"202510", b"202410", 1),
+        _FIXTURE_XML.replace(b"<PUBLICATION_ID>202510</PUBLICATION_ID>", b"", 1),
+        _FIXTURE_XML.replace(b"1234-AB56", b"2060-AV12"),
+        _FIXTURE_XML.replace(b"1234-AB56", b""),
+        _FIXTURE_XML.replace(b"</RIN>", b"</RIN><RIN>1234-AB56</RIN>", 1),
+        _FIXTURE_XML.replace(b"</PUBLICATION>", b"<PUBLICATION_ID>202410</PUBLICATION_ID></PUBLICATION>", 1),
+        None,
+    ],
+)
+def test_recovery_refuses_incomplete_or_substituted_editions(tmp_output, monkeypatch, payload):
+    _write_prior(tmp_output, ["202604"])
+    prior = tmp_output / "_ua_prior.parquet"
+    before = prior.read_bytes()
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda self, ed: payload)
+    with pytest.raises(UnifiedAgendaUnavailable):
+        build_mod.recover_edition(edition="202510", prior=prior, output_dir=tmp_output)
+    assert prior.read_bytes() == before
+    assert not (tmp_output / build_mod.OUTPUT).exists()
+
+
+def test_recovery_requires_a_valid_edition_and_prior_before_fetch(tmp_output, monkeypatch):
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda *a: pytest.fail("unexpected fetch"))
+    prior = tmp_output / "_ua_prior.parquet"
+    for edition in ("202505", "199404", "999910", "2012.xml"):
+        with pytest.raises(ValueError, match="YYYY"):
+            build_mod.recover_edition(edition=edition, prior=prior, output_dir=tmp_output)
+    with pytest.raises(FileNotFoundError):
+        build_mod.recover_edition(edition="202504", prior=prior, output_dir=tmp_output)
+    _write_prior(tmp_output, ["202510", "202510"])
+    with pytest.raises(ValueError, match="duplicate prior"):
+        build_mod.recover_edition(edition="202504", prior=prior, output_dir=tmp_output)
+
+
+@pytest.mark.parametrize("invalid", [{"rin": " "}, {"publication_id": "202410"}, {"agenda_edition": "202500"}])
+def test_recovery_rejects_bad_prior_identity(tmp_output, monkeypatch, invalid):
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda *a: pytest.fail("unexpected fetch"))
+    prior = tmp_output / "bad.parquet"
+    row = {"rin": "2060-AV12", "agenda_edition": "202510", "publication_id": "202510"} | invalid
+    pq.write_table(pa.Table.from_pylist([row], schema=_SCHEMA), prior)
+    with pytest.raises(ValueError, match="Invalid"):
+        build_mod.recover_edition(edition="202504", prior=prior, output_dir=tmp_output)
+
+
+def test_local_xml_limits_repair_to_exact_bytes_and_leaves_original(tmp_output, monkeypatch):
+    from xml.etree.ElementTree import ParseError
+
+    _write_prior(tmp_output, ["202510"])
+    prior = tmp_output / "_ua_prior.parquet"
+    xml = tmp_output / "edition.xml"
+    good = _FIXTURE_XML.replace(b"202510", b"200404")
+    original = good.replace(b"A Planned Rule", b"Department\x19s Rule")
+    xml.write_bytes(original)
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda *a: pytest.fail("unexpected fetch"))
+    args = ["recover", "--edition", "200404", "--prior", str(prior), "--xml", str(xml), "--output-dir", str(tmp_output)]
+    with pytest.raises(UnifiedAgendaUnavailable, match="Unrecognized"):
+        app(args, result_action="return_value")
+
+    # Pin this test file only. A modified export or any other control byte stays invalid.
+    digest = sha256(original).hexdigest()
+    monkeypatch.setitem(
+        unified_agenda._APOSTROPHES, "200404", (digest, len(original), original.index(b"\x19"), "2060-AV12")
+    )
+    for body, error in [(original + b" ", UnifiedAgendaUnavailable), (original.replace(b"\x19", b"\x01"), ParseError)]:
+        xml.write_bytes(body)
+        with pytest.raises(error):
+            app(args, result_action="return_value")
+        assert not (tmp_output / build_mod.OUTPUT).exists()
+    xml.write_bytes(original)
+    warnings = []
+    sink = unified_agenda.logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        app(args, result_action="return_value")
+    finally:
+        unified_agenda.logger.remove(sink)
+    assert xml.read_bytes() == original
+    assert "Department’s Rule" in pq.read_table(tmp_output / build_mod.OUTPUT, columns=["title"]).column(0).to_pylist()
+    assert digest in warnings[0] and sha256(original.replace(b"\x19", "’".encode())).hexdigest() in warnings[0]
+
+
+def test_recovery_preserves_source_dates_and_drops_impossible_projections(tmp_output, monkeypatch):
+    dates = ["07/00/2026", "04/00/3000", "02/30/2026", "01/31/0000", "12/00/9999", "04/34/2026"]
+    timetable = [{"date": raw} for raw in dates]
+    prior = tmp_output / "prior.parquet"
+    current = _shape(
+        {"rin": "1545-BS04", "agenda_edition": "202510", "publication_id": "202510", "timetable": timetable}
+    )
+    assert current["first_action_date"] == "2026-07-01" and current["next_action_date"] is None
+    pq.write_table(pa.Table.from_pylist([{**current, "next_action_date": "3000-04-01"}], schema=_SCHEMA), prior)
+    monkeypatch.setattr(UnifiedAgendaReader, "_download", lambda *_: _FIXTURE_XML.replace(b"202510", b"202504"))
+    out = build_mod.recover_edition(edition="202504", prior=prior, output_dir=tmp_output)
+    assert pq.read_table(out).to_pylist()[0] == current
+    assert json.loads(current["timetable_json"]) == timetable
+    assert pq.read_table(prior).to_pylist()[0]["next_action_date"] == "3000-04-01"
+
+
+def test_latest_edition_and_prior_rin_history_have_usable_row_group_bounds(tmp_output, monkeypatch):
+    _write_prior(tmp_output, ["202510", "202504", "202410"], rins=("1111-AA01", "2222-AA02"))
+    monkeypatch.setattr(build_mod, "_ROW_GROUP_SIZE", 2)
+    monkeypatch.setattr(build_mod, "discover_editions", lambda **_: ())
+    path = build_mod.build_unified_agenda(tmp_output)
+    with pq.ParquetFile(path) as result:
+        for i, field, value in [(0, "agenda_edition", "202510"), (1, "rin", "1111-AA01"), (2, "rin", "2222-AA02")]:
+            column = result.schema_arrow.get_field_index(field)
+            stats = result.metadata.row_group(i).column(column).statistics
+            assert stats.min == stats.max == value
