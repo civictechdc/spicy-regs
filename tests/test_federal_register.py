@@ -13,7 +13,7 @@ from datetime import date
 import pyarrow.parquet as pq
 
 from spicy_regs.sources.federal_register import FederalRegisterReader
-from spicy_regs.transforms.build_federal_register import _shape, build_federal_register
+from spicy_regs.transforms.build_federal_register import COLUMNS, _shape, build_federal_register
 
 _RAW_DOC = {
     "document_number": "2024-00001",
