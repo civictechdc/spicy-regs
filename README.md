@@ -116,9 +116,9 @@ Cross-source join keys: **RIN**, **CFR citation**, **UEI**, **`agency_code`**.
 RIN is a real key on the Federal Register / Unified Agenda side
 (`federal_register.regulation_id_numbers_json` ↔ `unified_agenda.rin`; the
 agenda is a single edition, so not every FR RIN matches), but it is rarely
-populated on regulations.gov. To get from a RIN to a docket, use
-`fr_docket_links`, which carries both `regulation_id_numbers_json` and
-`docket_id`, not `dockets.rin`.
+populated on regulations.gov. To get from a RIN to a docket, use `docket_rins`
+(the `(docket_id, rin)` link table derived from the Federal Register), not
+`dockets.rin`, which is single-valued and null on ~99.9% of dockets.
 Some sources are deliberately bounded or sampled; the data dictionary documents
 the scope of each. For example:
 

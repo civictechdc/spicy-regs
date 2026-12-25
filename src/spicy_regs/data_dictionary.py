@@ -53,6 +53,7 @@ TABLES: tuple[str, ...] = (
     "docket_daily_comment_volume",
     "rulemaking_lifecycles",
     "fr_docket_links",
+    "docket_rins",
     "discovery_signals",
     "cfr_sections",
     "congress_bills",
@@ -91,6 +92,7 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "docket_daily_comment_volume",
         "rulemaking_lifecycles",
         "fr_docket_links",
+        "docket_rins",
         "discovery_signals",
         "cfr_sections",
         "congress_bills",
@@ -219,6 +221,16 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("html_url", "VARCHAR"),
         ("pdf_url", "VARCHAR"),
         ("executive_order_number", "VARCHAR"),
+    ],
+    # Built by build_docket_rins: federal_register.docket_ids_json ×
+    # regulation_id_numbers_json exploded to the many-to-many (docket_id, rin)
+    # edge, with the FR publication that asserts it. Recovers the RINs a docket
+    # accumulates that single-valued dockets.rin loses.
+    "docket_rins": [
+        ("docket_id", "VARCHAR"),
+        ("rin", "VARCHAR"),
+        ("document_number", "VARCHAR"),
+        ("publication_date", "VARCHAR"),
     ],
     # Built by build_discovery_signals from documents.parquet; CURRENT_DATE-relative,
     # so rows change on every rebuild. One row per spiking agency.
