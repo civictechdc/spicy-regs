@@ -30,6 +30,7 @@ from spicy_regs.sources.unified_agenda import (
     UnifiedAgendaUnavailable,
     candidate_editions,
     discover_editions,
+    editions_since,
     probe_edition,
 )
 from spicy_regs.transforms.build_unified_agenda import _SCHEMA, COLUMNS, _prior_max_edition, _shape
@@ -268,6 +269,28 @@ def test_candidate_editions_bounded_and_well_formed():
     assert len(cands) == unified_agenda.MAX_LOOKBACK_EDITIONS
     assert all(len(c) == 6 and c.isdigit() and c[4:] in {"04", "10"} for c in cands)
     assert cands == sorted(cands, reverse=True)
+
+
+def test_editions_since_enumerates_spring_and_fall_oldest_first():
+    # From 2024 Spring through this year's Fall, oldest-first, both editions each year.
+    assert editions_since("202404", today=_TODAY) == [
+        "202404",
+        "202410",
+        "202504",
+        "202510",
+        "202604",
+        "202610",
+    ]
+    # The floor is inclusive and drops the same year's earlier edition.
+    assert editions_since("202410", today=_TODAY) == ["202410", "202504", "202510", "202604", "202610"]
+    # Single most-recent year.
+    assert editions_since("202604", today=_TODAY) == ["202604", "202610"]
+
+
+def test_editions_since_rejects_malformed_or_off_cycle_editions():
+    for bad in ("2016", "201601", "20160a", "201613"):
+        with pytest.raises(ValueError):
+            editions_since(bad, today=_TODAY)
 
 
 def test_probe_detects_xml_vs_html_error_page():

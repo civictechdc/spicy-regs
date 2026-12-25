@@ -20,8 +20,14 @@ class UnifiedAgendaRollup(RollupPipeline):
     inputs: ClassVar[tuple[str, ...]] = ()
     output: ClassVar[str] = "unified_agenda.parquet"
 
+    def __init__(self, *, editions: tuple[str, ...] | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.editions = editions
+
     def build(self, output_dir: Path) -> Path:
-        return build_unified_agenda(output_dir)
+        # editions=None (the cron default) discovers the latest; a backfill run
+        # (scripts/backfill_unified_agenda.py) passes an explicit historical set.
+        return build_unified_agenda(output_dir, editions=self.editions)
 
 
 app = make_rollup_app(UnifiedAgendaRollup)
