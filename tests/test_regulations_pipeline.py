@@ -444,9 +444,59 @@ def test_cli_main_builds_and_runs_pipeline(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(regulations, "RegulationsPipeline", _FakePipeline)
 
-    regulations.main(agency="EPA", skip_upload=True, since_year=2025)
+    regulations.main(agency="EPA", skip_upload=True, since_year=2025, batch_number=14, num_batches=15)
 
     assert captured["ran"] is True
     assert captured["kwargs"]["agency"] == "EPA"
     assert captured["kwargs"]["skip_upload"] is True
     assert captured["kwargs"]["since_year"] == 2025
+    assert captured["kwargs"]["batch_number"] == 14
+    assert captured["kwargs"]["num_batches"] == 15
+
+
+# --- batch slicing ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_agencies", [0, 5, 15, 327, 344, 500])
+def test_num_batches_partitions_every_agency_exactly_once(monkeypatch: pytest.MonkeyPatch, n_agencies: int) -> None:
+    """Balanced num_batches splitting covers 100% of agencies with no gaps or overlap,
+    regardless of how many agencies Mirrulations discovers (e.g. 344 > 15 * 22)."""
+    all_agencies = [f"AG{i:03d}" for i in range(n_agencies)]
+    monkeypatch.setattr(mirrulations, "discover_agencies", lambda: list(all_agencies))
+
+    num_batches = 15
+    chunks = [RegulationsPipeline(batch_number=b, num_batches=num_batches)._agencies() for b in range(num_batches)]
+    sizes = [len(c) for c in chunks]
+    assert max(sizes) - min(sizes) <= 1
+    assert [ag for chunk in chunks for ag in chunk] == all_agencies
+
+
+def test_fixed_batch_size_remains_supported_when_num_batches_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    all_agencies = [f"AG{i:02d}" for i in range(10)]
+    monkeypatch.setattr(mirrulations, "discover_agencies", lambda: list(all_agencies))
+
+    assert RegulationsPipeline(batch_number=0, batch_size=4)._agencies() == ["AG00", "AG01", "AG02", "AG03"]
+    assert RegulationsPipeline(batch_number=2, batch_size=4)._agencies() == ["AG08", "AG09"]
+    assert RegulationsPipeline(batch_number=3, batch_size=4)._agencies() == []
+
+
+@pytest.mark.parametrize(
+    ("batch_number", "batch_size", "num_batches", "match"),
+    [
+        (None, 45, 15, "num_batches requires batch_number"),
+        (-1, 45, 15, "batch_number must be non-negative"),
+        (0, 45, 0, "num_batches must be positive"),
+        (15, 45, 15, "must be < num_batches"),
+        (0, 0, None, "batch_size must be positive"),
+    ],
+)
+def test_invalid_batch_parameters_raise(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_number: int | None,
+    batch_size: int,
+    num_batches: int | None,
+    match: str,
+) -> None:
+    monkeypatch.setattr(mirrulations, "discover_agencies", lambda: ["A", "B", "C"])
+    with pytest.raises(ValueError, match=match):
+        RegulationsPipeline(batch_number=batch_number, batch_size=batch_size, num_batches=num_batches)._agencies()

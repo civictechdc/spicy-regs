@@ -63,6 +63,7 @@ class RegulationsPipeline(Pipeline):
         only_comments: bool = False,
         batch_number: int | None = None,
         batch_size: int = 45,
+        num_batches: int | None = None,
         full_refresh: bool = False,
         max_workers: int = 4,
         use_iceberg: bool = False,
@@ -78,6 +79,7 @@ class RegulationsPipeline(Pipeline):
         self.only_comments = only_comments
         self.batch_number = batch_number
         self.batch_size = batch_size
+        self.num_batches = num_batches
         self.full_refresh = full_refresh
         self.max_workers = max_workers
         self.use_iceberg = use_iceberg
@@ -280,9 +282,29 @@ class RegulationsPipeline(Pipeline):
         else:
             agencies = mirrulations.discover_agencies()
 
+        if self.num_batches is not None and self.batch_number is None:
+            raise ValueError("num_batches requires batch_number")
+
         if self.batch_number is not None:
-            start = self.batch_number * self.batch_size
-            agencies = agencies[start : start + self.batch_size]
+            if self.batch_number < 0:
+                raise ValueError(f"batch_number must be non-negative, got {self.batch_number}")
+            if self.num_batches is not None:
+                if self.num_batches <= 0:
+                    raise ValueError(f"num_batches must be positive, got {self.num_batches}")
+                if self.batch_number >= self.num_batches:
+                    raise ValueError(f"batch_number ({self.batch_number}) must be < num_batches ({self.num_batches})")
+                # Partition discovered agencies into `num_batches` contiguous chunks
+                # whose sizes differ by at most 1, so every agency lands in exactly
+                # one batch even as Mirrulations adds new agencies over time.
+                q, r = divmod(len(agencies), self.num_batches)
+                start = self.batch_number * q + min(self.batch_number, r)
+                end = start + q + (1 if self.batch_number < r else 0)
+                agencies = agencies[start:end]
+            else:
+                if self.batch_size <= 0:
+                    raise ValueError(f"batch_size must be positive, got {self.batch_size}")
+                start = self.batch_number * self.batch_size
+                agencies = agencies[start : start + self.batch_size]
         return agencies
 
     def _download_existing(self, output_dir: Path, record_types: list[RecordType]) -> None:
@@ -354,6 +376,10 @@ def main(
     only_comments: Annotated[bool, Parameter(help="Only process comments")] = False,
     batch_number: Annotated[int | None, Parameter(help="Batch number (0-indexed)")] = None,
     batch_size: Annotated[int, Parameter(help="Agencies per batch")] = 45,
+    num_batches: Annotated[
+        int | None,
+        Parameter(help="Split discovered agencies evenly across this many batches (overrides --batch-size)"),
+    ] = None,
     full_refresh: Annotated[bool, Parameter(help="Ignore manifest + existing output")] = False,
     max_workers: Annotated[int, Parameter(help="Agencies processed in parallel")] = 4,
     use_iceberg: Annotated[
@@ -383,6 +409,7 @@ def main(
         only_comments=only_comments,
         batch_number=batch_number,
         batch_size=batch_size,
+        num_batches=num_batches,
         full_refresh=full_refresh,
         max_workers=max_workers,
         use_iceberg=use_iceberg,

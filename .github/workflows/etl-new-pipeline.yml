@@ -29,11 +29,13 @@ name: ETL (new pipeline)
 # a single dropped trigger still leaves the day covered — the incremental manifest
 # makes the second run cheap because it skips everything the first already ingested.
 #
-# Coverage: `--batch-size 22` (22 * 15 = 330 slots >= the ~327 discovered agencies)
-# so no agency falls off the end. The old `21 * 15 = 315` left the alphabetical
-# tail (USOPC..WHD, including VA, USPS, USTR, VETS, USUHS) in no batch at all — 12
-# agencies that were NEVER ingested. If the agency count ever exceeds 330, bump the
-# batch size (or add matrix entries); a batch that slices past the end is a no-op.
+# Coverage: `--num-batches 15` splits whatever agencies Mirrulations discovers
+# evenly across the 15 matrix slots (sizes differ by at most 1) so no agency can
+# ever fall off the end as Mirrulations grows. Fixed `--batch-size` bit us twice:
+# `21 * 15 = 315` missed 12 agencies (USOPC..WHD), and once Mirrulations grew
+# from ~327 to 344 agencies, `22 * 15 = 330` missed 14 agencies (USMINT..WHD,
+# including VA, USTR, USPS, WHD, WCPO). Dynamic partitioning eliminates that
+# cap permanently.
 #
 # workflow_dispatch: a one-off run. `batch_number` runs just that batch; otherwise
 # (e.g. a single `--agency`) it runs once with no batch slicing. `skip_upload`
@@ -56,7 +58,7 @@ on:
         default: ''
         type: string
       batch_number:
-        description: 'Batch number (0-indexed); leave empty to run one job over all agencies'
+        description: 'Batch number (0-indexed, 0-14); leave empty to run one job over all agencies'
         required: false
         default: ''
         type: string
@@ -118,11 +120,11 @@ jobs:
             echo 'matrix={"batch":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]}' >> "$GITHUB_OUTPUT"
             echo 'skip_upload=false' >> "$GITHUB_OUTPUT"
             echo 'use_iceberg=true' >> "$GITHUB_OUTPUT"
-            echo "Scheduled sweep: all 15 batches (batch-size 22)"
+            echo "Scheduled sweep: all 15 batches (dynamic split across all discovered agencies)"
           else
             if [ -n "$BATCH_NUMBER" ]; then
-              if ! printf '%s' "$BATCH_NUMBER" | grep -Eq '^[0-9]+$'; then
-                echo "batch_number must be a non-negative integer, got: $BATCH_NUMBER" >&2
+              if ! printf '%s' "$BATCH_NUMBER" | grep -Eq '^[0-9]+$' || [ "$BATCH_NUMBER" -ge 15 ]; then
+                echo "batch_number must be an integer in 0..14, got: $BATCH_NUMBER" >&2
                 exit 1
               fi
               echo "matrix={\"batch\":[$BATCH_NUMBER]}" >> "$GITHUB_OUTPUT"
@@ -202,7 +204,7 @@ jobs:
           if [ -n "$AGENCY" ]; then ARGS+=(--agency "$AGENCY"); fi
           if [ -n "$SINCE_YEAR" ]; then ARGS+=(--since-year "$SINCE_YEAR"); fi
           # BATCH == -1 is the "no batch slicing" sentinel (single dispatch run).
-          if [ "$BATCH" != "-1" ]; then ARGS+=(--batch-number "$BATCH" --batch-size 22); fi
+          if [ "$BATCH" != "-1" ]; then ARGS+=(--batch-number "$BATCH" --num-batches 15); fi
           if [ "$FULL_REFRESH" = "true" ]; then ARGS+=(--full-refresh); fi
           if [ "$SKIP_UPLOAD" = "true" ]; then ARGS+=(--skip-upload); else ARGS+=(--no-skip-upload); fi
           if [ "$USE_ICEBERG" = "true" ]; then ARGS+=(--use-iceberg); fi
