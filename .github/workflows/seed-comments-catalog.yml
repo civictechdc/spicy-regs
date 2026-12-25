@@ -32,11 +32,6 @@ on:
         required: false
         default: false
         type: boolean
-      upload_index:
-        description: 'Publish the rebuilt comments_index.parquet to R2 after loading'
-        required: false
-        default: false
-        type: boolean
 
 concurrency:
   group: comments-catalog-write
@@ -88,9 +83,6 @@ jobs:
           fi
           if [ "${{ inputs.append }}" = "true" ]; then
             ARGS="$ARGS --append"
-          fi
-          if [ "${{ inputs.upload_index }}" = "true" ]; then
-            ARGS="$ARGS --upload-index"
           fi
           echo "Running: uv run python scripts/seed_comments_catalog.py $ARGS"
           uv run python scripts/seed_comments_catalog.py $ARGS

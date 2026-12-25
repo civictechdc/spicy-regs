@@ -35,7 +35,7 @@ from spicy_regs.manifest import Manifest, save_failed_keys
 from spicy_regs.pipelines.base import Pipeline
 from spicy_regs.pipelines.staging import stage_agencies
 from spicy_regs.schemas import RECORD_TYPES, RecordType
-from spicy_regs.sources import iceberg, immutable_publish, mirrulations, r2
+from spicy_regs.sources import iceberg, mirrulations, r2
 from spicy_regs.sources.derived_text import DerivedCommentText
 from spicy_regs.transforms import (
     Chain,
@@ -177,14 +177,6 @@ class RegulationsPipeline(Pipeline):
         elif any(staged.values()):
             logger.info("Uploading to R2...")
             r2.upload_dataset(output_dir, [rt.name for rt in record_types if rt.name != "comments"])
-            # Comments: the MERGE wrote the rows through the catalog (not under
-            # the public comments/ prefix), so only the refreshed index needs
-            # publishing here; publish-comments-mirror regenerates the rest.
-            if staged.get("comments", 0) > 0:
-                index_file = output_dir / "comments_index.parquet"
-                if index_file.exists():
-                    logger.info("Uploading refreshed comments index (Iceberg path)...")
-                    immutable_publish.publish_table_generation(index_file, "comments_index")
 
         logger.info("Done!")
 
@@ -234,7 +226,7 @@ class RegulationsPipeline(Pipeline):
                 failures.transient = retry.transient
                 failures.parse.extend(retry.parse)
             write_staging(agency, comment_rt.name, records, staging_dir, comment_rt.schema)
-            iceberg.merge_comments(staging_dir, output_dir, comment_rt)
+            iceberg.merge_comments(staging_dir, comment_rt)
             rmtree(staging_dir / comment_rt.name, ignore_errors=True)
             # Exclude still-failing transient keys from the manifest so the next
             # run re-lists them; parse failures stay recorded (marked processed).
@@ -297,8 +289,7 @@ class RegulationsPipeline(Pipeline):
         """Fetch existing output from R2 so an incremental run appends to it.
 
         Monolithic ``{type}.parquet`` files are pulled whole. Comments live in
-        the catalog, and ``iceberg.merge_comments`` rebuilds the index from the
-        whole table, so there is nothing to prime for them.
+        the catalog, so there is nothing to prime for them.
         """
         for rt in record_types:
             if rt.name == "comments":
@@ -319,8 +310,8 @@ class RegulationsPipeline(Pipeline):
         When ``use_iceberg`` is set, the ``dockets`` table is routed through the
         R2 Data Catalog (Iceberg ``MERGE INTO`` + public Parquet export) instead
         of the whole-file ``merge_staging_files`` rewrite. ``comments`` always go
-        through :func:`iceberg.merge_comments` (row-level upsert into the catalog
-        + index rebuild, no monolithic export); ``run`` refuses comments without
+        through :func:`iceberg.merge_comments`. The mirror job exports their
+        public files together. ``run`` refuses comments without
         ``use_iceberg``. ``documents`` stay on the existing whole-file path until
         the Iceberg flow is vetted for them.
         """
@@ -344,9 +335,7 @@ class RegulationsPipeline(Pipeline):
             iceberg.merge_and_export(staging_dir, output_dir, RECORD_TYPES[name])
 
         if "comments" in names and staged.get("comments", 0) > 0:
-            # Row-level upsert into the catalog table (the read surface) and
-            # rebuild the index; the caller publishes only the refreshed index.
-            iceberg.merge_comments(staging_dir, output_dir, RECORD_TYPES["comments"])
+            iceberg.merge_comments(staging_dir, RECORD_TYPES["comments"])
 
 
 # --- CLI / run file --------------------------------------------------------

@@ -79,25 +79,25 @@ class TestUploadShrinkGuard:
     def test_allows_upload_when_new_file_is_larger(self, tmp_path, monkeypatch):
         """Normal incremental growth should succeed."""
         self._setup_env(monkeypatch)
-        _, uploads = self._mock_r2_client(monkeypatch, remote_size=1_000_000)
+        client, uploads = self._mock_r2_client(monkeypatch, remote_size=1_000_000)
 
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 1_100_000)
 
-        upload_to_r2(local)
+        upload_r2._upload_file(client, "spicy-regs", local, local.name, comments_release="test")
         assert len(uploads) == 1
 
     def test_blocks_upload_on_catastrophic_shrink(self, tmp_path, monkeypatch):
         """Reproduces the March 2026 incident: 3.3 GB → 8 MB is a 0.003
         ratio, far below the 0.5 default. Must raise and not upload."""
         self._setup_env(monkeypatch)
-        _, uploads = self._mock_r2_client(monkeypatch, remote_size=3_300_000_000)
+        client, uploads = self._mock_r2_client(monkeypatch, remote_size=3_300_000_000)
 
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 8_000_000)
 
         with pytest.raises(RuntimeError, match="shrink"):
-            upload_to_r2(local)
+            upload_r2._upload_file(client, "spicy-regs", local, local.name, comments_release="test")
 
         assert uploads == []
 
@@ -117,12 +117,12 @@ class TestUploadShrinkGuard:
         """Recovery flows need to bypass the guard."""
         self._setup_env(monkeypatch)
         monkeypatch.setenv("R2_ALLOW_SHRINK", "1")
-        _, uploads = self._mock_r2_client(monkeypatch, remote_size=3_300_000_000)
+        client, uploads = self._mock_r2_client(monkeypatch, remote_size=3_300_000_000)
 
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 8_000_000)
 
-        upload_to_r2(local)
+        upload_r2._upload_file(client, "spicy-regs", local, local.name, comments_release="test")
         assert len(uploads) == 1
 
     def test_custom_shrink_threshold_from_env(self, tmp_path, monkeypatch):
@@ -130,11 +130,11 @@ class TestUploadShrinkGuard:
         change. 0.9 means the new file must be at least 90% of the old."""
         self._setup_env(monkeypatch)
         monkeypatch.setenv("R2_MIN_SIZE_RATIO", "0.9")
-        _, uploads = self._mock_r2_client(monkeypatch, remote_size=1_000_000)
+        client, uploads = self._mock_r2_client(monkeypatch, remote_size=1_000_000)
 
         local = tmp_path / "comments.parquet"
         local.write_bytes(b"x" * 800_000)  # 0.8 ratio, below 0.9
 
         with pytest.raises(RuntimeError, match="shrink"):
-            upload_to_r2(local)
+            upload_r2._upload_file(client, "spicy-regs", local, local.name, comments_release="test")
         assert uploads == []

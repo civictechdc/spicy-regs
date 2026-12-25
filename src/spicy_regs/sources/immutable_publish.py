@@ -383,14 +383,15 @@ def _commit_swap(
         r2._assert_upload_safe(upload.size_bytes, remote_size, guard_key)
 
     def _upload(upload: PendingUpload, remote_key: str, cache_control: str) -> None:
-        r2.upload_file(
+        r2._upload_file(
+            client,
+            bucket,
             upload.local_path,
             remote_key,
             ingested_at=ingested_at,
             cache_control=cache_control,
             purge=False,
             extra_metadata={"sha256": upload.sha256},
-            client=client,
             check_shrink=False,
         )
 

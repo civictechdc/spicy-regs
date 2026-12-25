@@ -19,13 +19,8 @@ of :mod:`spicy_regs.sources.r2`:
 * :func:`merge_and_export` — ensure the table exists, MERGE the per-agency
   staging Parquet in, then export a public ``{name}.parquet`` snapshot so the
   no-credentials CLI / MCP read path keeps working (the "dual model").
-* :func:`merge_comments` — the comments variant. Comments are tens of millions
-  of rows, so there is no monolithic ``comments.parquet`` snapshot to keep
-  fresh; the catalog table *is* the read surface (the MCP server queries it
-  directly when the catalog is configured). Instead of exporting the whole
-  table, this MERGEs the staged rows and rebuilds the tiny
-  ``comments_index.parquet`` (per-partition row counts) that the feed summary
-  and agency rollups read for comment counts.
+* :func:`merge_comments` — upsert comments in the catalog. Only the mirror
+  export builds the public index, from the exact file it publishes.
 
 Credentials are read from the environment, alongside the existing ``R2_*`` vars:
 
@@ -392,11 +387,10 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     bounds memory by the largest agency rather than the whole table, which is what
     OOM'd the comments mirror once the table passed ~27M rows:
 
-    1. One scan of the catalog table, bucketed to local Parquet by agency rank
-       (``PARTITION_BY``). Ranks come from the same statement's ``DISTINCT``, so
-       they match the rows written. The Iceberg table is unpartitioned, so scanning
-       it once beats one filtered scan per agency.
-    2. Bucket by bucket in rank order: sort that agency's rows by ``modify_date``,
+    1. One scan of the catalog table, bucketed to local Parquet by agency.
+       Hex preserves UTF-8 byte order and keeps paths safe without reading the
+       entire catalog again to rank distinct agency codes.
+    2. Bucket by bucket in agency order: sort that agency's rows by ``modify_date``,
        then dedup key (spilling as needed) and stream them via ``write_queries``. Each
        bucket is deleted once appended, so local disk peaks at about twice the
        compressed table.
@@ -406,7 +400,9 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     """
     import shutil
 
-    from spicy_regs.parquet_layout import write_queries
+    import pyarrow as pa
+
+    from spicy_regs.parquet_layout import write_queries, write_table
 
     if "agency_code" not in record_type.schema or "modify_date" not in record_type.schema:
         return _export_parquet(con, record_type, output_dir)
@@ -421,29 +417,21 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
     col_list = ", ".join(f'"{c}"' for c in record_type.schema)
     con.execute(f"SET partitioned_write_flush_threshold={_BUCKET_FLUSH_ROWS}")
     try:
-        # NULL agency_code ranks last, matching ORDER BY's default NULLS LAST.
+        # The prefix distinguishes an empty string from NULL, which sorts last.
         con.execute(
             f"""
             COPY (
-                WITH ranks AS (
-                    SELECT agency_code,
-                           row_number() OVER (ORDER BY agency_code NULLS LAST) AS _bucket
-                    FROM (SELECT DISTINCT agency_code FROM {tbl})
-                )
-                SELECT t.*, r._bucket
-                FROM {tbl} t
-                JOIN ranks r ON t.agency_code IS NOT DISTINCT FROM r.agency_code
+                SELECT *, coalesce('0' || hex(agency_code), '1') AS _bucket
+                FROM {tbl}
             ) TO '{_sql_str(str(buckets_dir))}'
             (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (_bucket), ROW_GROUP_SIZE 10000);
             """
         )
-        buckets = sorted(
-            (p for p in buckets_dir.glob("_bucket=*") if p.is_dir()),
-            key=lambda p: int(p.name.split("=", 1)[1]),
-        )
+        buckets = sorted(p for p in buckets_dir.glob("_bucket=*") if p.is_dir())
         if not buckets:
-            # Empty table: nothing to bucket, but still publish a schema-correct file.
-            return _export_parquet(con, record_type, output_dir)
+            # Do not reopen a possibly advanced catalog for an empty export.
+            write_table(pa.table({name: pa.array([], type=pa.string()) for name in record_type.schema}), out_file)
+            return out_file
 
         logger.info("iceberg: writing {} sorted by agency across {} bucket(s)", out_file.name, len(buckets))
 
@@ -463,44 +451,27 @@ def _export_parquet_by_agency(con, record_type: RecordType, output_dir: Path) ->
         shutil.rmtree(buckets_dir, ignore_errors=True)
 
 
-def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
-    """Rebuild ``comments_index.parquet`` from the catalog comments table.
-
-    The index is the small per-``(agency_code, docket_id, year, month)`` row-count
-    artifact that ``build_feed_summary`` / ``build_agency_rollups`` read instead
-    of scanning the full comments table. With comments living in the catalog
-    there is no partitioned ``comments/`` tree to count, so the index is derived
-    straight from the table — keeping the (agency_code, docket_id, year, month,
-    row_count) schema of the retired partition-tree index. It counts catalog
-    rows only; it is not a listing of files on R2 (#201).
-
-    ``year`` / ``month`` come from ``posted_date`` to match the partitioning the
-    legacy path used; ``docket_id`` is trimmed of stray quotes for the same
-    reason. Written atomically via a temp file so a crashed rebuild can't leave a
-    half-written index in place.
+def comments_index_sql(source: str) -> str:
+    """The public counting rule, shared with the mirror verification job (#201)."""
+    return f"""
+        SELECT agency_code,
+               TRIM(docket_id, '"') AS docket_id,
+               EXTRACT(YEAR FROM CAST(posted_date AS TIMESTAMP))::BIGINT AS year,
+               EXTRACT(MONTH FROM CAST(posted_date AS TIMESTAMP))::BIGINT AS month,
+               COUNT(*)::BIGINT AS row_count
+        FROM {source}
+        WHERE posted_date IS NOT NULL AND agency_code IS NOT NULL AND docket_id IS NOT NULL
+        GROUP BY 1, 2, 3, 4
     """
+
+
+def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
+    """Seed audit only. The public mirror derives both counts from a frozen file."""
     from spicy_regs.parquet_layout import write_query
 
     index_file = output_dir / "comments_index.parquet"
     output_dir.mkdir(parents=True, exist_ok=True)
-    write_query(
-        con.sql(
-            f"""
-            SELECT
-                agency_code,
-                TRIM(docket_id, '"') AS docket_id,
-                EXTRACT(YEAR FROM CAST(posted_date AS TIMESTAMP))::BIGINT AS year,
-                EXTRACT(MONTH FROM CAST(posted_date AS TIMESTAMP))::BIGINT AS month,
-                CAST(COUNT(*) AS BIGINT) AS row_count
-            FROM {_qualified(record_type)}
-            WHERE posted_date IS NOT NULL
-              AND agency_code IS NOT NULL
-              AND docket_id IS NOT NULL
-            GROUP BY 1, 2, 3, 4
-            """
-        ),
-        index_file,
-    )
+    write_query(con.sql(comments_index_sql(_qualified(record_type))), index_file)
     return index_file
 
 
@@ -727,21 +698,14 @@ def upsert_comment_text(con, record_type: RecordType, agency: str, updates) -> N
         _drop_temp_tables(con, "_uct_updates", "_uct_replacement")
 
 
-def merge_comments(staging_dir: Path, output_dir: Path, record_type: RecordType) -> Path | None:
-    """Upsert staged comments into the catalog, then rebuild the comments index.
-
-    Unlike :func:`merge_and_export`, this does **not** write a monolithic
-    ``comments.parquet`` — the comments table is too large to re-export on every
-    run, and the catalog is the read surface. Returns the path to the refreshed
-    ``comments_index.parquet`` (which the pipeline publishes to R2), or ``None``
-    when there was nothing staged.
-    """
+def merge_comments(staging_dir: Path, record_type: RecordType) -> None:
+    """Upsert staged rows. The public mirror owns the index and its publication."""
     staging_files = _staging_files(staging_dir, record_type)
     if not staging_files:
         logger.info("iceberg: no staging files for {}; skipping merge", record_type.name)
-        return None
+        return
 
-    def work(con) -> Path:
+    def work(con) -> None:
         _refuse_if_swap_pending(con, record_type)
         _ensure_table(con, record_type)
         logger.info(
@@ -752,11 +716,8 @@ def merge_comments(staging_dir: Path, output_dir: Path, record_type: RecordType)
         _merge(con, staging_files, record_type)
         total = con.execute(f"SELECT count(*) FROM {_qualified(record_type)}").fetchone()[0]
         logger.info("iceberg: {} now holds {:,} rows", record_type.name, total)
-        index_file = _build_comments_index(con, record_type, output_dir)
-        logger.info("iceberg: rebuilt comments index at {}", index_file)
-        return index_file
 
-    return _with_catalog_retry(f"merge {record_type.name}", work)
+    _with_catalog_retry(f"merge {record_type.name}", work)
 
 
 # DuckDB settings for the full-table mirror export. A global sort of the comments
@@ -797,33 +758,16 @@ def _tune_for_export(con) -> None:
 
 
 def export_public_comments(output_dir: Path, record_type: RecordType) -> dict[str, Path]:
-    """Rebuild the public comments read-mirror from the catalog.
+    """Freeze the catalog once and derive the monthly index and daily chart from that file."""
+    from spicy_regs.transforms.build_docket_daily_comment_volume import build_mirror_counts
 
-    The browser UI can't reach the credentialed catalog, so it reads comments as
-    public Parquet on R2. :func:`merge_comments` only republishes the tiny index,
-    so the public monolith + per-agency tree the UI reads otherwise go stale. This
-    regenerates that mirror from the catalog — the write-side system of record —
-    restoring the dual model for comments:
-
-    * ``comments.parquet``       — the flat monolith the UI full-scans
-    * ``comments_index.parquet`` — per-partition row counts
-
-    The caller derives the per-agency tree the UI reads for scoped queries
-    (``comments/agency/agency_code={X}/part-0.parquet``) from the monolith via
-    :func:`spicy_regs.transforms.partition_comments`. Returns the written paths
-    keyed ``"comments"`` and ``"index"``.
-    """
     con = _connect()
     try:
         _tune_for_export(con)
         _refuse_if_swap_pending(con, record_type)
-        _ensure_table(con, record_type)
-        total = con.execute(f"SELECT count(*) FROM {_qualified(record_type)}").fetchone()[0]
-        logger.info("iceberg: exporting {:,} catalog rows to the public comments mirror", total)
         monolith = _export_parquet_by_agency(con, record_type, output_dir)
-        index_file = _build_comments_index(con, record_type, output_dir)
-        logger.info("iceberg: wrote public monolith {} and index {}", monolith, index_file)
-        return {"comments": monolith, "index": index_file}
+        index, daily = build_mirror_counts(con, monolith)
+        return {"comments": monolith, "index": index, "daily": daily}
     finally:
         con.close()
 
