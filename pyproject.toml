@@ -10,7 +10,7 @@ dependencies = [
     "pyarrow",
     "tqdm",
     "httpx",
-    "duckdb>=1.5,<2", # >=1.5 required for spec-compliant Iceberg manifest headers (duckdb-iceberg#799); <2 avoids DuckDB 2.0 Python API breaks
+    "duckdb>=1.5.5,<2", # >=1.5.5,<2 required for atomic Iceberg REST catalog MERGE INTO (MOR positional deletes) and spec-compliant manifest headers
     "pandas",
     "cyclopts",
     "loguru",
