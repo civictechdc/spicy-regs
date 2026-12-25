@@ -30,7 +30,7 @@ def _row_group_sizes(path: Path) -> list[int]:
 
 def test_writer_defaults_and_option_overrides(tmp_path):
     table = pa.table({"id": [1, 2]})
-    with patch.object(pq.ParquetWriter, "__init__", autospec=True, wraps=pq.ParquetWriter.__init__) as init_spy:
+    with patch.object(pq.ParquetWriter, "__init__", autospec=True, side_effect=pq.ParquetWriter.__init__) as init_spy:
         write_table(table, tmp_path / "default.parquet")
         assert init_spy.call_args.kwargs["compression"] == "zstd"
         assert init_spy.call_args.kwargs["compression_level"] == 3
@@ -211,7 +211,9 @@ def test_buffered_writer_packs_without_recounting_and_flushes_oversized(tmp_path
     assert size_spy.call_count == 10
 
     wide = pa.table({"id": [1, 2, 3], "comment": ["a", "x" * 4096, None]})
-    with patch.object(pq.ParquetWriter, "write_table", autospec=True, wraps=pq.ParquetWriter.write_table) as write_spy:
+    with patch.object(
+        pq.ParquetWriter, "write_table", autospec=True, side_effect=pq.ParquetWriter.write_table
+    ) as write_spy:
         with BufferedParquetWriter(tmp_path / "wide.parquet", wide.schema, max_bytes=1024) as writer:
             writer.write_table(wide)
             assert [call.args[1].num_rows for call in write_spy.call_args_list] == [1, 1]
