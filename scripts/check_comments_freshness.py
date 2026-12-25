@@ -215,7 +215,10 @@ def _check_daily(con, client, expected: str) -> bool:
 
 def _check_public(agency: str | None, rows_where: str, limit: int) -> int:
     """Check the selected public objects even when the catalog has moved on."""
-    with httpx.Client(timeout=60) as client, duckdb.connect(config={"threads": 2, "memory_limit": "6GB"}) as con:
+    with (
+        httpx.Client(timeout=60, follow_redirects=True) as client,
+        duckdb.connect(config={"threads": 2, "memory_limit": "6GB"}) as con,
+    ):
         response = client.get(f"{mcp_server.R2_BASE_URL}/comments_index.parquet")
         response.raise_for_status()
         index = pq.ParquetFile(pa.BufferReader(response.content)).read()

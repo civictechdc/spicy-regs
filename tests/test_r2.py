@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import spicy_regs.sources.immutable_publish as immutable_publish
 import spicy_regs.sources.r2 as r2
 from spicy_regs.transforms import partition_comments
 from spicy_regs.transforms.build_docket_daily_comment_volume import build_mirror_counts
@@ -26,22 +27,24 @@ def test_download_delegates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_upload_dataset_uploads_existing_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """upload_dataset publishes the existing {type}.parquet files (+ manifest)."""
+    """upload_dataset publishes {type}.parquet via table generations and manifest.parquet via upload_file."""
     (tmp_path / "dockets.parquet").write_bytes(b"d")
     (tmp_path / "documents.parquet").write_bytes(b"x")
     (tmp_path / "manifest.parquet").write_bytes(b"m")
     # comments.parquet intentionally absent — it's published as partitions.
 
-    uploaded: list[Path] = []
-    monkeypatch.setattr(r2, "upload_file", lambda p, remote_key=None: uploaded.append(p))
+    generations: list[tuple[Path, str]] = []
+    manifest_uploads: list[Path] = []
+    monkeypatch.setattr(immutable_publish, "publish_table_generation", lambda p, t, **_: generations.append((p, t)))
+    monkeypatch.setattr(r2, "upload_file", lambda p, remote_key=None: manifest_uploads.append(p))
 
     r2.upload_dataset(tmp_path, ["dockets", "documents", "comments"])
 
-    assert set(uploaded) == {
-        tmp_path / "dockets.parquet",
-        tmp_path / "documents.parquet",
-        tmp_path / "manifest.parquet",
+    assert set(generations) == {
+        (tmp_path / "dockets.parquet", "dockets"),
+        (tmp_path / "documents.parquet", "documents"),
     }
+    assert manifest_uploads == [tmp_path / "manifest.parquet"]
 
 
 class _CommentsStore:
@@ -388,11 +391,11 @@ def test_upload_dataset_raises_when_an_upload_fails(tmp_path: Path, monkeypatch:
     (tmp_path / "dockets.parquet").write_bytes(b"d")
     (tmp_path / "documents.parquet").write_bytes(b"x")
 
-    def fake_upload(path: Path, remote_key: str | None = None) -> None:
+    def fake_publish(path: Path, table_name: str) -> None:
         if path.name == "dockets.parquet":
             raise RuntimeError("Refusing to upload dockets.parquet: would shrink remote")
 
-    monkeypatch.setattr(r2, "upload_file", fake_upload)
+    monkeypatch.setattr(immutable_publish, "publish_table_generation", fake_publish)
 
     with pytest.raises(RuntimeError, match="dockets.parquet"):
         r2.upload_dataset(tmp_path, ["dockets", "documents"])
@@ -403,10 +406,10 @@ def test_upload_dataset_reports_every_failure(tmp_path: Path, monkeypatch: pytes
     (tmp_path / "dockets.parquet").write_bytes(b"d")
     (tmp_path / "documents.parquet").write_bytes(b"x")
 
-    def fake_upload(path: Path, remote_key: str | None = None) -> None:
+    def fake_publish(path: Path, table_name: str) -> None:
         raise RuntimeError(f"boom: {path.name}")
 
-    monkeypatch.setattr(r2, "upload_file", fake_upload)
+    monkeypatch.setattr(immutable_publish, "publish_table_generation", fake_publish)
 
     with pytest.raises(RuntimeError) as excinfo:
         r2.upload_dataset(tmp_path, ["dockets", "documents"])
@@ -419,6 +422,7 @@ def test_upload_dataset_reports_every_failure(tmp_path: Path, monkeypatch: pytes
 
 def test_upload_dataset_is_a_noop_with_nothing_to_publish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty publish set must not blow up on max_workers=0."""
+    monkeypatch.setattr(immutable_publish, "publish_table_generation", lambda p, table_name: None)
     monkeypatch.setattr(r2, "upload_file", lambda p, remote_key=None: None)
 
     r2.upload_dataset(tmp_path, ["dockets"])
@@ -436,3 +440,139 @@ def test_upload_preserves_ingestion_metadata(tmp_path, monkeypatch):
     path.write_bytes(b"data")
     r2.upload_file(path, ingested_at="2026-10-28T12:00:00+00:00")
     assert client.upload_file.call_args.kwargs["ExtraArgs"]["Metadata"] == {"ingested-at": "2026-10-28T12:00:00+00:00"}
+
+
+def test_upload_file_cache_control_purge_and_extra_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    _upload_env(monkeypatch)
+    client = MagicMock()
+    purged: list[list[str]] = []
+    monkeypatch.setattr(r2, "get_r2_client", lambda: client)
+    monkeypatch.setattr(r2, "_get_remote_size", lambda *a, **k: None)
+    monkeypatch.setattr(r2, "purge_urls", lambda urls: purged.append(urls))
+    local_path = tmp_path / "dockets.parquet"
+    local_path.write_bytes(b"data")
+
+    r2.upload_file(local_path)
+    default_extra = client.upload_file.call_args.kwargs["ExtraArgs"]
+    assert default_extra["CacheControl"] == "public, no-cache, must-revalidate"
+    assert "Metadata" not in default_extra
+    assert purged == [["https://data.spicy-regs.dev/dockets.parquet"]]
+
+    purged.clear()
+    monkeypatch.setenv("R2_CACHE_CONTROL", "no-store")
+    immutable_cc = immutable_publish.IMMUTABLE_CACHE_CONTROL
+    r2.upload_file(
+        local_path,
+        "generations/dockets/dockets-0123456789ab.parquet",
+        ingested_at="2026-12-07T12:00:00Z",
+        cache_control=immutable_cc,
+        purge=False,
+        extra_metadata={"sha256": "a" * 64},
+    )
+    override_extra = client.upload_file.call_args.kwargs["ExtraArgs"]
+    assert override_extra["CacheControl"] == immutable_cc
+    assert purged == []
+    assert override_extra["Metadata"] == {"sha256": "a" * 64, "ingested-at": "2026-12-07T12:00:00Z"}
+
+
+def test_upload_file_reuses_client_and_skips_shrink_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    _upload_env(monkeypatch)
+    shared_client = MagicMock()
+    monkeypatch.setattr(r2, "get_r2_client", lambda: pytest.fail("should reuse passed client"))
+    monkeypatch.setattr(r2, "_get_remote_size", lambda *a, **k: pytest.fail("should skip shrink check"))
+    monkeypatch.setattr(r2, "purge_urls", lambda urls: None)
+    local_path = tmp_path / "dockets.parquet"
+    local_path.write_bytes(b"data")
+
+    r2.upload_file(local_path, "dockets.parquet", client=shared_client, check_shrink=False, purge=False)
+    assert shared_client.upload_file.call_count == 1
+
+
+def test_get_r2_client_creates_distinct_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    sessions: list[object] = []
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            sessions.append(self)
+
+        def client(self, service: str, **kwargs: object) -> tuple[object, str, dict[str, object]]:
+            return (self, service, kwargs)
+
+    monkeypatch.setattr(r2.boto3.session, "Session", _FakeSession)
+    first = r2.get_r2_client()
+    second = r2.get_r2_client()
+
+    assert len(sessions) == 2
+    assert first[0] is not second[0]
+    assert first[1] == "s3"
+
+
+def test_commit_comments_index_composes_with_immutable_publish_and_skips_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shape 2A end-to-end: immutable_publish writes manifests + legacy aliases,
+    commit_comments_index stamps ETags on the index last (even when unchanged
+    members skipped re-upload), and check_comments_freshness --public passes."""
+    from botocore.exceptions import ClientError
+
+    class _DualStore(_CommentsStore):
+        def put_object(self, *, Bucket, Key, Body, Metadata=None, **kwargs):
+            if "IfMatch" in kwargs:
+                if Key not in self.objects or self.head_object(Bucket=Bucket, Key=Key)["ETag"] != kwargs["IfMatch"]:
+                    raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            if kwargs.get("IfNoneMatch") == "*" and Key in self.objects:
+                raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
+            self.objects[Key] = (Body, dict(Metadata or {}))
+            self.writes.append(Key)
+            return {"ETag": sha256(Body).hexdigest()}
+
+        def delete_object(self, *, Bucket, Key):
+            self.objects.pop(Key, None)
+
+    _upload_env(monkeypatch)
+    monkeypatch.setenv("R2_ENDPOINT", "https://example.org")
+    monkeypatch.setenv("R2_ALLOW_SHRINK", "1")
+    monkeypatch.delenv("COMMENTS_MIRROR_DAILY", raising=False)
+    store = _DualStore()
+    monkeypatch.setattr(r2, "get_r2_client", lambda: store)
+    monkeypatch.setattr(r2, "purge_urls", lambda *_: None)
+
+    initial = tmp_path / "initial.parquet"
+    pq.write_table(pa.table({"agency_code": ["A"], "row_count": [2]}), initial)
+    store.objects[r2.COMMENTS_INDEX] = (initial.read_bytes(), {})
+
+    root = tmp_path / "candidate"
+    parts = _candidate(root, "2025-01-31T22:00:00-05:00")
+    prior = tmp_path / "prior.parquet"
+    check = _public_check(store, tmp_path, monkeypatch)
+
+    def publish(ts: str) -> None:
+        etag = r2.comments_baseline(prior)
+        immutable_publish.publish_agency_shards(root, parts, ingested_at=ts)
+        immutable_publish.publish_table_generation(
+            root / "comments.parquet", "comments", ingested_at=ts, touch_manifest_on_noop=True
+        )
+        stamped = r2.commit_comments_index(root, parts, prior_etag=etag, ingested_at=ts)
+        immutable_publish.publish_table_generation(
+            stamped, "comments_index", ingested_at=ts, write_legacy_alias=False
+        )
+
+    publish("2026-12-24T01:00:00+00:00")
+    assert "generations/comments/manifest.json" in store.objects
+    assert "comments/agency/manifest.json" in store.objects
+    assert "generations/comments_index/manifest.json" in store.objects
+    assert check() == 0
+
+    # Second run with identical files skips re-uploading comments.parquet and all shards,
+    # still refreshes the heartbeat manifest, and passes --public verification.
+    store.writes.clear()
+    publish("2026-12-25T01:00:00+00:00")
+    assert "comments.parquet" not in store.writes
+    assert all(p.relative_to(root).as_posix() not in store.writes for p in parts)
+    assert "generations/comments/manifest.json" in store.writes
+    assert r2.COMMENTS_INDEX in store.writes
+    assert check() == 0

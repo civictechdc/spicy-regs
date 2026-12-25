@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
 """Publish the public comments read-mirror from the Iceberg catalog.
 
-Export the catalog once. Build monthly counts, daily counts and agency files
-from that exact Parquet file. Only this job publishes the index. Ingestion and seed
+Export the catalog once. Build monthly counts, daily counts, and per-agency
+shards from that exact frozen Parquet file, then publish immutable generations
+and legacy aliases together:
+
+* ``comments/agency/agency_code={X}/part-<sha12>.parquet`` + ``manifest.json``
+  (plus legacy ``part-0.parquet``) — per-agency tree
+* ``comments.parquet`` + ``generations/comments/manifest.json`` — flat monolith
+  (also the freshness heartbeat for ``check_rollup_freshness``)
+* ``comments_index.parquet`` + ``generations/comments_index/manifest.json`` —
+  committed last with ``IfMatch`` and every member's verified ETag
+
+Only this job publishes ``comments_index.parquet``. Ingestion and seed
 operations can advance the catalog without changing the published baseline.
-COMMENTS_MIRROR_DAILY=true transfers the daily file to this job. Keep it off
-until immutable storage and full-release restoration are qualified.
+``COMMENTS_MIRROR_DAILY=true`` transfers ``docket_daily_comment_volume.parquet``
+to this job.
 
 Reads the catalog (``R2_CATALOG_*``) and writes public Parquet (``R2_*``). It is
 read-only against the catalog; the only writes are the public mirror files. Runs
@@ -32,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -39,7 +50,7 @@ from loguru import logger
 
 from spicy_regs.pipelines.rollups.docket_daily_comment_volume import check_row_floor
 from spicy_regs.schemas.regulations import RECORD_TYPES
-from spicy_regs.sources import iceberg, r2
+from spicy_regs.sources import iceberg, immutable_publish, r2
 from spicy_regs.transforms import partition_comments
 from spicy_regs.transforms.build_docket_daily_comment_volume import AGENCY_ROWS
 
@@ -191,13 +202,33 @@ def main() -> int:
 
     # 2. Derive the per-agency tree the UI reads for scoped queries from that monolith.
     partition_comments(output_dir)
+    agency_files = r2.comments_partitions(result["index"])
 
     if args.skip_upload:
-        r2.comments_partitions(result["index"])
         logger.info("--skip-upload set; mirror left in {}", output_dir)
         return 0
 
-    r2.upload_comments_mirror(output_dir, prior_etag=prior_etag)
+    # 3. Publish agency shards, optional daily chart, and the monolith through
+    # immutable_publish (skipping unchanged files while keeping legacy aliases'
+    # sha256 metadata and manifests fresh), then commit comments_index.parquet
+    # last with IfMatch and every member's verified ETag before archiving the
+    # stamped index generation.
+    ingested_at = datetime.now(timezone.utc).isoformat()
+    immutable_publish.publish_agency_shards(output_dir, agency_files, ingested_at=ingested_at)
+    if r2.mirror_owns_daily():
+        immutable_publish.publish_table_generation(
+            result["daily"], "docket_daily_comment_volume", ingested_at=ingested_at
+        )
+    immutable_publish.publish_table_generation(
+        result["comments"], "comments", ingested_at=ingested_at, touch_manifest_on_noop=True
+    )
+    stamped_index = r2.commit_comments_index(
+        output_dir, agency_files, prior_etag=prior_etag, ingested_at=ingested_at
+    )
+    immutable_publish.publish_table_generation(
+        stamped_index, "comments_index", ingested_at=ingested_at, write_legacy_alias=False
+    )
+    logger.info("Published comments mirror: {} partition(s) + monolith + stamped index", len(agency_files))
     return 0
 
 

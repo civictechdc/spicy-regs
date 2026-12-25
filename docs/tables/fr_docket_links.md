@@ -2,15 +2,15 @@
 
 # `fr_docket_links`
 
-The Federal Register ↔ docket bridge: each `federal_register` row's `docket_ids_json` array exploded to one row per (docket_id, FR document), carrying the FR display columns. Use this instead of an `ILIKE` scan over `federal_register.docket_ids_json` — it is sorted by `docket_id`, so `WHERE docket_id = ?` prunes row groups. This is the practical join from regulations.gov to the Federal Register, since `documents.fr_doc_num` is populated on only ~1% of rules. Built by `build_fr_docket_links`.
+Look up Federal Register documents by docket. Every nonblank printed label keeps its position, including duplicates. When the API supplies a different Regulations.gov docket ID, it gets its own row. Agency-wide `_FRDOC_` collections stay on the source document. A shared ID alone does not prove two documents belong to the same rulemaking.
 
 - **Parquet file:** `fr_docket_links.parquet`
 - **Queryable via MCP `query_sql`:** Yes
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `docket_id` | `VARCHAR` | One docket ID extracted from the FR document's `docket_ids_json` array. |
-| `document_number` | `VARCHAR` | Federal Register document number (joins `federal_register.document_number`). |
+| `docket_id` | `VARCHAR` | One verbatim printed label or separately supplied Regulations.gov docket ID. Some printed labels contain multiple identifiers. |
+| `document_number` | `VARCHAR` | Federal Register document number. Join to `federal_register` on both `document_number` and `publication_date`. |
 | `title` | `VARCHAR` | FR document title. |
 | `abstract` | `VARCHAR` | FR document abstract. |
 | `document_type` | `VARCHAR` | FR type: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`. |
@@ -20,8 +20,10 @@ The Federal Register ↔ docket bridge: each `federal_register` row's `docket_id
 | `comments_close_on` | `VARCHAR` | Comment period close date, when the document carries one. |
 | `signing_date` | `VARCHAR` | Signing date, for presidential documents. |
 | `agency_slugs` | `VARCHAR` | Federal Register agency slugs for the issuing agencies. |
-| `docket_ids_json` | `VARCHAR` | The full original docket-ID array, retained so consumers can see the other IDs this FR document links to. |
+| `docket_ids_json` | `VARCHAR` | Original array of printed docket labels, before any separately supplied ID. |
 | `regulation_id_numbers_json` | `VARCHAR` | RINs (JSON array) claimed by the FR document — the RIN-side join key for a rulemaking. |
 | `html_url` | `VARCHAR` | federalregister.gov HTML permalink. |
 | `pdf_url` | `VARCHAR` | Federal Register PDF URL. |
 | `executive_order_number` | `VARCHAR` | Executive order number, for presidential documents. |
+| `docket_source_ordinal` | `BIGINT` | Zero-based position in `docket_ids_json`. Null for a separately supplied ID absent from the array. |
+| `link_source` | `VARCHAR` | Either `printed`, `regulations_dot_gov_info` or `both` for an exact match. |

@@ -116,9 +116,9 @@ Cross-source join keys: **RIN**, **CFR citation**, **UEI**, **`agency_code`**.
 RIN is a real key on the Federal Register / Unified Agenda side
 (`federal_register.regulation_id_numbers_json` ↔ `unified_agenda.rin`; the
 agenda is a single edition, so not every FR RIN matches), but it is rarely
-populated on regulations.gov. To get from a RIN to a docket, use
-`fr_docket_links`, which carries both `regulation_id_numbers_json` and
-`docket_id`, not `dockets.rin`.
+populated on regulations.gov. To get from a RIN to a docket, use `docket_rins`
+(the `(docket_id, rin)` link table derived from the Federal Register), not
+`dockets.rin`, which is single-valued and null on ~99.9% of dockets.
 Some sources are deliberately bounded or sampled; the data dictionary documents
 the scope of each. For example:
 
@@ -207,6 +207,30 @@ Useful flags (`uv run run-pipeline --help` for the full list):
 | `--chunk-size 50000` | Bounded-memory comment ingest for very large agencies |
 | `--no-enrich-text` | Skip filling comment `text_content` from Mirrulations' pre-extracted attachment text |
 
+### Repair a Federal Register date range
+
+The daily job revisits the last seven days relative to the published table. To recover
+older issues, open **Rollup — federal_register**, set both inclusive dates, and start
+with **Skip R2 upload** checked. For the 1994–1999 gap, use `1994-01-01` through
+`1999-12-31`. A smaller range can be retried independently. Leave both dates empty
+to run the normal refresh. To rehearse locally with the public table as the prior,
+set `R2_PUBLIC_URL` and run
+
+```sh
+FR_SINCE=1994-01-01 FR_UNTIL=1999-12-31 uv run run-rollup-federal-register --skip-upload
+```
+
+A repair needs the prior publication. It updates matching pairs of document number
+and publication date and keeps other rows. Check issue dates and counts against
+the source before publishing. An empty repair, incomplete day or failed page stops
+the build. When the script splits a request into shorter date ranges, their counts
+must add up to the original total. A capped total sets a minimum instead.
+If the counts disagree, the previous file stays in place. The error identifies
+the shorter range that failed. Rerun the entire original range once the source
+recovers. After publication, refresh docket links and state program approvals
+from the new table.
+Join on both `document_number` and `publication_date` when linking records.
+
 ### Rollups
 
 Rollups are decoupled from the main ETL — each is its own console script and its
@@ -217,8 +241,62 @@ uv run run-rollup-feed-summary        # derived from the core R2 tables
 uv run run-rollup-federal-register    # ingests an external API → its own Parquet
 ```
 
-Each defaults to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+The Unified Agenda job checks for editions newer than the last one stored.
+If a spring edition appears after the fall edition, recover it separately.
+Choose one file from the [Reginfo edition list](https://www.reginfo.gov/public/do/eAgendaXmlReport)
+and start with a copy of the complete published table.
+
+```sh
+uv run run-rollup-unified-agenda recover --edition 202504 \
+  --prior current/unified_agenda.parquet --output-dir candidate
+```
+
+This command writes `candidate/unified_agenda.parquet` locally and never
+uploads. It refuses an existing output file or an edition already present
+in the prior table. Check the new rows before using this file as the next
+`--prior`. For the file ending in `_2012.xml`, use `--edition 2012`. Its
+records identify the edition as `201210`.
+
+Pass `--xml path/to/REGINFO_RIN_DATA_202504.xml` to use a saved original
+instead of downloading it. The two known 2004 files each have an invalid
+byte inside a possessive. For those exact files, the reader treats the
+byte as an apostrophe in memory. It logs the rule number, byte position
+and both SHA-256 hashes. The original stays unchanged.
+
+Use `timetable_json` to see the original schedule. A day of `00` means only
+the month is known. The convenience date columns use the first of the month.
+They omit impossible dates and years outside 1900 through 2100. Recovery
+also recalculates invalid dates carried over from older files.
+
+The file keeps the latest edition together, then groups older records by
+Regulation Identifier Number (RIN) so a reader can skip unrelated rows.
+Use `ORDER BY agenda_edition DESC` for a chronological list.
+
+Regular rollups default to `--skip-upload`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
 full list and for what adding a new external source touches.
+
+### Recovering processed comments missing from the catalog
+
+Run **Reconcile processed comments** with an agency and optional docket.
+The workflow only audits. It lists processed Mirrulations keys whose comment
+IDs are absent from the Iceberg comments table. A row in `missing.csv` is
+a candidate for recovery. The audit cannot find keys the manifest never
+listed or explain earlier failures.
+
+Review the report and stop other catalog writers before applying a repair.
+Finish any interrupted dedupe swap first. An authorized operator can then
+run the script with the same scope and a fresh report directory.
+
+```sh
+uv run python scripts/reconcile_comments.py --agency CMS --docket CMS-2025-1393 --apply --reports cms-repair
+```
+
+The script checks for missing IDs again, reads up to 50,000 source records
+and inserts only verified, absent rows. It preserves existing comments and
+the manifest. If a record fails verification, the script writes `rejected.csv`
+and exits with an error. Other rows can still commit. Audit again after a
+failure or interruption. The nightly mirror publishes the recovered rows.
+Attachment text follows the usual backfill.
 
 ### Backfilling comment text
 
@@ -293,6 +371,25 @@ uv run --group docs mkdocs serve    # preview at 127.0.0.1:8000
 
 Edit descriptions in `data_dictionary/descriptions.yaml`. CI fails if they drift
 from the schema.
+
+### Publishing versioned files
+
+Each `manifest.json` names the files a reader should open. The upload script
+claims `manifest.json.writer` beside it before reading the previous manifest.
+The claim lasts through cleanup. Only one script can hold it at a time.
+A second writer should retry the full publication after the first finishes.
+This guard covers one manifest. Keep a single job in charge of related tables
+and stop older upload scripts that bypass the guard.
+
+If cleanup fails, the new release stays available. The script saves failed
+keys in the writer file and retries them next time, even on an unchanged
+release. It skips any file the current release or its retained history uses.
+
+A process that stops abruptly can leave a nonempty `owner` in the writer
+file. Claims never expire automatically. Pause writers for that manifest,
+confirm the previous process has stopped and check its last upload before
+clearing the owner. Preserve the `retry` list and use `If-Match` with the
+writer file's current ETag. If the version changed, stop and check again.
 
 ## Use it from an AI assistant
 

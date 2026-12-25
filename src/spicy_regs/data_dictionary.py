@@ -53,6 +53,7 @@ TABLES: tuple[str, ...] = (
     "docket_daily_comment_volume",
     "rulemaking_lifecycles",
     "fr_docket_links",
+    "docket_rins",
     "discovery_signals",
     "cfr_sections",
     "congress_bills",
@@ -91,6 +92,7 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "docket_daily_comment_volume",
         "rulemaking_lifecycles",
         "fr_docket_links",
+        "docket_rins",
         "discovery_signals",
         "cfr_sections",
         "congress_bills",
@@ -200,8 +202,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("final_date", "DATE"),
         ("days", "BIGINT"),
     ],
-    # Built by build_fr_docket_links: federal_register.docket_ids_json exploded to
-    # one row per (docket_id, FR document), carrying FR display columns.
+    # Keep each printed occurrence and mark separately supplied docket IDs.
     "fr_docket_links": [
         ("docket_id", "VARCHAR"),
         ("document_number", "VARCHAR"),
@@ -219,6 +220,18 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("html_url", "VARCHAR"),
         ("pdf_url", "VARCHAR"),
         ("executive_order_number", "VARCHAR"),
+        ("docket_source_ordinal", "BIGINT"),
+        ("link_source", "VARCHAR"),
+    ],
+    # Built by build_docket_rins: federal_register.docket_ids_json ×
+    # regulation_id_numbers_json exploded to the many-to-many (docket_id, rin)
+    # edge, with the FR publication that asserts it. Recovers the RINs a docket
+    # accumulates that single-valued dockets.rin loses.
+    "docket_rins": [
+        ("docket_id", "VARCHAR"),
+        ("rin", "VARCHAR"),
+        ("document_number", "VARCHAR"),
+        ("publication_date", "VARCHAR"),
     ],
     # Built by build_discovery_signals from documents.parquet; CURRENT_DATE-relative,
     # so rows change on every rebuild. One row per spiking agency.
@@ -287,8 +300,8 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("source_file", "VARCHAR"),
         ("url", "VARCHAR"),
     ],
-    # Built by build_state_program_approvals from federal_register (plus VA/MD
-    # document bodies for the citation columns); one row per document and state.
+    # Built by build_state_program_approvals from federal_register and supported
+    # document bodies. One row per document number, publication date and state.
     "state_program_approvals": [
         ("document_number", "VARCHAR"),
         ("publication_date", "VARCHAR"),
@@ -302,6 +315,12 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("state_citations_json", "VARCHAR"),
         ("state_effective_date", "VARCHAR"),
         ("html_url", "VARCHAR"),
+        ("citation_parser_version", "BIGINT"),
+        ("title_sha256", "VARCHAR"),
+        ("title_citations_json", "VARCHAR"),
+        ("body_status", "VARCHAR"),
+        ("body_evidence_json", "VARCHAR"),
+        ("body_due_at", "VARCHAR"),
     ],
     # Built by build_va_townhall from the Virginia Regulatory Town Hall crawl.
     # Mirrors ACTION_SCHEMA / STAGE_SCHEMA / COMMENT_SCHEMA there.
@@ -384,6 +403,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("subtype", "VARCHAR"),
         ("executive_order_number", "VARCHAR"),
         ("modify_date", "VARCHAR"),
+        ("regulations_dot_gov_docket_id", "VARCHAR"),
     ],
     # Ingested from the SAM.gov Entity API v4 (build_sam_entities); list-level
     # fields only, all stored as VARCHAR. Keyed by uei (Unique Entity ID).

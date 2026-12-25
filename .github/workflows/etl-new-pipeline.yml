@@ -77,9 +77,9 @@ on:
         type: boolean
 
 concurrency:
-  # Serialize every writer to the Iceberg `comments` table. The upsert is a
-  # DELETE + INSERT (DuckDB's Iceberg engine has no MERGE INTO), which is not
-  # safe under concurrent writers, so two overlapping runs can duplicate rows.
+  # Serialize every writer to the Iceberg `comments` table. Even with atomic
+  # MERGE INTO (DuckDB >= 1.5.5), serializing writers avoids optimistic-concurrency
+  # commit retries across overlapping batches.
   # `max-parallel: 1` only serializes batches within one run; this group also
   # keeps two ETL runs (the redundant 06:25/18:25 sweeps, or a dispatch over a
   # scheduled run) — and the dedupe/backfill workflows, which share this group —

@@ -14,6 +14,7 @@ where a transient download error produced an empty local file that overwrote the
 3.3 GB historical ``comments.parquet`` on R2.
 """
 
+import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -154,8 +155,8 @@ def download(remote_key: str, local_path: Path) -> bool:
 
 
 def get_r2_client():
-    """Create a boto3 client configured for R2."""
-    return boto3.client(
+    """Create a thread-safe boto3 client configured for R2."""
+    return boto3.session.Session().client(
         "s3",
         endpoint_url=getenv("R2_ENDPOINT"),
         aws_access_key_id=getenv("R2_ACCESS_KEY_ID"),
@@ -223,6 +224,11 @@ def upload_file(
     remote_key: str | None = None,
     *,
     ingested_at: str | None = None,
+    cache_control: str | None = None,
+    purge: bool = True,
+    extra_metadata: dict[str, str] | None = None,
+    client: Any = None,
+    check_shrink: bool = True,
 ) -> None:
     """Publish a single file to R2 (remote key defaults to the filename).
 
@@ -231,6 +237,11 @@ def upload_file(
     :func:`_assert_upload_safe`). This guards against the failure mode
     where an upstream error produces a near-empty local file that
     would otherwise silently wipe production data.
+
+    Pass ``cache_control`` (overrides ``R2_CACHE_CONTROL``), ``purge=False``,
+    ``extra_metadata``, a reusable ``client``, and ``check_shrink=False``
+    (when the caller already validated shrink guards) for batch or
+    content-addressed immutable publishing.
     """
     key = local_path.name if remote_key is None else remote_key
     if key in {"comments.parquet", COMMENTS_INDEX} or key.startswith("comments/agency/"):
@@ -242,15 +253,33 @@ def upload_file(
         logger.warning("Skipping upload (R2 credentials not configured): {}", local_path.name)
         return
 
-    client = get_r2_client()
+    if client is None:
+        client = get_r2_client()
     bucket = getenv("R2_BUCKET_NAME", "spicy-regs")
     if key == COMMENTS_DAILY:
         # A manual CLI may lack the workflow's ownership setting. Never overwrite
         # a daily file already bound by the published index.
-        head = client.head_object(Bucket=bucket, Key=COMMENTS_INDEX)
+        from botocore.exceptions import ClientError
+
+        try:
+            head = client.head_object(Bucket=bucket, Key=COMMENTS_INDEX)
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code", "") not in ("404", "NoSuchKey", "NotFound"):
+                raise
+            head = {}
         if head.get("Metadata", {}).get("comments-daily") == "true":
             raise ValueError("Publish daily counts together with upload_comments_mirror")
-    _upload_file(client, bucket, local_path, key, ingested_at=ingested_at)
+    _upload_file(
+        client,
+        bucket,
+        local_path,
+        key,
+        ingested_at=ingested_at,
+        cache_control=cache_control,
+        purge=purge,
+        extra_metadata=extra_metadata,
+        check_shrink=check_shrink,
+    )
 
 
 def _upload_file(
@@ -260,14 +289,19 @@ def _upload_file(
     remote_key: str,
     *,
     ingested_at: str | None = None,
+    cache_control: str | None = None,
+    purge: bool = True,
+    extra_metadata: dict[str, str] | None = None,
+    check_shrink: bool = True,
     comments_release: str | None = None,
 ) -> None:
     local_size_bytes = local_path.stat().st_size
     file_size = local_size_bytes / (1024 * 1024)
     logger.info("Uploading {} ({:.1f} MB) to R2...", local_path.name, file_size)
 
-    remote_size = _get_remote_size(client, bucket, remote_key)
-    _assert_upload_safe(local_size_bytes, remote_size, remote_key)
+    if check_shrink:
+        remote_size = _get_remote_size(client, bucket, remote_key)
+        _assert_upload_safe(local_size_bytes, remote_size, remote_key)
 
     # Cache-Control policy. Parquet MUST NOT be edge-cached: DuckDB (both the MCP
     # server and the browser DuckDB-WASM UI) reads each file via many byte-range
@@ -277,17 +311,21 @@ def _upload_file(
     # `no-cache` originally; a caching experiment reintroduced the corruption and
     # was reverted.) Non-parquet artifacts (e.g. the UI MiniSearch json.gz, which
     # is not read by DuckDB) may still be edge-cached. `R2_CACHE_CONTROL` overrides.
-    configured_cache_control = getenv("R2_CACHE_CONTROL")
-    cache_control = configured_cache_control or (
-        "public, no-cache, must-revalidate"
-        if remote_key.endswith(".parquet")
-        else "public, max-age=3600, stale-while-revalidate=86400"
-    )
+    # Explicit `cache_control` (used for immutable objects) overrides both.
+    if cache_control is None:
+        cache_control = getenv("R2_CACHE_CONTROL") or (
+            "public, no-cache, must-revalidate"
+            if remote_key.endswith(".parquet")
+            else "public, max-age=3600, stale-while-revalidate=86400"
+        )
     extra_args: dict[str, Any] = {"ContentType": "application/octet-stream", "CacheControl": cache_control}
+    metadata = dict(extra_metadata) if extra_metadata else {}
     if ingested_at is not None:
-        extra_args["Metadata"] = {"ingested-at": ingested_at}
+        metadata["ingested-at"] = ingested_at
     if comments_release:
-        extra_args.setdefault("Metadata", {})["comments-release"] = comments_release
+        metadata["comments-release"] = comments_release
+    if metadata:
+        extra_args["Metadata"] = metadata
     client.upload_file(
         str(local_path),
         bucket,
@@ -301,7 +339,7 @@ def _upload_file(
     # Invalidate the edge cache for exactly this object so the fresh version is
     # visible immediately. Best-effort and a no-op without Cloudflare creds; it
     # must never fail a publish that already wrote the data (see cloudflare.py).
-    if public_url:
+    if purge and public_url:
         purge_urls([f"{public_url.rstrip('/')}/{remote_key}"])
 
 
@@ -345,6 +383,8 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
     Failures are collected rather than raised on the first one, so a broken table
     can never hide a second broken table behind it.
     """
+    from spicy_regs.sources import immutable_publish
+
     files_to_upload = []
     for data_type in data_types:
         pf = output_dir / f"{data_type}.parquet"
@@ -361,9 +401,15 @@ def upload_dataset(output_dir: Path, data_types: list[str]) -> None:
         logger.warning("upload_dataset: no files to publish in {}", output_dir)
         return
 
+    def _publish(pf: Path) -> None:
+        if pf.name == "manifest.parquet":
+            upload_file(pf)
+        else:
+            immutable_publish.publish_table_generation(pf, pf.stem)
+
     failures: list[tuple[Path, BaseException]] = []
     with ThreadPoolExecutor(max_workers=len(files_to_upload)) as executor:
-        futures = {executor.submit(upload_file, pf): pf for pf in files_to_upload}
+        futures = {executor.submit(_publish, pf): pf for pf in files_to_upload}
         for future in as_completed(futures):
             if (error := future.exception()) is not None:
                 failures.append((futures[future], error))
@@ -509,6 +555,133 @@ def upload_comments_mirror(output_dir: Path, *, prior_etag: str) -> None:
     verify(index.name, len(body), index_etag)
     if public_url := getenv("R2_PUBLIC_URL"):
         purge_urls([f"{public_url.rstrip('/')}/{index.name}"])
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def commit_comments_index(
+    output_dir: Path,
+    agency_files: list[Path],
+    *,
+    prior_etag: str,
+    ingested_at: str | None = None,
+) -> Path:
+    """Stamp live member ETags onto ``comments_index.parquet`` and commit it conditionally.
+
+    Called after ``immutable_publish`` has published the monolith, agency shards,
+    and optional daily chart (skipping unchanged files while keeping every legacy
+    alias's ``sha256`` metadata current). Verifies each live member's size and
+    ``sha256`` before and after committing the index with ``IfMatch=prior_etag``.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    client, bucket = _comments_store()
+    index = output_dir / COMMENTS_INDEX
+    daily = mirror_owns_daily()
+    paths = [output_dir / "comments.parquet", *agency_files]
+    if daily:
+        paths.insert(0, output_dir / COMMENTS_DAILY)
+    if not prior_etag or not index.is_file() or any(not path.is_file() for path in paths):
+        raise ValueError("Incomplete comments mirror")
+
+    baseline = client.head_object(Bucket=bucket, Key=index.name)
+    if baseline.get("ETag") != prior_etag:
+        raise RuntimeError("The prior comments index changed before upload")
+    if not daily and baseline.get("Metadata", {}).get("comments-daily") == "true":
+        raise RuntimeError("Cannot unbind daily counts from a combined comments release")
+
+    files = {path.relative_to(output_dir).as_posix(): path for path in paths}
+    sizes = {key: path.stat().st_size for key, path in files.items()}
+    digests = {key: _sha256_file(path) for key, path in files.items()}
+    release = uuid4().hex
+
+    def verify_member(key: str, expected_etag: str | None = None) -> str:
+        head = client.head_object(Bucket=bucket, Key=key)
+        tags = head.get("Metadata", {})
+        if (
+            tags.get("sha256") != digests[key]
+            or not head.get("ETag")
+            or (expected_etag is not None and head["ETag"] != expected_etag)
+            or head["ContentLength"] != sizes[key]
+        ):
+            raise RuntimeError(f"Cannot verify uploaded mirror object {key}")
+        return head["ETag"]
+
+    def verify_index(size: int, expected_etag: str) -> None:
+        head = client.head_object(Bucket=bucket, Key=index.name)
+        tags = head.get("Metadata", {})
+        if (
+            tags.get("comments-release") != release
+            or tags.get("comments-daily") != str(daily).lower()
+            or head.get("ETag") != expected_etag
+            or head["ContentLength"] != size
+        ):
+            raise RuntimeError(f"Cannot verify uploaded mirror object {index.name}")
+
+    etags = {key: verify_member(key) for key in files}
+    table = pq.ParquetFile(index).read()
+    metadata = dict(table.schema.metadata or {})
+    metadata[COMMENTS_ETAGS] = json.dumps(etags, sort_keys=True).encode()
+    buf = pa.BufferOutputStream()
+    pq.write_table(table.replace_schema_metadata(metadata), buf, compression="zstd")
+    body = buf.getvalue().to_pybytes()
+    _assert_upload_safe(len(body), baseline["ContentLength"], index.name)
+
+    body_sha256 = hashlib.sha256(body).hexdigest()
+    index_meta = {
+        "comments-release": release,
+        "comments-daily": str(daily).lower(),
+        "sha256": body_sha256,
+    }
+    if ingested_at is not None:
+        index_meta["ingested-at"] = ingested_at
+
+    try:
+        result = client.put_object(
+            Bucket=bucket,
+            Key=index.name,
+            IfMatch=prior_etag,
+            Body=body,
+            ContentType="application/octet-stream",
+            CacheControl="public, no-cache, must-revalidate",
+            Metadata=index_meta,
+        )
+        index_etag = (result or {}).get("ETag")
+        if not index_etag:
+            raise RuntimeError("Missing ETag in comments index write response")
+    except Exception as exc:
+        try:
+            current = client.get_object(Bucket=bucket, Key=index.name)
+            index_etag = current.get("ETag")
+            with closing(current["Body"]) as stream:
+                matches = (
+                    current.get("Metadata", {}).get("comments-release") == release
+                    and current["ContentLength"] == len(body)
+                    and stream.read() == body
+                )
+        except Exception:
+            raise exc
+        if not index_etag or not matches:
+            raise
+
+    for key, etag in etags.items():
+        verify_member(key, etag)
+    verify_index(len(body), index_etag)
+
+    # Persist the stamped bytes locally so immutable_publish archives the exact committed index.
+    tmp_index = index.with_suffix(".stamped.parquet")
+    tmp_index.write_bytes(body)
+    tmp_index.replace(index)
+    if public_url := getenv("R2_PUBLIC_URL"):
+        purge_urls([f"{public_url.rstrip('/')}/{index.name}"])
+    return index
 
 
 def list_r2_files() -> list:

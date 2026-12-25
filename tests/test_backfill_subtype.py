@@ -259,3 +259,23 @@ def test_apply_requires_a_harvest(tmp_path: Path) -> None:
     docs = _write_documents(tmp_path / "documents.parquet", [_doc("A-1-0001", "A-1")])
     with pytest.raises(FileNotFoundError):
         apply_subtypes(docs, tmp_path / "work", tmp_path / "out.parquet")
+
+
+def test_apply_upload_publishes_via_table_generation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import spicy_regs.backfill_subtype as backfill_subtype
+
+    docs_path = _write_documents(tmp_path / "documents.parquet", [_doc("A-1-0001", "A-1")])
+    work_dir = tmp_path / "work"
+    _write_parts(work_dir, [{"document_id": "A-1-0001", "subtype": "NPRM", "modify_date": "2024-01-01"}])
+
+    published: list[tuple[Path, str]] = []
+    monkeypatch.setattr(backfill_subtype, "_remote_version", lambda _key: "etag-1")
+    monkeypatch.setattr(backfill_subtype, "_fetch", lambda _key, _dest, refresh=False: None)
+    monkeypatch.setattr(
+        backfill_subtype.immutable_publish,
+        "publish_table_generation",
+        lambda path, table_name, **_kw: published.append((path, table_name)),
+    )
+
+    backfill_subtype.apply(output_dir=tmp_path, work_dir=work_dir, upload=True)
+    assert published == [(docs_path, "documents")]

@@ -10,10 +10,24 @@ on:
         required: false
         default: false
         type: boolean
+      since:
+        description: 'Inclusive start of a historical repair (YYYY-MM-DD). Leave both dates blank for normal refresh.'
+        type: string
+        default: ''
+      until:
+        description: 'Inclusive end of the historical repair (YYYY-MM-DD)'
+        type: string
+        default: ''
+concurrency:
+  group: federal-register-publisher
+  cancel-in-progress: false
 jobs:
   run:
     uses: ./.github/workflows/_rollup.yml
     secrets: inherit
     with:
       command: run-rollup-federal-register
+      fr_since: ${{ inputs.since || '' }}
+      fr_until: ${{ inputs.until || '' }}
+      timeout_minutes: ${{ inputs.since && 120 || 30 }}
       skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}

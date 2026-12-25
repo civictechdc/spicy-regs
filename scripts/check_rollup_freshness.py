@@ -198,29 +198,48 @@ def evaluate_comment_coverage(
 # runner ran out of memory), the catalog kept growing, so check-comments-freshness
 # stayed green while the public comments sat at Nov 27 for two days. Nothing
 # above notices either: its comment checks read comments_index.parquet, which the
-# ETL republishes on its own. So read the monolith's Last-Modified directly. The
-# publish runs daily at 21:30 UTC and this check at 23:50 UTC, so 36 hours rides
-# out one late or retried publish and fails on the second missed night.
+# ETL republishes on its own. Read `generations/comments/manifest.json` first
+# (falling back to HEAD `comments.parquet` on 404). The publish runs daily at
+# 21:30 UTC and this check at 23:50 UTC, so 36 hours rides out one late or
+# retried publish and fails on the second missed night.
 MIRROR_FILE = "comments.parquet"
+MIRROR_MANIFEST = "generations/comments/manifest.json"
 MIRROR_BUDGET_HOURS = 36
 
 
 def _mirror_last_modified(base_url: str) -> str | None:
-    """HEAD the public comments monolith and return its Last-Modified header."""
+    """Return the mirror's publish timestamp from its generation manifest, or HEAD fallback on 404."""
+    base = base_url.rstrip("/")
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
-        response = client.head(f"{base_url}/{MIRROR_FILE}")
+        resp = client.get(f"{base}/{MIRROR_MANIFEST}")
+        if resp.status_code == 200:
+            try:
+                payload = resp.json()
+            except ValueError:
+                return None
+            raw = payload.get("published_at") if isinstance(payload, dict) else None
+            return raw.strip() if isinstance(raw, str) and raw.strip() else None
+        if resp.status_code != 404:
+            resp.raise_for_status()
+        response = client.head(f"{base}/{MIRROR_FILE}")
         response.raise_for_status()
         return response.headers.get("last-modified")
 
 
 def evaluate_mirror_age(raw_last_modified: str | None, now: datetime) -> list[str]:
     """Flag the public comments mirror when its last publish is older than the budget."""
-    try:
-        published = parsedate_to_datetime(raw_last_modified) if raw_last_modified else None
-    except (TypeError, ValueError):
-        published = None
+    published = None
+    for parser in (lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")), parsedate_to_datetime):
+        try:
+            published = parser(raw_last_modified) if raw_last_modified else None
+            break
+        except (TypeError, ValueError):
+            continue
     if published is None:
-        return [f"comments mirror: no parseable Last-Modified on {MIRROR_FILE} ({raw_last_modified!r})"]
+        return [
+            f"comments mirror: no parseable publish timestamp in {MIRROR_MANIFEST} "
+            f"or {MIRROR_FILE} Last-Modified ({raw_last_modified!r})"
+        ]
     if published.tzinfo is None:
         published = published.replace(tzinfo=timezone.utc)
     age_hours = (now - published).total_seconds() / 3600
@@ -327,7 +346,9 @@ def main() -> int:
         mirror_last_modified = _mirror_last_modified(args.base_url)
         mirror_failures = evaluate_mirror_age(mirror_last_modified, datetime.now(timezone.utc))
     except httpx.HTTPError as exc:
-        mirror_failures = [f"comments mirror: could not read {MIRROR_FILE} ({type(exc).__name__}: {exc})"]
+        mirror_failures = [
+            f"comments mirror: could not read {MIRROR_MANIFEST} (or {MIRROR_FILE} fallback) ({type(exc).__name__}: {exc})"
+        ]
 
     failures = evaluate_date_rows(rows, args.today)
     failures.extend(evaluate_row_changes(rows, state, args.today))

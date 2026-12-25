@@ -129,3 +129,79 @@ def test_mirror_age_flags_a_missing_header():
     now = datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc)
     assert evaluate_mirror_age(None, now)
     assert evaluate_mirror_age("not a date", now)
+
+
+def test_evaluate_mirror_age_accepts_iso_timestamps_and_names_manifest():
+    from datetime import datetime, timezone
+
+    from scripts import check_rollup_freshness as freshness
+
+    now = datetime(2026, 11, 30, 23, 50, tzinfo=timezone.utc)
+    assert freshness.evaluate_mirror_age("2026-11-30T21:55:00Z", now) == []
+    assert freshness.evaluate_mirror_age("2026-11-29T21:55:00+00:00", now) == []
+    assert freshness.evaluate_mirror_age("2026-11-27T21:50:00Z", now)
+
+    missing_failures = freshness.evaluate_mirror_age(None, now)
+    assert len(missing_failures) == 1
+    assert freshness.MIRROR_MANIFEST in missing_failures[0]
+
+
+def test_mirror_last_modified_reads_manifest_and_falls_back_on_404(monkeypatch):
+    import httpx
+
+    from scripts import check_rollup_freshness as freshness
+
+    real_client = httpx.Client
+    base_url = "https://data.test"
+
+    def install_transport(handler):
+        monkeypatch.setattr(
+            freshness.httpx,
+            "Client",
+            lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+        )
+
+    install_transport(lambda _req: httpx.Response(200, json={"published_at": "  2026-11-30T21:55:00Z \n"}))
+    assert freshness._mirror_last_modified(base_url) == "2026-11-30T21:55:00Z"
+
+    install_transport(lambda _req: httpx.Response(200, text="{bad"))
+    assert freshness._mirror_last_modified(base_url) is None
+
+    requests_seen: list[tuple[str, str]] = []
+    legacy_header = "Mon, 30 Nov 2026 21:55:00 GMT"
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append((request.method, request.url.path))
+        if request.url.path.endswith(".json"):
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"Last-Modified": legacy_header})
+
+    install_transport(fallback_handler)
+    assert freshness._mirror_last_modified(base_url) == legacy_header
+    assert requests_seen == [("GET", "/generations/comments/manifest.json"), ("HEAD", "/comments.parquet")]
+
+
+def test_mirror_last_modified_raises_without_fallback_on_server_errors(monkeypatch):
+    import httpx
+    import pytest
+
+    from scripts import check_rollup_freshness as freshness
+
+    real_client = httpx.Client
+    base_url = "https://data.test"
+
+    for status_code in (500, 403):
+        requests_seen: list[tuple[str, str]] = []
+
+        def error_handler(request: httpx.Request, code: int = status_code) -> httpx.Response:
+            requests_seen.append((request.method, request.url.path))
+            return httpx.Response(code)
+
+        monkeypatch.setattr(
+            freshness.httpx,
+            "Client",
+            lambda **kwargs: real_client(transport=httpx.MockTransport(error_handler), **kwargs),
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            freshness._mirror_last_modified(base_url)
+        assert requests_seen == [("GET", "/generations/comments/manifest.json")]

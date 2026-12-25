@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from types import SimpleNamespace
+
+import pyarrow.parquet as pq
 
 from spicy_regs.sources.fcc_ecfs import (
     API_KEY_ENV_VARS,
@@ -19,6 +22,7 @@ from spicy_regs.sources.fcc_ecfs import (
     _range_param,
     _resolve_api_key,
 )
+from spicy_regs.transforms import build_fcc_ecfs as fcc
 from spicy_regs.transforms.build_fcc_ecfs import (
     FILING_COLUMNS,
     PROCEEDING_COLUMNS,
@@ -268,3 +272,18 @@ def test_scoped_filings_reader_walks_each_proceeding():
     # each walk returns the same 3 records).
     assert len(records) == 6
     assert len(reader.window_calls) == 2
+
+
+def test_build_fcc_filings_emits_page_indexes_and_selective_stats(tmp_path, monkeypatch):
+    monkeypatch.setattr(fcc.r2, "download", lambda *_a, **_k: False)
+    monkeypatch.setattr(fcc, "FccEcfsFilingsReader", lambda **_k: SimpleNamespace(iter_records=lambda: [_RAW_FILING]))
+    out = fcc.build_fcc_filings(tmp_path, since=date(2026, 6, 1))
+    rg = pq.read_metadata(out).row_group(0)
+    cols = {rg.column(i).path_in_schema: rg.column(i) for i in range(rg.num_columns)}
+    assert all(c.has_offset_index for c in cols.values())
+    for c in ("id_submission", "express_comment", "date_received", "filing_url"):
+        assert cols[c].is_stats_set, c
+        assert cols[c].has_column_index, c
+    for c in ("text_data", "proceeding_names_json", "documents_json"):
+        assert not cols[c].is_stats_set, c
+        assert not cols[c].has_column_index, c

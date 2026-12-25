@@ -24,6 +24,13 @@ name: Dedupe comments catalog
 # runner partway through (run 47631395357, Dec 6 2026) where the standalone publish
 # passes nightly.
 #
+# It also compacts the `dockets` catalog table, first and in one commit. Every
+# ETL merge adds data and delete files that DuckDB cannot rewrite, and dockets had
+# never been rebuilt since the July cutover: its merge took 26-63 minutes for 281k
+# rows while comments (27M rows, rebuilt weekly) merged in about a minute, and the
+# slow merge pushed ETL batches past their timeout. The dockets step logs its scan
+# time before and after the rebuild so the effect can be read off the run.
+#
 # Requires: R2_CATALOG_URI, R2_CATALOG_WAREHOUSE, R2_CATALOG_TOKEN (+ optional
 # R2_CATALOG_NAMESPACE) to read/write the catalog.
 on:
@@ -48,8 +55,9 @@ concurrency:
 jobs:
   dedupe:
     runs-on: ubuntu-latest
-    # A full-table rebuild of tens of millions of rows; give it headroom.
-    timeout-minutes: 180
+    # A full-table rebuild of tens of millions of rows plus the dockets compaction;
+    # give it headroom.
+    timeout-minutes: 240
 
     steps:
       - name: Checkout
@@ -74,7 +82,25 @@ jobs:
       - name: Install dependencies
         run: uv sync
 
-      - name: Audit / dedupe the catalog
+      - name: Compact the dockets catalog
+        env:
+          EVENT: ${{ github.event_name }}
+          APPLY: ${{ inputs.apply }}
+          R2_CATALOG_URI: ${{ secrets.R2_CATALOG_URI }}
+          R2_CATALOG_WAREHOUSE: ${{ secrets.R2_CATALOG_WAREHOUSE }}
+          R2_CATALOG_TOKEN: ${{ secrets.R2_CATALOG_TOKEN }}
+          R2_CATALOG_NAMESPACE: ${{ secrets.R2_CATALOG_NAMESPACE }}
+        run: |
+          ARGS="--table dockets"
+          if [ "$EVENT" = "schedule" ] || [ "$APPLY" = "true" ]; then
+            ARGS="$ARGS --apply --compact"
+          fi
+          echo "Running: uv run python scripts/dedupe_comments_catalog.py $ARGS"
+          uv run python scripts/dedupe_comments_catalog.py $ARGS
+
+      - name: Audit / dedupe the comments catalog
+        # Run even if the dockets step failed; the two tables are independent.
+        if: ${{ !cancelled() }}
         env:
           # Scheduled compaction always applies; manual dispatch honors the input.
           EVENT: ${{ github.event_name }}

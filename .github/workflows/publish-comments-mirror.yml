@@ -61,6 +61,9 @@ jobs:
       # and drops the log (runs 46192243625, 46312891785, after the runner image
       # moved to 20261122). Drop preinstalled SDKs this job never uses, and print
       # the headroom so a future failure can be compared against a good run.
+      # The publish step below also samples disk and memory throughout the run
+      # (scripts/watch_runner_resources.sh) and stops the publish before either
+      # runs out, so the next such failure keeps its log.
       - name: Free runner disk and show headroom
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
@@ -112,5 +115,36 @@ jobs:
           for code in $ALLOW_AGENCY_SHRINK; do
             ARGS="$ARGS --allow-agency-shrink $code"
           done
+          # Sample disk and memory every 30s to a log that the next step prints
+          # and uploads even if this step fails. The watcher also stops the
+          # publish before the runner runs dry, so a resource failure ends as a
+          # normal error with its log kept instead of "runner lost communication".
+          scripts/watch_runner_resources.sh "$RUNNER_TEMP/runner-resources.log" publish_comments_mirror.py &
+          WATCHER_PID=$!
+          trap 'kill "$WATCHER_PID" 2>/dev/null || true' EXIT
           echo "Running: uv run python scripts/publish_comments_mirror.py $ARGS"
           uv run python scripts/publish_comments_mirror.py $ARGS
+
+      - name: Show runner resource log
+        if: ${{ always() }}
+        run: |
+          LOG="$RUNNER_TEMP/runner-resources.log"
+          if [ ! -f "$LOG" ]; then
+            echo "No resource log was written."
+            exit 0
+          fi
+          echo "Samples: $(wc -l < "$LOG")"
+          echo "Lowest free disk:      $(grep -o 'disk_free=[0-9]*' "$LOG" | cut -d= -f2 | sort -n | head -1) MB"
+          echo "Lowest available memory: $(grep -o 'mem_avail=[0-9]*' "$LOG" | cut -d= -f2 | sort -n | head -1) MB"
+          grep WATCHDOG "$LOG" || true
+          echo "--- last 40 samples ---"
+          tail -n 40 "$LOG"
+
+      - name: Upload runner resource log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: runner-resources
+          path: ${{ runner.temp }}/runner-resources.log
+          if-no-files-found: ignore
+          retention-days: 14

@@ -34,6 +34,11 @@ markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
 
+# Internal ops runbooks live in docs/ for contributors without publishing as
+# orphan pages on the public Data Dictionary site.
+exclude_docs: |
+  iceberg-maintenance.md
+
 nav:
   - Overview: index.md
   - Changelog: changelog.md
@@ -49,6 +54,7 @@ nav:
       - docket_daily_comment_volume: tables/docket_daily_comment_volume.md
       - rulemaking_lifecycles: tables/rulemaking_lifecycles.md
       - fr_docket_links: tables/fr_docket_links.md
+      - docket_rins: tables/docket_rins.md
       - discovery_signals: tables/discovery_signals.md
       - cfr_sections: tables/cfr_sections.md
       - congress_bills: tables/congress_bills.md

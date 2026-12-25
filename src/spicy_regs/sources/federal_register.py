@@ -5,15 +5,15 @@ was produced by a separate ingestion path and only consumed here (see
 ``transforms/build_fr_docket_links``); this reader lets this repo produce it.
 
 The reader is a *pure source*: it yields raw FR document payloads (dicts) exactly
-as the API returns them. Shaping them into the published 22-column schema is the
+as the API returns them. Shaping them into the published schema is the
 job of :func:`~spicy_regs.transforms.build_federal_register.build_federal_register`.
 
 The FR documents endpoint truncates any single query to a bounded number of
 results, so a naive "page through everything" loop silently drops documents on
 busy date ranges. Instead we fetch **date windows** and, whenever a window comes
 back truncated (fewer collected than the reported ``count``), split it in half
-and recurse — down to a single day. This makes correctness independent of the
-API's exact page cap.
+and recurse — down to a single day. Check the combined total against the
+original count before accepting the split.
 
 No API key is required; federalregister.gov is fully open.
 """
@@ -54,6 +54,7 @@ FIELDS = (
     "agencies",
     "agency_names",
     "docket_ids",
+    "regulations_dot_gov_info",
     "regulation_id_numbers",
     "cfr_references",
     "html_url",
@@ -70,6 +71,7 @@ FIELDS = (
 _TIMEOUT = httpx.Timeout(60.0, connect=30.0)
 _MAX_RETRIES = 5
 _PROGRESS_EVERY = 20_000
+_RESULT_CAP = 10_000
 
 
 class FederalRegisterReader(Reader):
@@ -102,7 +104,17 @@ class FederalRegisterReader(Reader):
         logger.info("FR: fetching documents published {} .. {}", self.since, self.until)
         with httpx.Client(timeout=_TIMEOUT, headers={"Accept": "application/json"}) as client:
             self._client = client
-            yield from self._fetch_window(self.since, self.until)
+            # Limit each buffer *before* paging, including the first historical import.
+            start = self.since
+            while start <= self.until:
+                end = min(self.until, start + timedelta(days=30))
+                before = self._seen
+                yield from self._fetch_window(start, end)
+                received = self._seen - before
+                if not received and (end - start).days == 30:
+                    raise ValueError(f"Empty Federal Register month {start} through {end}")
+                logger.info("FR: {} through {} returned {:,} dated records", start, end, received)
+                start = end + timedelta(days=1)
         logger.info("FR: yielded {:,} documents", self._seen)
 
     # -- window fetching -----------------------------------------------------
@@ -110,22 +122,31 @@ class FederalRegisterReader(Reader):
     def _fetch_window(self, gte: date, lte: date) -> Iterator[dict]:
         """Fetch one publication-date window, subdividing on truncation."""
         collected, count = self._page_window(gte, lte)
-        if len(collected) < count and gte < lte:
-            # The API truncated this window; halve it and recurse so no document
-            # in the range is lost.
+        keys = {(doc.get("document_number"), doc.get("publication_date")) for doc in collected}
+        if count >= _RESULT_CAP or len(keys) != count or len(collected) != count:
+            if gte == lte:
+                raise ValueError(f"Incomplete Federal Register day {gte}: {len(keys)} distinct records for {count}")
+            # A moving page boundary can duplicate a record and hide a missing one.
+            del collected, keys
             mid = gte + (lte - gte) // 2
-            if self.verbose:
-                logger.debug(
-                    "FR: window {}..{} truncated ({}/{}), splitting at {}", gte, lte, len(collected), count, mid
-                )
+            before = self._seen
             yield from self._fetch_window(gte, mid)
             yield from self._fetch_window(mid + timedelta(days=1), lte)
+            # Each half can look complete even if the source changed between requests.
+            # A capped count is a lower bound. Smaller counts must match exactly.
+            received = self._seen - before
+            if received < count or (count < _RESULT_CAP and received > count):
+                raise ValueError(
+                    f"Federal Register {gte} through {lte} reported {count} documents, received {received} after split"
+                )
             return
-        if len(collected) < count:
-            # A single day still truncated — accept what we have, but make the
-            # gap loud rather than silent.
-            logger.warning("FR: single day {} truncated at {}/{} documents", gte, len(collected), count)
         for doc in collected:
+            number, published = doc.get("document_number"), doc.get("publication_date")
+            if not isinstance(number, str) or not number.strip() or not isinstance(published, str):
+                raise ValueError("Federal Register record lacks a number or publication date")
+            day = date.fromisoformat(published)
+            if published != day.isoformat() or not gte <= day <= lte:
+                raise ValueError(f"Invalid publication date {published} for {gte} through {lte}")
             self._seen += 1
             if self._seen % _PROGRESS_EVERY == 0:
                 logger.info("FR: {:,} documents so far...", self._seen)
@@ -142,16 +163,28 @@ class FederalRegisterReader(Reader):
         params["fields[]"] = list(FIELDS)  # httpx repeats list values as fields[]=a&fields[]=b
         url = f"{API_BASE}/documents.json"
         docs: list[dict] = []
-        count = 0
+        count: int | None = None
         first = True
         while url:
             payload = self._get(url, params if first else None)
             first = False
             if payload is None:
-                break
-            count = payload.get("count", count)
-            docs.extend(payload.get("results", []))
+                raise RuntimeError(f"Failed to read Federal Register window {gte} through {lte}")
+            reported = payload.get("count")
+            results = payload.get("results")
+            if type(reported) is not int or reported < 0 or not isinstance(results, list):
+                raise ValueError("Invalid Federal Register response")
+            if count is not None and count != reported:
+                raise ValueError("Federal Register count changed during pagination")
+            count = reported
+            if count >= _RESULT_CAP:
+                # This may be a capped total. Split before walking every page.
+                return [], count
+            docs.extend(results)
             url = payload.get("next_page_url") or ""
+            if url and (not results or len(docs) >= count):
+                raise ValueError("Inconsistent Federal Register pagination")
+        assert count is not None
         return docs, count
 
     def _get(self, url: str, params: dict | None) -> dict | None:

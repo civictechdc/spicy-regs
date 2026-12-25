@@ -169,6 +169,7 @@ def test_public_check_compares_each_group_with_the_same_null_and_quote_rules():
 )
 def test_public_release_verifies_all_objects(tmp_path, monkeypatch, changed):
     import json
+
     import httpx
 
     part = "comments/agency/agency_code=A/part-0.parquet"
@@ -224,3 +225,73 @@ def test_public_release_verifies_all_objects(tmp_path, monkeypatch, changed):
     else:
         assert check.main() == 0
         assert flat_heads == 2
+
+
+def test_main_publishes_shards_monolith_then_stamped_index(tmp_path, monkeypatch):
+    comments_path = tmp_path / "comments.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "comment_id": ["C-1", "C-2"],
+                "agency_code": ["EPA", "FDA"],
+                "docket_id": ["EPA-1", "FDA-1"],
+                "posted_date": ["2026-01-01", "2026-01-02"],
+            }
+        ),
+        comments_path,
+    )
+    with duckdb.connect() as con:
+        index_path, daily_path = build_mirror_counts(con, comments_path)
+    partition_dir = mirror.partition_comments(tmp_path)
+    agency_parts = [partition_dir / f"agency_code={code}" / "part-0.parquet" for code in ("EPA", "FDA")]
+
+    monkeypatch.setattr(mirror.iceberg, "is_configured", lambda: True)
+    monkeypatch.setattr(
+        mirror.iceberg,
+        "export_public_comments",
+        lambda *_: {"comments": comments_path, "index": index_path, "daily": daily_path},
+    )
+    monkeypatch.setattr(mirror, "MIN_EXPECTED_ROWS", 1)
+    monkeypatch.delenv("COMMENTS_MIRROR_DAILY", raising=False)
+    def fake_baseline(path: Path) -> str:
+        path.write_bytes(index_path.read_bytes())
+        return "etag-0"
+
+    monkeypatch.setattr(mirror.r2, "comments_baseline", fake_baseline)
+    monkeypatch.setattr(mirror, "check_agencies", lambda *a, **k: True)
+    monkeypatch.setattr(mirror, "partition_comments", lambda *_: partition_dir)
+
+    calls: list[tuple] = []
+
+    def fake_publish_shards(output_dir, files, **kwargs):
+        calls.append(("shards", output_dir, list(files), kwargs))
+
+    def fake_publish_table(path, table_name, **kwargs):
+        calls.append(("generation", path, table_name, kwargs))
+
+    def fake_commit_index(output_dir, files, **kwargs):
+        calls.append(("commit_index", output_dir, list(files), kwargs))
+        return index_path
+
+    monkeypatch.setattr(mirror.immutable_publish, "publish_agency_shards", fake_publish_shards)
+    monkeypatch.setattr(mirror.immutable_publish, "publish_table_generation", fake_publish_table)
+    monkeypatch.setattr(mirror.r2, "commit_comments_index", fake_commit_index)
+
+    monkeypatch.setattr("sys.argv", ["publish_comments_mirror.py", "--output-dir", str(tmp_path)])
+    assert mirror.main() == 0
+    assert [call[:3] for call in calls] == [
+        ("shards", tmp_path, agency_parts),
+        ("generation", comments_path, "comments"),
+        ("commit_index", tmp_path, agency_parts),
+        ("generation", index_path, "comments_index"),
+    ]
+    assert calls[1][3]["touch_manifest_on_noop"] is True
+    assert calls[2][3]["prior_etag"] == "etag-0"
+    assert calls[3][3]["write_legacy_alias"] is False
+    ts = calls[0][3]["ingested_at"]
+    assert all(call[3]["ingested_at"] == ts for call in calls)
+
+    calls.clear()
+    monkeypatch.setattr("sys.argv", ["publish_comments_mirror.py", "--output-dir", str(tmp_path), "--skip-upload"])
+    assert mirror.main() == 0
+    assert calls == []
