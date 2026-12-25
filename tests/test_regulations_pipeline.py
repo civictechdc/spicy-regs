@@ -419,8 +419,15 @@ def test_run_uploads_only_comments_index_for_iceberg_comments(
 
     monkeypatch.setattr(regulations.iceberg, "merge_comments", fake_merge_comments)
     monkeypatch.setattr(regulations.r2, "upload_dataset", lambda out, types: None)
-    uploaded: list[str | None] = []
-    monkeypatch.setattr(regulations.r2, "upload_file", lambda path, remote_key=None: uploaded.append(remote_key))
+    published_generations: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        regulations.immutable_publish,
+        "publish_table_generation",
+        lambda path, table_name, **_k: published_generations.append((path, table_name)),
+    )
+    monkeypatch.setattr(
+        regulations.r2, "upload_file", lambda path, remote_key=None: pytest.fail(f"raw upload_file: {remote_key}")
+    )
     monkeypatch.setattr(
         regulations.r2, "upload_comment_partitions", lambda out, changed: pytest.fail("partitions uploaded")
     )
@@ -434,7 +441,7 @@ def test_run_uploads_only_comments_index_for_iceberg_comments(
         skip_upload=False,
     ).run()
 
-    assert uploaded == ["comments_index.parquet"]
+    assert published_generations == [(tmp_output / "comments_index.parquet", "comments_index")]
 
 
 # --- CLI -------------------------------------------------------------------

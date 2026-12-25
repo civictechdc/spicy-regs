@@ -45,8 +45,7 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from spicy_regs.schemas import DOCKET
-from spicy_regs.sources import iceberg
-from spicy_regs.sources.r2 import upload_file
+from spicy_regs.sources import iceberg, immutable_publish, r2
 
 # The catalog table is expected to be badly under-populated (that is the bug);
 # a source snapshot that is *itself* small would mean R2 already lost the
@@ -150,7 +149,10 @@ def main() -> int:
         # backfill somehow left the export short, this refuses rather than
         # overwriting production with a truncated file.
         logger.info("Publishing {} to R2...", out_file.name)
-        upload_file(out_file, remote_key=args.source_key)
+        if "/" not in args.source_key and args.source_key.endswith(".parquet"):
+            immutable_publish.publish_table_generation(out_file, args.source_key.removesuffix(".parquet"))
+        else:
+            r2.upload_file(out_file, remote_key=args.source_key)
 
     logger.info("Done. Verify with: uv run python scripts/check_rollup_freshness.py")
     return 0
