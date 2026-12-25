@@ -202,8 +202,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("final_date", "DATE"),
         ("days", "BIGINT"),
     ],
-    # Built by build_fr_docket_links: federal_register.docket_ids_json exploded to
-    # one row per (docket_id, FR document), carrying FR display columns.
+    # Keep each printed occurrence and mark separately supplied docket IDs.
     "fr_docket_links": [
         ("docket_id", "VARCHAR"),
         ("document_number", "VARCHAR"),
@@ -221,6 +220,8 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("html_url", "VARCHAR"),
         ("pdf_url", "VARCHAR"),
         ("executive_order_number", "VARCHAR"),
+        ("docket_source_ordinal", "BIGINT"),
+        ("link_source", "VARCHAR"),
     ],
     # Built by build_docket_rins: federal_register.docket_ids_json ×
     # regulation_id_numbers_json exploded to the many-to-many (docket_id, rin)
