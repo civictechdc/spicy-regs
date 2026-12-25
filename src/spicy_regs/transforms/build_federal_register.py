@@ -160,24 +160,34 @@ def build_federal_register(output_dir: Path, *, since: date | None = None) -> Pa
     cols = ", ".join(COLUMNS)
     if have_prior:
         union = (
-            f"SELECT {cols}, 0 AS _src FROM read_parquet('{prior_file}') "
+            f"SELECT {cols}, 0 AS _src, file_row_number AS _row "
+            f"FROM read_parquet('{prior_file}', file_row_number=true) "
             f"UNION ALL BY NAME "
-            f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
+            f"SELECT {cols}, 1 AS _src, file_row_number AS _row "
+            f"FROM read_parquet('{new_file}', file_row_number=true)"
         )
     else:
-        union = f"SELECT {cols}, 1 AS _src FROM read_parquet('{new_file}')"
+        union = (
+            f"SELECT {cols}, 1 AS _src, file_row_number AS _row FROM read_parquet('{new_file}', file_row_number=true)"
+        )
 
+    # Rank only the keys, then pull the winning rows. Ranking all 22 columns
+    # holds the whole table in the window operator, which DuckDB 1.5 can't fit
+    # in the memory limit (it could under 1.4).
     con.execute(
         f"""
         COPY (
-            SELECT {cols} FROM (
-                SELECT {cols}, ROW_NUMBER() OVER (
-                    PARTITION BY document_number ORDER BY _src DESC
-                ) AS _rn
-                FROM ({union})
-                WHERE document_number IS NOT NULL
-            )
-            WHERE _rn = 1
+            SELECT {cols} FROM ({union})
+            SEMI JOIN (
+                SELECT _src, _row FROM (
+                    SELECT _src, _row, ROW_NUMBER() OVER (
+                        PARTITION BY document_number ORDER BY _src DESC
+                    ) AS _rn
+                    FROM ({union})
+                    WHERE document_number IS NOT NULL
+                )
+                WHERE _rn = 1
+            ) USING (_src, _row)
             ORDER BY publication_date DESC, document_number
         ) TO '{out_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
         """
