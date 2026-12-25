@@ -148,7 +148,12 @@ COMMENT_MAX_CHARS = 5000
 DOCKET_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,63}")
 
 GOVINFO_FR_URL = "https://www.govinfo.gov/content/pkg/FR-{date}/html/{number}.htm"
-FR_DOC_NUMBER_PATTERN = re.compile(r"(?:FR\s*Doc\.?\s*)?(\d{4}-\d{4,6})", re.IGNORECASE)
+# A legacy prefix can distinguish a correction from the document it corrects.
+# Never match the shorter number inside a hyphenated identifier.
+FR_DOC_NUMBER_PATTERN = re.compile(
+    r"(?<![\w-])(?:FR\s*Doc\.?\s*)?((?:C\d+-)?(?:\d{2,4}|[CEZXR]\d{1,2})-\d{1,6}[A-Z]?|granule\d+)(?![\w-])",
+    re.IGNORECASE,
+)
 RULE_TEXT_MAX_BYTES = 8 * 1024 * 1024
 RULE_TEXT_DEFAULT_CHARS = 8000
 RULE_TEXT_MAX_CHARS = 20000
@@ -721,6 +726,7 @@ def _get_rule_text(
     offset: int,
     max_chars: int,
     fetch: Callable[[str, str], str] | None = None,
+    publication_date: str = "",
 ) -> dict[str, Any]:
     if max_chars < 500 or max_chars > RULE_TEXT_MAX_CHARS:
         return {"error": f"max_chars must be between 500 and {RULE_TEXT_MAX_CHARS}"}
@@ -731,15 +737,24 @@ def _get_rule_text(
     if error:
         return {"error": error}
 
-    row = cursor.execute(
+    matches = cursor.execute(
         "SELECT document_number, title, document_type, publication_date, comments_close_on, abstract, "
         "cfr_references_json, regulation_id_numbers_json, html_url "
-        "FROM federal_register WHERE document_number = ? LIMIT 1",
+        "FROM federal_register WHERE document_number = ? ORDER BY publication_date",
         [number],
-    ).fetchone()
-    if row is None:
+    ).fetchall()
+    if publication_date:
+        matches = [row for row in matches if row[3] == publication_date]
+        if not matches:
+            return {"error": f"No Federal Register document {number} on {publication_date}."}
+    if len(matches) > 1:
+        return {
+            "error": f"Federal Register number {number} occurs more than once. Specify publication_date.",
+            "publication_dates": [row[3] for row in matches],
+        }
+    if not matches:
         return {"error": f"Federal Register document {number} is not in the mirror's federal_register table."}
-    number, title, doc_type, published, closes, abstract, cfr_json, rin_json, html_url = row
+    number, title, doc_type, published, closes, abstract, cfr_json, rin_json, html_url = matches[0]
     published = str(published or "")[:10]
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", published):
         return {"error": f"Federal Register document {number} has no usable publication date."}
@@ -964,6 +979,7 @@ def _register_tools(mcp: FastMCP) -> None:
         section: str = "",
         offset: int = 0,
         max_chars: int = RULE_TEXT_DEFAULT_CHARS,
+        publication_date: str = "",
     ) -> dict[str, Any]:
         """Read the text of a proposed or final rule as published in the Federal Register.
 
@@ -971,6 +987,8 @@ def _register_tools(mcp: FastMCP) -> None:
         ID ('USBC-2026-0628-0001'), or a Federal Register document number
         ('2026-18481'). For a docket, the proposed or final rule is picked
         first; the docket's other notices are listed so you can pick another.
+
+        If a number occurs in multiple issues, pass publication_date as YYYY-MM-DD.
 
         Call it first with no section to get the outline: title, summary,
         dates, CFR parts, and every regulatory section with its title. Then
@@ -983,7 +1001,7 @@ def _register_tools(mcp: FastMCP) -> None:
         """
         cursor = _get_connection().cursor()
         with _statement_timeout(cursor):
-            return _get_rule_text(cursor, document, section, offset, max_chars)
+            return _get_rule_text(cursor, document, section, offset, max_chars, publication_date=publication_date)
 
 
 def build_server() -> FastMCP:

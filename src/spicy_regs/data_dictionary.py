@@ -403,6 +403,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("subtype", "VARCHAR"),
         ("executive_order_number", "VARCHAR"),
         ("modify_date", "VARCHAR"),
+        ("regulations_dot_gov_docket_id", "VARCHAR"),
     ],
     # Ingested from the SAM.gov Entity API v4 (build_sam_entities); list-level
     # fields only, all stored as VARCHAR. Keyed by uei (Unique Entity ID).

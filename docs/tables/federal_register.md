@@ -9,7 +9,7 @@ One row per Federal Register document, ingested from the federalregister.gov RES
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `document_number` | `VARCHAR` | FR document number (e.g. `2017-07442`). Primary key / dedup key. |
+| `document_number` | `VARCHAR` | FR document number (e.g. `2017-07442`). The key combines this number with `publication_date` because a number may occur in more than one issue. |
 | `title` | `VARCHAR` | Document title. |
 | `abstract` | `VARCHAR` | Agency-written abstract of the document. Often null. |
 | `document_type` | `VARCHAR` | FR category: `Rule`, `Proposed Rule`, `Notice`, or `Presidential Document`. |
@@ -31,3 +31,4 @@ One row per Federal Register document, ingested from the federalregister.gov RES
 | `subtype` | `VARCHAR` | FR document subtype, when set. Often null. |
 | `executive_order_number` | `VARCHAR` | Executive order number, for presidential EO documents. Null otherwise. |
 | `modify_date` | `VARCHAR` | Processing/modification date carried from the prior published table; null for rows freshly ingested via the REST API (which does not expose it). |
+| `regulations_dot_gov_docket_id` | `VARCHAR` | The API's `regulations_dot_gov_info.docket_id`, separate from printed labels. May refer to an agency collection. Null when unavailable or the historical row has yet to be refreshed. |
