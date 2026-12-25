@@ -86,7 +86,10 @@ def test_check_agencies_allows_growth(tmp_path):
 
 def test_only_dry_runs_can_proceed_without_the_baseline(tmp_path, monkeypatch):
     flat = tmp_path / "comments.parquet"
-    pq.write_table(pa.table({"agency_code": ["A"], "docket_id": ["X"], "posted_date": ["2026-01-01"]}), flat)
+    pq.write_table(
+        pa.table({"comment_id": ["c1"], "agency_code": ["A"], "docket_id": ["X"], "posted_date": ["2026-01-01"]}),
+        flat,
+    )
     with duckdb.connect() as con:
         index, daily = build_mirror_counts(con, flat)
     monkeypatch.setattr(mirror.iceberg, "is_configured", lambda: True)
@@ -110,7 +113,12 @@ def test_verify_current_partitions_ignores_stale_and_checks_unindexed_rows(tmp_p
     flat = tmp_path / "comments.parquet"
     pq.write_table(
         pa.table(
-            {"agency_code": ["A", "A", None], "docket_id": ["A1", None, "X"], "posted_date": ["2020-01-01", None, None]}
+            {
+                "comment_id": ["c1", "c2", "c3"],
+                "agency_code": ["A", "A", None],
+                "docket_id": ["A1", None, "X"],
+                "posted_date": ["2020-01-01", None, None],
+            }
         ),
         flat,
     )
@@ -253,6 +261,7 @@ def test_main_publishes_shards_monolith_then_stamped_index(tmp_path, monkeypatch
     )
     monkeypatch.setattr(mirror, "MIN_EXPECTED_ROWS", 1)
     monkeypatch.delenv("COMMENTS_MIRROR_DAILY", raising=False)
+
     def fake_baseline(path: Path) -> str:
         path.write_bytes(index_path.read_bytes())
         return "etag-0"

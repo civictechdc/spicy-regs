@@ -557,9 +557,7 @@ def test_commit_comments_index_composes_with_immutable_publish_and_skips_unchang
             root / "comments.parquet", "comments", ingested_at=ts, touch_manifest_on_noop=True
         )
         stamped = r2.commit_comments_index(root, parts, prior_etag=etag, ingested_at=ts)
-        immutable_publish.publish_table_generation(
-            stamped, "comments_index", ingested_at=ts, write_legacy_alias=False
-        )
+        immutable_publish.publish_table_generation(stamped, "comments_index", ingested_at=ts, write_legacy_alias=False)
 
     publish("2026-12-24T01:00:00+00:00")
     assert "generations/comments/manifest.json" in store.objects

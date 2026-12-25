@@ -463,6 +463,8 @@ def comments_index_sql(source: str) -> str:
         WHERE posted_date IS NOT NULL AND agency_code IS NOT NULL AND docket_id IS NOT NULL
         GROUP BY 1, 2, 3, 4
     """
+
+
 def _build_comments_index(con, record_type: RecordType, output_dir: Path) -> Path:
     """Seed audit only. The public mirror derives both counts from a frozen file."""
     from spicy_regs.parquet_layout import write_query

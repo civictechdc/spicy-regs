@@ -222,9 +222,7 @@ def main() -> int:
     immutable_publish.publish_table_generation(
         result["comments"], "comments", ingested_at=ingested_at, touch_manifest_on_noop=True
     )
-    stamped_index = r2.commit_comments_index(
-        output_dir, agency_files, prior_etag=prior_etag, ingested_at=ingested_at
-    )
+    stamped_index = r2.commit_comments_index(output_dir, agency_files, prior_etag=prior_etag, ingested_at=ingested_at)
     immutable_publish.publish_table_generation(
         stamped_index, "comments_index", ingested_at=ingested_at, write_legacy_alias=False
     )
