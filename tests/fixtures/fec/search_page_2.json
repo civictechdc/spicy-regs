@@ -1,0 +1,675 @@
+{
+  "total_rulemakings": 5,
+  "rulemakings": [
+    {
+      "admin_close_date": null,
+      "calculated_comment_close_date": "2024-09-03T23:59:59",
+      "comment_close_date": "2024-09-03T23:59:59",
+      "commenter_names": [
+        "Napier, Jackson",
+        "Wernsing, Jeff"
+      ],
+      "counsel_names": [],
+      "description": "REG 2024-04 Form 3Z",
+      "document_highlights": {},
+      "documents": [
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 4,
+          "doc_category_label": "Federal Register Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-11-26",
+          "doc_description": null,
+          "doc_entities": [],
+          "doc_id": 425634,
+          "doc_type_id": 35,
+          "doc_type_label": "Final Rules",
+          "filename": "FEC Notice 2024-06 Final Rule 11.26.24",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "level_1": 1,
+          "level_1_label": "Final Rules",
+          "level_2": 0,
+          "level_2_label": "Final Rules",
+          "level_2_labels": [],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-04/425634/FEC-Notice-2024-06-Final-Rule-11.26.24.pdf"
+        },
+        {
+          "doc_category_id": null,
+          "doc_category_label": null,
+          "doc_date": null,
+          "doc_description": null,
+          "doc_entities": [],
+          "doc_id": null,
+          "doc_type_id": null,
+          "doc_type_label": null,
+          "filename": null,
+          "is_comment_eligible": false,
+          "is_key_document": false,
+          "level_1": 12,
+          "level_1_label": "Final Rules and E&J",
+          "level_2": null,
+          "level_2_label": null,
+          "level_2_labels": [
+            {
+              "level_2": 1,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 7,
+                  "doc_category_label": "Votes",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-13",
+                  "doc_description": "REG 2024-04 (FORM 3-Z)  Final Rule and Explanation and Justification (11.13.24).pdf",
+                  "doc_entities": [],
+                  "doc_id": 425636,
+                  "doc_type_id": 236,
+                  "doc_type_label": "Vote to approve",
+                  "filename": "REG 2024-04 (FORM 3-Z)  Final Rule and Explanation and Justification (11.13.24)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 12,
+                  "level_1_label": "Final Rules and E&J",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425636/REG-2024-04-(FORM-3-Z)--Final-Rule-and-Explanation-and-Justification-(11.13.24).pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-14",
+                  "doc_description": "REG 2024-04 (Form 3-Z) Draft Final Rule and Explanation & Justification.pdf",
+                  "doc_entities": [],
+                  "doc_id": 425597,
+                  "doc_type_id": 110,
+                  "doc_type_label": "Draft Final Rules",
+                  "filename": "REG 2024-04 (Form 3-Z) Draft Final Rule and Explanation & Justification",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 12,
+                  "level_1_label": "Final Rules and E&J",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425597/REG-2024-04-(Form-3-Z)-Draft-Final-Rule-and-Explanation-&-Justification.pdf"
+                }
+              ],
+              "level_2_label": "Open Meeting Documents"
+            }
+          ],
+          "sort_order": null,
+          "url": null
+        },
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 4,
+          "doc_category_label": "Federal Register Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-08-01",
+          "doc_description": null,
+          "doc_entities": [],
+          "doc_id": 425437,
+          "doc_type_id": 28,
+          "doc_type_label": "NPRM",
+          "filename": "FEC Notice 2024-19 NPRM Form 3Z 8.1.24",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "level_1": 2,
+          "level_1_label": "NPRM",
+          "level_2": 0,
+          "level_2_label": "NPRM",
+          "level_2_labels": [
+            {
+              "level_2": 1,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-07-18",
+                  "doc_description": "REG 2024-04 (Form 3-Z) Draft Notice of Proposed Rulemaking.pdf",
+                  "doc_entities": [],
+                  "doc_id": 425316,
+                  "doc_type_id": 18,
+                  "doc_type_label": "Draft NPRM",
+                  "filename": "REG 2024-04 (Form 3-Z) Draft Notice of Proposed Rulemaking",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425316/REG-2024-04-(Form-3-Z)-Draft-Notice-of-Proposed-Rulemaking.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 7,
+                  "doc_category_label": "Votes",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-07-25",
+                  "doc_description": null,
+                  "doc_entities": [],
+                  "doc_id": 425440,
+                  "doc_type_id": 50,
+                  "doc_type_label": "Vote to approve",
+                  "filename": "REG 2024-04 (Form 3Z) - Draft Notice of Proposed Rulemaking (7.25.24)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425440/REG-2024-04-(Form-3Z)---Draft-Notice-of-Proposed-Rulemaking-(7.25.24).pdf"
+                }
+              ],
+              "level_2_label": "Open Meeting Documents"
+            },
+            {
+              "level_2": 2,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-08-02",
+                  "doc_description": "Comment",
+                  "doc_entities": [
+                    {
+                      "name": "Napier, Jackson",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425521,
+                  "doc_type_id": 77,
+                  "doc_type_label": "Comments",
+                  "filename": "REG-2024-04 Comment Napier_Jackson_08_28_2024_13_10_20_CommentText",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425521/REG-2024-04-Comment-Napier_Jackson_08_28_2024_13_10_20_CommentText.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-08-28",
+                  "doc_description": "Comment",
+                  "doc_entities": [
+                    {
+                      "name": "Wernsing, Jeff",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425520,
+                  "doc_type_id": 77,
+                  "doc_type_label": "Comments",
+                  "filename": "REG 2024-04 Comment from Wernsing_Jeff_08_16_2024_13_14_20_CommentText",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-04/425520/REG-2024-04-Comment-from-Wernsing_Jeff_08_16_2024_13_14_20_CommentText.pdf"
+                }
+              ],
+              "level_2_label": "Comments"
+            }
+          ],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-04/425437/FEC-Notice-2024-19-NPRM-Form-3Z-8.1.24.pdf"
+        }
+      ],
+      "fr_publication_dates": [
+        "2024-11-26",
+        "2024-09-03",
+        "2024-08-01"
+      ],
+      "hearing_dates": [],
+      "is_open_for_comment": false,
+      "key_documents": [
+        {
+          "doc_date": "2024-11-26",
+          "doc_description": null,
+          "doc_id": 425634,
+          "doc_type_id": 35,
+          "doc_type_label": "Final Rules",
+          "filename": "FEC Notice 2024-06 Final Rule 11.26.24",
+          "url": "/files/legal/rulemakings/2024-04/425634/FEC-Notice-2024-06-Final-Rule-11.26.24.pdf"
+        },
+        {
+          "doc_date": "2024-08-01",
+          "doc_description": null,
+          "doc_id": 425437,
+          "doc_type_id": 28,
+          "doc_type_label": "NPRM",
+          "filename": "FEC Notice 2024-19 NPRM Form 3Z 8.1.24",
+          "url": "/files/legal/rulemakings/2024-04/425437/FEC-Notice-2024-19-NPRM-Form-3Z-8.1.24.pdf"
+        }
+      ],
+      "last_updated": "2024-12-02T08:42:42",
+      "no_tier_documents": [],
+      "petitioner_names": [],
+      "published_flg": true,
+      "representative_names": [],
+      "rm_entities": [
+        {
+          "name": "Napier, Jackson",
+          "role": "Commenter"
+        },
+        {
+          "name": "Wernsing, Jeff",
+          "role": "Commenter"
+        }
+      ],
+      "rm_id": 3413945,
+      "rm_name": "Form 3Z",
+      "rm_no": "2024-04",
+      "rm_number": "REG 2024-04",
+      "rm_serial": 4,
+      "rm_year": 2024,
+      "source": [],
+      "sync_status": "UPTODATE",
+      "testify_flg": null,
+      "title": "REG 2024-04 Form 3Z",
+      "type": "rulemakings",
+      "vote_dates": [
+        "2024-11-13",
+        "2024-11-13",
+        "2024-07-25"
+      ],
+      "witness_names": []
+    },
+    {
+      "admin_close_date": null,
+      "calculated_comment_close_date": "2025-02-18T23:59:59",
+      "comment_close_date": "2025-02-18T23:59:59",
+      "commenter_names": [
+        "516 Individual Comments",
+        "517 Individual Comments",
+        "Agema LLC",
+        "Cabral, Nikole"
+      ],
+      "counsel_names": [],
+      "description": "REG 2024-06 Requests to Modify or Redact Contributor Information",
+      "document_highlights": {},
+      "documents": [
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 4,
+          "doc_category_label": "Federal Register Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-12-19",
+          "doc_description": "FR 2024-29989.pdf",
+          "doc_entities": [],
+          "doc_id": 425657,
+          "doc_type_id": 28,
+          "doc_type_label": "NPRM",
+          "filename": "FR 2024-29989",
+          "is_comment_eligible": false,
+          "is_key_document": false,
+          "level_1": 2,
+          "level_1_label": "NPRM",
+          "level_2": 0,
+          "level_2_label": "NPRM",
+          "level_2_labels": [
+            {
+              "level_2": 1,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-10-10",
+                  "doc_description": "REG 2024-06 (Requests to Modify or Redact Contributor Information) - Draft NPRM Final (003).pdf",
+                  "doc_entities": [],
+                  "doc_id": 425650,
+                  "doc_type_id": 18,
+                  "doc_type_label": "Draft NPRM",
+                  "filename": "REG 2024-06 (Requests to Modify or Redact Contributor Information) - Draft NPRM Final (003)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425650/REG-2024-06-(Requests-to-Modify-or-Redact-Contributor-Information)---Draft-NPRM-Final-(003).pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-12",
+                  "doc_description": "REG 2024-06 (Requests to Modify or Redact Contributor Information) Draft B.pdf",
+                  "doc_entities": [],
+                  "doc_id": 425653,
+                  "doc_type_id": 18,
+                  "doc_type_label": "Draft NPRM",
+                  "filename": "REG 2024-06 (Requests to Modify or Redact Contributor Information) Draft B",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425653/REG-2024-06-(Requests-to-Modify-or-Redact-Contributor-Information)-Draft-B.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 7,
+                  "doc_category_label": "Votes",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-12",
+                  "doc_description": "REG 2024-06 (Requests to Modify or Redact Contributor Information) Vote Cert (12.12.24).pdf",
+                  "doc_entities": [],
+                  "doc_id": 425656,
+                  "doc_type_id": 50,
+                  "doc_type_label": "Vote to approve",
+                  "filename": "REG 2024-06 (Requests to Modify or Redact Contributor Information) Vote Cert (12.12.24)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425656/REG-2024-06-(Requests-to-Modify-or-Redact-Contributor-Information)-Vote-Cert-(12.12.24).pdf"
+                }
+              ],
+              "level_2_label": "Open Meeting Documents"
+            },
+            {
+              "level_2": 2,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-10",
+                  "doc_description": "Campaign Legal Center",
+                  "doc_entities": [
+                    {
+                      "name": "Campaign Legal Center",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "Ghosh, Saurav",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "Ports, Shanna Reulbach",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425652,
+                  "doc_type_id": 77,
+                  "doc_type_label": "Comments",
+                  "filename": "CLC Comment on REG 2024-06 NPRM",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425652/CLC-Comment-on-REG-2024-06-NPRM.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-11",
+                  "doc_description": "Public Citizen and TI comment.pdf",
+                  "doc_entities": [
+                    {
+                      "name": "Greytak, Scott",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "Holman, Craig",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "Public Citizen",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "Transparency International U.S.",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425654,
+                  "doc_type_id": 77,
+                  "doc_type_label": "Comments",
+                  "filename": "Public Citizen and TI comment",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425654/Public-Citizen-and-TI-comment.pdf"
+                }
+              ],
+              "level_2_label": "Comments"
+            },
+            {
+              "level_2": 3,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-12",
+                  "doc_description": "Ex Parte Communication Regarding REG 2024-06 (Requests to Modify or Redact Contributor Information-Draft NPRM).pdf",
+                  "doc_entities": [
+                    {
+                      "name": "Rutkowski, Robert E., Esq.",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425655,
+                  "doc_type_id": 136,
+                  "doc_type_label": "Ex Parte Communication",
+                  "filename": "Ex Parte Communication Regarding REG 2024-06 (Requests to Modify or Redact Contributor Information-Draft NPRM)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 2,
+                  "level_1_label": "NPRM",
+                  "level_2": 3,
+                  "level_2_label": "Ex parte",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-06/425655/Ex-Parte-Communication-Regarding-REG-2024-06-(Requests-to-Modify-or-Redact-Contributor-Information-Draft-NPRM).pdf"
+                }
+              ],
+              "level_2_label": "Ex parte"
+            }
+          ],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-06/425657/FR-2024-29989.pdf"
+        },
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 6,
+          "doc_category_label": "Commencing Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-05-16",
+          "doc_description": "Memorandum to the Commission RE Draft Directive 2MAY24.pdf",
+          "doc_entities": [],
+          "doc_id": 425651,
+          "doc_type_id": 73,
+          "doc_type_label": "Commencing Document",
+          "filename": "Memorandum to the Commission RE Draft Directive 2MAY24",
+          "is_comment_eligible": false,
+          "is_key_document": false,
+          "level_1": 7,
+          "level_1_label": "Commencing Document",
+          "level_2": 0,
+          "level_2_label": "Commencing Document",
+          "level_2_labels": [],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-06/425651/Memorandum-to-the-Commission-RE-Draft-Directive-2MAY24.pdf"
+        }
+      ],
+      "fr_publication_dates": [
+        "2025-02-18",
+        "2024-12-19"
+      ],
+      "hearing_dates": [],
+      "is_open_for_comment": false,
+      "key_documents": [],
+      "last_updated": "2025-03-18T16:23:52",
+      "no_tier_documents": [],
+      "petitioner_names": [],
+      "published_flg": true,
+      "representative_names": [],
+      "rm_entities": [
+        {
+          "name": "516 Individual Comments",
+          "role": "Commenter"
+        },
+        {
+          "name": "517 Individual Comments",
+          "role": "Commenter"
+        },
+        {
+          "name": "Agema LLC",
+          "role": "Commenter"
+        },
+        {
+          "name": "Cabral, Nikole",
+          "role": "Commenter"
+        },
+        {
+          "name": "Campaign Legal Center",
+          "role": "Commenter"
+        },
+        {
+          "name": "Chlopak, Erin",
+          "role": "Commenter"
+        },
+        {
+          "name": "Citizens for Responsibility and Ethics in Washington",
+          "role": "Commenter"
+        },
+        {
+          "name": "Free Access Coalition",
+          "role": "Commenter"
+        },
+        {
+          "name": "Ghosh, Saurav",
+          "role": "Commenter"
+        },
+        {
+          "name": "Greytak, Scott",
+          "role": "Commenter"
+        },
+        {
+          "name": "Holman, Craig",
+          "role": "Commenter"
+        },
+        {
+          "name": "Institute for Free Speech",
+          "role": "Commenter"
+        },
+        {
+          "name": "McPhail, Stuart C.",
+          "role": "Commenter"
+        },
+        {
+          "name": "Neal, James W.",
+          "role": "Commenter"
+        },
+        {
+          "name": "Ports, Shanna Reulbach",
+          "role": "Commenter"
+        },
+        {
+          "name": "Public Citizen",
+          "role": "Commenter"
+        },
+        {
+          "name": "Roehrig, Kristen",
+          "role": "Commenter"
+        },
+        {
+          "name": "Rutkowski, Robert E., Esq.",
+          "role": "Commenter"
+        },
+        {
+          "name": "Smith, Bradley A.",
+          "role": "Commenter"
+        },
+        {
+          "name": "Staruch, Stephen",
+          "role": "Commenter"
+        },
+        {
+          "name": "Transparency International U.S.",
+          "role": "Commenter"
+        },
+        {
+          "name": "Wang, Eric",
+          "role": "Commenter"
+        },
+        {
+          "name": "Wozniak, Agnes",
+          "role": "Commenter"
+        }
+      ],
+      "rm_id": 3441803,
+      "rm_name": "Requests to Modify or Redact Contributor Information",
+      "rm_no": "2024-06",
+      "rm_number": "REG 2024-06",
+      "rm_serial": 6,
+      "rm_year": 2024,
+      "source": [],
+      "sync_status": "UPTODATE",
+      "testify_flg": null,
+      "title": "REG 2024-06 Requests to Modify or Redact Contributor Information",
+      "type": "rulemakings",
+      "vote_dates": [
+        "2024-12-12"
+      ],
+      "witness_names": []
+    }
+  ]
+}

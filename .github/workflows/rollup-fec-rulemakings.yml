@@ -1,0 +1,34 @@
+name: Rollup — fec_rulemakings (fec_rulemakings, fec_rulemaking_documents)
+
+# Ingests Federal Election Commission (FEC) rulemakings and rulemaking
+# documents/comments from OpenFEC's /v1/rulemaking/search/ endpoint (reusing
+# DATA_GOV_API_KEY / FEC_API_KEY, falling back to DEMO_KEY). Each run refreshes
+# all rulemaking & document metadata in ~4 API calls and spends the remainder of
+# its budget (FEC_RULEMAKINGS_MAX_MINUTES, default 20) incrementally extracting
+# PDF body text from www.fec.gov (prioritizing Public Comments and Federal
+# Register Documents, newest rulemakings first) using persisted crawl state on R2.
+on:
+  schedule:
+    # 08:15 UTC (3:15 / 4:15 am Eastern): off-peak window for api.open.fec.gov and fec.gov.
+    - cron: '15 8 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl state and race on the upload.
+concurrency:
+  group: rollup-fec-rulemakings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-fec-rulemakings
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 35

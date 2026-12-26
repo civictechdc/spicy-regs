@@ -12,6 +12,7 @@ from spicy_regs.transforms.build_docket_rins import build_docket_rins
 from spicy_regs.transforms.build_fcc_ecfs import build_fcc_filings, build_fcc_proceedings
 from spicy_regs.transforms.build_fdic_rulemakings import build_fdic_rulemakings
 from spicy_regs.transforms.build_fec_committees import build_fec_committees
+from spicy_regs.transforms.build_fec_rulemakings import build_fec_rulemakings
 from spicy_regs.transforms.build_federal_register import build_federal_register
 from spicy_regs.transforms.build_feed_summary import build_feed_summary
 from spicy_regs.transforms.build_fr_docket_links import build_fr_docket_links
@@ -65,6 +66,7 @@ __all__ = [
     "build_fdic_rulemakings",
     "build_pcaob_rulemakings",
     "build_fec_committees",
+    "build_fec_rulemakings",
     "build_rulemaking_lifecycles",
     "build_sam_entities",
     "build_sec_rulemakings",

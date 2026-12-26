@@ -131,6 +131,10 @@ SKIPPED = {
     # pcaob_rulemakings to a DateCheck on latest_release_date once first publish lands.
     "pcaob_rulemakings": "not yet published to R2; first backfill pending",
     "pcaob_comments": "not yet published to R2; first backfill pending",
+    # FEC rulemakings and rulemaking documents/comments (OpenFEC). Promote
+    # fec_rulemakings to a DateCheck on last_updated once first publish lands.
+    "fec_rulemakings": "not yet published to R2; first backfill pending",
+    "fec_rulemaking_documents": "not yet published to R2; first backfill pending",
 }
 
 

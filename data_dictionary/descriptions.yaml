@@ -1038,3 +1038,81 @@ tables:
       text_content: "Plain text extracted from the embedded-text PDF (or HTML/plain-text document); null while pending extraction or when no text could be extracted."
       text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
       fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."
+  fec_rulemakings:
+    summary: >-
+      One row per Federal Election Commission (FEC) rulemaking proceeding
+      (1989–present), ingested from the official OpenFEC
+      `/v1/rulemaking/search/` API by `build_fec_rulemakings`. The FEC does not
+      participate in regulations.gov, so this table extends the rulemaking
+      corpus to FEC rulemaking petitions, Notices of Availability, NPRMs,
+      interim and final rules, and explanations and justifications. Keyed by
+      OpenFEC's immutable `rm_id` (with unique human-readable `rm_no` such as
+      `2024-10`). Joins to `fec_rulemaking_documents` on `rm_id` (or `rm_no`)
+      and links to `federal_register`, `cfr_sections`, and `unified_agenda` via
+      `cfr_parts_json`, `fr_citations_json`, `fr_publication_dates_json`, and
+      `rin` (enriched from document metadata and extracted Federal Register PDF
+      preambles). `document_count` and `comment_count` are recomputed directly
+      from `fec_rulemaking_documents`.
+    columns:
+      rm_id: "Stable primary / dedup key: OpenFEC internal rulemaking identifier (e.g. `3479145`)."
+      rm_no: "Unique FEC rulemaking docket number (e.g. `2024-10`)."
+      rm_number: "Formatted FEC rulemaking label (e.g. `REG 2024-10`)."
+      rm_year: "Four-digit rulemaking year assigned by the FEC (e.g. `2024`)."
+      rm_name: "Short rulemaking title as listed by the FEC."
+      description: "Full rulemaking title/description returned by OpenFEC."
+      is_open_for_comment: "True when the rulemaking is currently open for public comment according to OpenFEC."
+      comment_close_date: "Official comment-period closing timestamp (`YYYY-MM-DDTHH:MM:SS`) when set, else null."
+      calculated_comment_close_date: "OpenFEC-calculated comment-period closing timestamp (`YYYY-MM-DDTHH:MM:SS`) when set, else null."
+      admin_close_date: "Administrative closing date/timestamp when set, else null."
+      fr_publication_dates_json: "JSON array of Federal Register publication dates (`YYYY-MM-DD`) associated with this rulemaking."
+      hearing_dates_json: "JSON array of public hearing dates (`YYYY-MM-DD`) associated with this rulemaking."
+      vote_dates_json: "JSON array of Commission vote dates (`YYYY-MM-DD`) associated with this rulemaking."
+      petitioner_names_json: "JSON array of deduplicated rulemaking petitioner names."
+      commenter_names_json: "JSON array of deduplicated public commenter names associated with this rulemaking."
+      counsel_names_json: "JSON array of deduplicated counsel/law-firm names appearing on filings in this rulemaking."
+      cfr_parts_json: "JSON array of cited Code of Federal Regulations parts (e.g. `[\"11 CFR Part 100\"]`) extracted from rulemaking/document metadata and extracted Federal Register PDF headers."
+      fr_citations_json: "JSON array of Federal Register volume/page citations (e.g. `[\"90 FR 210\"]`) extracted from rulemaking/document metadata and extracted Federal Register PDF headers."
+      rin: "Primary normalized Regulation Identifier Number if cited in rulemaking metadata or Federal Register PDF headers; null for most FEC proceedings."
+      last_updated: "OpenFEC `last_updated` ISO timestamp (`YYYY-MM-DDTHH:MM:SS`) for this rulemaking. Freshness watermark."
+      rulemaking_url: "Canonical `www.fec.gov` rulemaking page URL (`https://www.fec.gov/legal/rulemakings/<rm_no>/`)."
+      document_count: "Total count of rows in `fec_rulemaking_documents` belonging to this `rm_id`."
+      comment_count: "Count of public comment rows (`is_public_comment = TRUE`) in `fec_rulemaking_documents` belonging to this `rm_id`."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this rulemaking row was last fetched."
+  fec_rulemaking_documents:
+    summary: >-
+      One row per document in an FEC rulemaking docket (1989–present), flattened
+      from OpenFEC's nested `documents`, `level_2_labels[].level_2_docs`,
+      `no_tier_documents`, and `key_documents` structures and deduplicated by
+      `doc_id` by `build_fec_rulemakings`. Captures public comments
+      (`is_public_comment = TRUE`), ex-parte communications, Federal Register
+      notices (NOA, ANPRM, NPRM, Final Rules and E&J), commencing petitions,
+      hearing transcripts, agenda documents, open-meeting materials, and
+      Commission votes. Document PDF body text is downloaded and extracted
+      incrementally from `www.fec.gov` within each run's time budget
+      (prioritizing Public Comments and Federal Register Documents, newest
+      rulemakings first); `text_extraction_status` distinguishes pending
+      (`NULL`), succeeded (`ok`), scanned/empty PDFs (`empty`), encrypted
+      (`encrypted`), oversized (`too_large`), missing (`not_found`), unsupported
+      (`unsupported`), and parse errors (`error`). Sorted by
+      `(rm_year DESC, rm_no DESC, doc_date DESC, doc_id)`.
+    columns:
+      doc_id: "Stable primary / dedup key: OpenFEC internal document identifier (e.g. `425741`)."
+      rm_id: "Parent `fec_rulemakings.rm_id` foreign key."
+      rm_no: "Denormalized parent FEC rulemaking number (e.g. `2024-08`)."
+      rm_year: "Denormalized parent rulemaking year (e.g. `2024`)."
+      doc_date: "Document filing or publication date (`YYYY-MM-DD`), when provided by OpenFEC."
+      doc_category_label: "High-level OpenFEC document category (e.g. `Comments and Ex Parte Communications`, `Federal Register Document`, `Agenda Document`, `Open Meeting`, `Votes`, `Hearing`, `Press & Public Guidance`, `Commencing Document`)."
+      doc_type_label: "Specific OpenFEC document type (e.g. `Comments`, `Ex Parte Communication`, `NPRM`, `Final Rules and E&J`, `Notice of Availability`, `Hearing Transcript`, `Vote to approve`)."
+      level_1_label: "Top-level rulemaking stage grouping in SERS (e.g. `NPRM`, `Notice of Availability`, `Final Rules and E&J`, `Advance NPRM`, `Commencing Document`); null for untiered documents."
+      level_2_label: "Second-level grouping under `level_1_label` (e.g. `Comments`, `Open Meeting Documents`, `Ex parte`, `Hearing Materials`); null for untiered documents."
+      is_public_comment: "True for public comment submissions (excluding ex-parte communications and internal Commission documents)."
+      is_key_document: "True when OpenFEC flags the document as a key rulemaking document or lists it in `key_documents`."
+      is_comment_eligible: "OpenFEC `is_comment_eligible` flag indicating whether public comments can be submitted on this document."
+      filename: "Cleaned document title/filename reported by OpenFEC."
+      doc_description: "Additional document description reported by OpenFEC, when present."
+      entities_json: "JSON array of `{\"name\": ..., \"role\": ...}` objects from OpenFEC `doc_entities` (commenters, organizations, counsel, officers/representatives)."
+      document_url: "Canonical `www.fec.gov` URL to download the document PDF (e.g. `https://www.fec.gov/files/legal/rulemakings/...`)."
+      document_format: "Lowercased file format (`pdf`, `html`, `txt`, etc.), inferred from URL extension, HTTP `Content-Type`, or PDF magic bytes."
+      text_content: "Plain text extracted from the embedded-text PDF (or HTML/text document); null while pending extraction or when no text could be extracted."
+      text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this document row was last fetched or enriched."
