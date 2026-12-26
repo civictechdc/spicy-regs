@@ -1,0 +1,804 @@
+{
+  "total_rulemakings": 5,
+  "rulemakings": [
+    {
+      "admin_close_date": null,
+      "calculated_comment_close_date": null,
+      "comment_close_date": null,
+      "commenter_names": [],
+      "counsel_names": [],
+      "description": "REG 2024-10 Civil Monetary Penalties Annual Inflation Adjustments 2025",
+      "document_highlights": {},
+      "documents": [
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 4,
+          "doc_category_label": "Federal Register Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2025-01-03",
+          "doc_description": null,
+          "doc_entities": [],
+          "doc_id": 425670,
+          "doc_type_id": 295,
+          "doc_type_label": "Final Rules and E&J",
+          "filename": "REG 2024-10 (Civil Monetary Penalties Annual Inflation Adjustments) FEC 2024-31 Final Rules and EandJ 1.3.25",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "level_1": 12,
+          "level_1_label": "Final Rules and E&J",
+          "level_2": 0,
+          "level_2_label": "Final Rules and E&J",
+          "level_2_labels": [
+            {
+              "level_2": 1,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-19",
+                  "doc_description": null,
+                  "doc_entities": [],
+                  "doc_id": 425669,
+                  "doc_type_id": 110,
+                  "doc_type_label": "Draft Final Rules",
+                  "filename": "REG 2024-10 (Civil Monetary Penalties  2025) Tally Vote Cover Memo and  Draft Final Rule 12.19.24",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 12,
+                  "level_1_label": "Final Rules and E&J",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-10/425669/REG-2024-10-(Civil-Monetary-Penalties--2025)-Tally-Vote-Cover-Memo-and--Draft-Final-Rule-12.19.24.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 7,
+                  "doc_category_label": "Votes",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-12-23",
+                  "doc_description": "REG 2024-10 (Civil Monetary Penalties Inflation Adjustment 2025) 12.23.24.pdf",
+                  "doc_entities": [],
+                  "doc_id": 425658,
+                  "doc_type_id": 236,
+                  "doc_type_label": "Vote to approve",
+                  "filename": "REG 2024-10 (Civil Monetary Penalties Inflation Adjustment 2025) 12.23.24",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 12,
+                  "level_1_label": "Final Rules and E&J",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-10/425658/REG-2024-10-(Civil-Monetary-Penalties-Inflation-Adjustment-2025)-12.23.24.pdf"
+                }
+              ],
+              "level_2_label": "Open Meeting Documents"
+            }
+          ],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-10/425670/REG-2024-10-(Civil-Monetary-Penalties-Annual-Inflation-Adjustments)-FEC-2024-31-Final-Rules-and-EandJ-1.3.25.pdf"
+        }
+      ],
+      "fr_publication_dates": [
+        "2025-01-03"
+      ],
+      "hearing_dates": [],
+      "is_open_for_comment": false,
+      "key_documents": [
+        {
+          "doc_date": "2025-01-03",
+          "doc_description": null,
+          "doc_id": 425670,
+          "doc_type_id": 295,
+          "doc_type_label": "Final Rules and E&J",
+          "filename": "REG 2024-10 (Civil Monetary Penalties Annual Inflation Adjustments) FEC 2024-31 Final Rules and EandJ 1.3.25",
+          "url": "/files/legal/rulemakings/2024-10/425670/REG-2024-10-(Civil-Monetary-Penalties-Annual-Inflation-Adjustments)-FEC-2024-31-Final-Rules-and-EandJ-1.3.25.pdf"
+        }
+      ],
+      "last_updated": "2025-01-06T13:06:17",
+      "no_tier_documents": [],
+      "petitioner_names": [],
+      "published_flg": true,
+      "representative_names": [],
+      "rm_entities": [],
+      "rm_id": 3479145,
+      "rm_name": "Civil Monetary Penalties Annual Inflation Adjustments 2025",
+      "rm_no": "2024-10",
+      "rm_number": "REG 2024-10",
+      "rm_serial": 10,
+      "rm_year": 2024,
+      "source": [],
+      "sync_status": "UPTODATE",
+      "testify_flg": null,
+      "title": "REG 2024-10 Civil Monetary Penalties Annual Inflation Adjustments 2025",
+      "type": "rulemakings",
+      "vote_dates": [
+        "2024-12-23"
+      ],
+      "witness_names": []
+    },
+    {
+      "admin_close_date": null,
+      "calculated_comment_close_date": null,
+      "comment_close_date": null,
+      "commenter_names": [],
+      "counsel_names": [],
+      "description": "REG 2024-09 Input Costs for Internet Communications",
+      "document_highlights": {},
+      "documents": [
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 6,
+          "doc_category_label": "Commencing Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-10-09",
+          "doc_description": null,
+          "doc_entities": [],
+          "doc_id": 425583,
+          "doc_type_id": 73,
+          "doc_type_label": "Commencing Document",
+          "filename": "Proposed NPRM on 11 CFR 100.26 (Internet Exemption) (Memorandum from Commissioner Broussard dated 10.9.24)",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "level_1": 7,
+          "level_1_label": "Commencing Document",
+          "level_2": 0,
+          "level_2_label": "Commencing Document",
+          "level_2_labels": [],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-09/425583/Proposed-NPRM-on-11-CFR-100.26-(Internet-Exemption)-(Memorandum-from-Commissioner-Broussard-dated-10.9.24).pdf"
+        }
+      ],
+      "fr_publication_dates": [],
+      "hearing_dates": [],
+      "is_open_for_comment": false,
+      "key_documents": [
+        {
+          "doc_date": null,
+          "doc_description": "Commencing Document 10/23/2024 Vote Cert (Memorandum from Commissioner Broussard dated 10.9.24)",
+          "doc_id": 425582,
+          "doc_type_id": 89,
+          "doc_type_label": "Other (Vote Document)",
+          "filename": "Vote Cert (Memorandum from Commissioner Broussard dated 10.9.24) (10.23.24)",
+          "url": "/files/legal/rulemakings/2024-09/425582/Vote-Cert-(Memorandum-from-Commissioner-Broussard-dated-10.9.24)-(10.23.24).pdf"
+        },
+        {
+          "doc_date": "2024-10-09",
+          "doc_description": null,
+          "doc_id": 425583,
+          "doc_type_id": 73,
+          "doc_type_label": "Commencing Document",
+          "filename": "Proposed NPRM on 11 CFR 100.26 (Internet Exemption) (Memorandum from Commissioner Broussard dated 10.9.24)",
+          "url": "/files/legal/rulemakings/2024-09/425583/Proposed-NPRM-on-11-CFR-100.26-(Internet-Exemption)-(Memorandum-from-Commissioner-Broussard-dated-10.9.24).pdf"
+        }
+      ],
+      "last_updated": "2024-10-30T13:35:52",
+      "no_tier_documents": [
+        {
+          "doc_category_id": 7,
+          "doc_category_label": "Votes",
+          "doc_date": null,
+          "doc_description": "Commencing Document 10/23/2024 Vote Cert (Memorandum from Commissioner Broussard dated 10.9.24)",
+          "doc_id": 425582,
+          "doc_type_id": 89,
+          "doc_type_label": "Other (Vote Document)",
+          "filename": "Vote Cert (Memorandum from Commissioner Broussard dated 10.9.24) (10.23.24)",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-09/425582/Vote-Cert-(Memorandum-from-Commissioner-Broussard-dated-10.9.24)-(10.23.24).pdf"
+        }
+      ],
+      "petitioner_names": [],
+      "published_flg": true,
+      "representative_names": [],
+      "rm_entities": [],
+      "rm_id": 3473371,
+      "rm_name": "Input Costs for Internet Communications",
+      "rm_no": "2024-09",
+      "rm_number": "REG 2024-09",
+      "rm_serial": 9,
+      "rm_year": 2024,
+      "source": [],
+      "sync_status": "UPTODATE",
+      "testify_flg": null,
+      "title": "REG 2024-09 Input Costs for Internet Communications",
+      "type": "rulemakings",
+      "vote_dates": [],
+      "witness_names": []
+    },
+    {
+      "admin_close_date": null,
+      "calculated_comment_close_date": "2025-01-27T23:59:59",
+      "comment_close_date": "2025-01-27T23:59:59",
+      "commenter_names": [
+        "Jones, Tracey",
+        "Langer, Andrew",
+        "Langer, Andrew",
+        "The Innovative Payments Association"
+      ],
+      "counsel_names": [
+        "Baird Holm LLP",
+        "Rosenberg, Eli"
+      ],
+      "description": "REG 2024-08 Amendments of Rules Regarding Contributions from Untraceable Electronic Payment Methods",
+      "document_highlights": {},
+      "documents": [
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 4,
+          "doc_category_label": "Federal Register Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-11-26",
+          "doc_description": "NOA.pdf",
+          "doc_entities": [],
+          "doc_id": 425629,
+          "doc_type_id": 66,
+          "doc_type_label": "Notice of Availability",
+          "filename": "NOA",
+          "is_comment_eligible": false,
+          "is_key_document": false,
+          "level_1": 14,
+          "level_1_label": "Notice of Availability",
+          "level_2": 0,
+          "level_2_label": "Notice of Availability",
+          "level_2_labels": [
+            {
+              "level_2": 1,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 7,
+                  "doc_category_label": "Votes",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-13",
+                  "doc_description": "REG 2024-08 (Untraceable Electronic Payment Methods)  Draft Notice of Availability Agenda Document No. 24-47-A (Draft A) (11.13.24).pdf",
+                  "doc_entities": [],
+                  "doc_id": 425609,
+                  "doc_type_id": 44,
+                  "doc_type_label": "Vote to approve",
+                  "filename": "REG 2024-08 (Untraceable Electronic Payment Methods)  Draft Notice of Availability Agenda Document No. 24-47-A (Draft A) (11.13.24)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 14,
+                  "level_1_label": "Notice of Availability",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-08/425609/REG-2024-08-(Untraceable-Electronic-Payment-Methods)--Draft-Notice-of-Availability-Agenda-Document-No.-24-47-A-(Draft-A)-(11.13.24).pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 3,
+                  "doc_category_label": "Agenda Document",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-14",
+                  "doc_description": "REG 2024-08 (Untraceable Electronic Payment Methods) Draft NOA.pdf",
+                  "doc_entities": [],
+                  "doc_id": 425595,
+                  "doc_type_id": 27,
+                  "doc_type_label": "Draft Notice of Availability",
+                  "filename": "REG 2024-08 (Untraceable Electronic Payment Methods) Draft NOA",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 14,
+                  "level_1_label": "Notice of Availability",
+                  "level_2": 1,
+                  "level_2_label": "Open Meeting Documents",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-08/425595/REG-2024-08-(Untraceable-Electronic-Payment-Methods)-Draft-NOA.pdf"
+                }
+              ],
+              "level_2_label": "Open Meeting Documents"
+            },
+            {
+              "level_2": 2,
+              "level_2_docs": [
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-26",
+                  "doc_description": "REG_2024_08_Jones_Tracey_11_26_2024_22_12_27_CommentText.pdf",
+                  "doc_entities": [
+                    {
+                      "name": "Jones, Tracey",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425741,
+                  "doc_type_id": 74,
+                  "doc_type_label": "Comments",
+                  "filename": "REG_2024_08_Jones_Tracey_11_26_2024_22_12_27_CommentText",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 14,
+                  "level_1_label": "Notice of Availability",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-08/425741/REG_2024_08_Jones_Tracey_11_26_2024_22_12_27_CommentText.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2024-11-29",
+                  "doc_description": "REG_2024_08_Yarbrough__Marilou__11_29_2024_20_24_27_CommentText.pdf",
+                  "doc_entities": [
+                    {
+                      "name": "Yarbrough, Marilou",
+                      "role": "Officer/Representative"
+                    }
+                  ],
+                  "doc_id": 425781,
+                  "doc_type_id": 74,
+                  "doc_type_label": "Comments",
+                  "filename": "REG_2024_08_Yarbrough__Marilou__11_29_2024_20_24_27_CommentText",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 14,
+                  "level_1_label": "Notice of Availability",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-08/425781/REG_2024_08_Yarbrough__Marilou__11_29_2024_20_24_27_CommentText.pdf"
+                },
+                {
+                  "doc_admin_close_date": null,
+                  "doc_calc_comment_close_date": null,
+                  "doc_category_id": 5,
+                  "doc_category_label": "Comments and Ex Parte Communications",
+                  "doc_comment_close_date": null,
+                  "doc_date": "2025-01-27",
+                  "doc_description": "REG_2024_08_Rosenberg_Eli_01_27_2025_11_22_46_Comment Letter to Federal Election Commission Regarding Petition on Prepaid Cards (Filed - 1.27.2025).pdf",
+                  "doc_entities": [
+                    {
+                      "name": "Tate, Brian",
+                      "role": "Commenter"
+                    },
+                    {
+                      "name": "The Innovative Payments Association",
+                      "role": "Commenter"
+                    }
+                  ],
+                  "doc_id": 425762,
+                  "doc_type_id": 74,
+                  "doc_type_label": "Comments",
+                  "filename": "REG_2024_08_Rosenberg_Eli_01_27_2025_11_22_46_Comment Letter to Federal Election Commission Regarding Petition on Prepaid Cards (Filed - 1.27.2025)",
+                  "is_comment_eligible": false,
+                  "is_key_document": false,
+                  "level_1": 14,
+                  "level_1_label": "Notice of Availability",
+                  "level_2": 2,
+                  "level_2_label": "Comments",
+                  "sort_order": 0,
+                  "url": "/files/legal/rulemakings/2024-08/425762/REG_2024_08_Rosenberg_Eli_01_27_2025_11_22_46_Comment-Letter-to-Federal-Election-Commission-Regarding-Petition-on-Prepaid-Cards-(Filed---1.27.2025).pdf"
+                }
+              ],
+              "level_2_label": "Comments"
+            }
+          ],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-08/425629/NOA.pdf"
+        },
+        {
+          "doc_admin_close_date": null,
+          "doc_calc_comment_close_date": null,
+          "doc_category_id": 6,
+          "doc_category_label": "Commencing Document",
+          "doc_comment_close_date": null,
+          "doc_date": "2024-10-22",
+          "doc_description": "Rulemaking Petition",
+          "doc_entities": [],
+          "doc_id": 425690,
+          "doc_type_id": 73,
+          "doc_type_label": "Commencing Document",
+          "filename": "OCR Rulemaking petition_Paxton (10.22.24)",
+          "is_comment_eligible": false,
+          "is_key_document": true,
+          "level_1": 7,
+          "level_1_label": "Commencing Document",
+          "level_2": 0,
+          "level_2_label": "Commencing Document",
+          "level_2_labels": [],
+          "sort_order": 0,
+          "url": "/files/legal/rulemakings/2024-08/425690/OCR-Rulemaking-petition_Paxton-(10.22.24).pdf"
+        }
+      ],
+      "fr_publication_dates": [
+        "2025-01-27",
+        "2024-11-26"
+      ],
+      "hearing_dates": [],
+      "is_open_for_comment": false,
+      "key_documents": [
+        {
+          "doc_date": "2024-10-22",
+          "doc_description": "Rulemaking Petition",
+          "doc_id": 425690,
+          "doc_type_id": 73,
+          "doc_type_label": "Commencing Document",
+          "filename": "OCR Rulemaking petition_Paxton (10.22.24)",
+          "url": "/files/legal/rulemakings/2024-08/425690/OCR-Rulemaking-petition_Paxton-(10.22.24).pdf"
+        }
+      ],
+      "last_updated": "2025-01-28T16:26:22",
+      "no_tier_documents": [],
+      "petitioner_names": [
+        "Paxton, Ken"
+      ],
+      "published_flg": true,
+      "representative_names": [
+        "Yarbrough, Marilou"
+      ],
+      "rm_entities": [
+        {
+          "name": "Alexander, Mike",
+          "role": "Commenter"
+        },
+        {
+          "name": "Anderson, Andy",
+          "role": "Commenter"
+        },
+        {
+          "name": "Baird Holm LLP",
+          "role": "Counsel"
+        },
+        {
+          "name": "Barker, Carole",
+          "role": "Commenter"
+        },
+        {
+          "name": "Becker, Judi",
+          "role": "Commenter"
+        },
+        {
+          "name": "Becker, Stephen",
+          "role": "Commenter"
+        },
+        {
+          "name": "brown, ralph",
+          "role": "Commenter"
+        },
+        {
+          "name": "Brule, Steve",
+          "role": "Commenter"
+        },
+        {
+          "name": "Butler, Pamela",
+          "role": "Commenter"
+        },
+        {
+          "name": "Cabral, Nikole",
+          "role": "Commenter"
+        },
+        {
+          "name": "caruso, Vince",
+          "role": "Commenter"
+        },
+        {
+          "name": "Center for Regulatory Freedom",
+          "role": "Commenter"
+        },
+        {
+          "name": "Conservative Political Action Coalition Foundation",
+          "role": "Commenter"
+        },
+        {
+          "name": "Coss, Stephen",
+          "role": "Commenter"
+        },
+        {
+          "name": "Costello, Melanie",
+          "role": "Commenter"
+        },
+        {
+          "name": "Coyne, Kevin",
+          "role": "Commenter"
+        },
+        {
+          "name": "Daughenbaugh, Lisa",
+          "role": "Commenter"
+        },
+        {
+          "name": "Davis, Deborah",
+          "role": "Commenter"
+        },
+        {
+          "name": "Dean, Dezri",
+          "role": "Commenter"
+        },
+        {
+          "name": "Featherston, Anne",
+          "role": "Commenter"
+        },
+        {
+          "name": "Fleharty, Barry",
+          "role": "Commenter"
+        },
+        {
+          "name": "Franklin, Laura",
+          "role": "Commenter"
+        },
+        {
+          "name": "Frazier, Michael",
+          "role": "Commenter"
+        },
+        {
+          "name": "Fyre, Sarah",
+          "role": "Commenter"
+        },
+        {
+          "name": "George, Phillip",
+          "role": "Commenter"
+        },
+        {
+          "name": "Glaser, Leilani",
+          "role": "Commenter"
+        },
+        {
+          "name": "Haas, Michael",
+          "role": "Commenter"
+        },
+        {
+          "name": "Halbert, Melissa",
+          "role": "Commenter"
+        },
+        {
+          "name": "Hall, Virginia",
+          "role": "Commenter"
+        },
+        {
+          "name": "Helms, Steve",
+          "role": "Commenter"
+        },
+        {
+          "name": "Hickman, Jeannie",
+          "role": "Commenter"
+        },
+        {
+          "name": "Hoffer, Peggy",
+          "role": "Commenter"
+        },
+        {
+          "name": "Hunter, Richard",
+          "role": "Commenter"
+        },
+        {
+          "name": "Joan, Betty",
+          "role": "Commenter"
+        },
+        {
+          "name": "Jones, Tracey",
+          "role": "Commenter"
+        },
+        {
+          "name": "Junkin, Yolanda",
+          "role": "Commenter"
+        },
+        {
+          "name": "Kemner, Robert",
+          "role": "Commenter"
+        },
+        {
+          "name": "Knowles, Jon",
+          "role": "Commenter"
+        },
+        {
+          "name": "Lamb, Geoffrey",
+          "role": "Commenter"
+        },
+        {
+          "name": "Land, Robert",
+          "role": "Commenter"
+        },
+        {
+          "name": "Langer, Andrew",
+          "role": "Commenter"
+        },
+        {
+          "name": "Langer, Andrew",
+          "role": "Commenter"
+        },
+        {
+          "name": "Lubell, Paul",
+          "role": "Commenter"
+        },
+        {
+          "name": "Maglicco, Larry",
+          "role": "Commenter"
+        },
+        {
+          "name": "Marshal, James",
+          "role": "Commenter"
+        },
+        {
+          "name": "McMillan, John",
+          "role": "Commenter"
+        },
+        {
+          "name": "Nasby, Richard",
+          "role": "Commenter"
+        },
+        {
+          "name": "Pambin, Donald",
+          "role": "Commenter"
+        },
+        {
+          "name": "Paradise, Len",
+          "role": "Commenter"
+        },
+        {
+          "name": "Paxton, Ken",
+          "role": "Petitioner"
+        },
+        {
+          "name": "Piechowski, Linda",
+          "role": "Commenter"
+        },
+        {
+          "name": "Piety, Bobbie",
+          "role": "Commenter"
+        },
+        {
+          "name": "Price, Christopher",
+          "role": "Commenter"
+        },
+        {
+          "name": "Reiser, Anne",
+          "role": "Commenter"
+        },
+        {
+          "name": "Rettmann, Gary",
+          "role": "Commenter"
+        },
+        {
+          "name": "Roberson, Greg",
+          "role": "Commenter"
+        },
+        {
+          "name": "Rosenberg, Eli",
+          "role": "Counsel"
+        },
+        {
+          "name": "Rose, Vivien",
+          "role": "Commenter"
+        },
+        {
+          "name": "runion, nate",
+          "role": "Commenter"
+        },
+        {
+          "name": "Sass, David",
+          "role": "Commenter"
+        },
+        {
+          "name": "Sautter, Ronald",
+          "role": "Commenter"
+        },
+        {
+          "name": "Shapiro, Deanna",
+          "role": "Commenter"
+        },
+        {
+          "name": "Skousen, Jess",
+          "role": "Commenter"
+        },
+        {
+          "name": "Smartt, Lori",
+          "role": "Commenter"
+        },
+        {
+          "name": "Smith, Travis",
+          "role": "Commenter"
+        },
+        {
+          "name": "Speer, Scott",
+          "role": "Commenter"
+        },
+        {
+          "name": "Staruch, Stephen",
+          "role": "Commenter"
+        },
+        {
+          "name": "Stewart, Peter",
+          "role": "Commenter"
+        },
+        {
+          "name": "Strothenke, June",
+          "role": "Commenter"
+        },
+        {
+          "name": "Stultz, Kerry",
+          "role": "Commenter"
+        },
+        {
+          "name": "Swaim, Barb",
+          "role": "Commenter"
+        },
+        {
+          "name": "Swim, David",
+          "role": "Commenter"
+        },
+        {
+          "name": "Tate, Brian",
+          "role": "Commenter"
+        },
+        {
+          "name": "The Innovative Payments Association",
+          "role": "Commenter"
+        },
+        {
+          "name": "Thompson, Michelle",
+          "role": "Commenter"
+        },
+        {
+          "name": "Tobin, Cristina",
+          "role": "Commenter"
+        },
+        {
+          "name": "Turtle, Walking",
+          "role": "Commenter"
+        },
+        {
+          "name": "Wallace, Edsel",
+          "role": "Commenter"
+        },
+        {
+          "name": "Weixel, Richard",
+          "role": "Commenter"
+        },
+        {
+          "name": "Wozniak, Agnes",
+          "role": "Commenter"
+        },
+        {
+          "name": "Yarbrough, Marilou",
+          "role": "Officer/Representative"
+        },
+        {
+          "name": "Yarbrough, Marilou",
+          "role": "Commenter"
+        },
+        {
+          "name": "Yarbrough, Marilou",
+          "role": "Commenter"
+        },
+        {
+          "name": "Zanett, Robert",
+          "role": "Commenter"
+        }
+      ],
+      "rm_id": 3472947,
+      "rm_name": "Amendments of Rules Regarding Contributions from Untraceable Electronic Payment Methods",
+      "rm_no": "2024-08",
+      "rm_number": "REG 2024-08",
+      "rm_serial": 8,
+      "rm_year": 2024,
+      "source": [],
+      "sync_status": "UPTODATE",
+      "testify_flg": null,
+      "title": "REG 2024-08 Amendments of Rules Regarding Contributions from Untraceable Electronic Payment Methods",
+      "type": "rulemakings",
+      "vote_dates": [
+        "2024-11-13"
+      ],
+      "witness_names": []
+    }
+  ]
+}
