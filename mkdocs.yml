@@ -76,3 +76,5 @@ nav:
       - usaspending_recipients: tables/usaspending_recipients.md
       - fcc_proceedings: tables/fcc_proceedings.md
       - fcc_filings: tables/fcc_filings.md
+      - sec_rulemakings: tables/sec_rulemakings.md
+      - sec_comments: tables/sec_comments.md

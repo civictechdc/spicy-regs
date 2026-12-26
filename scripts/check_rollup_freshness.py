@@ -112,6 +112,10 @@ SKIPPED = {
     "state_actions": "not yet published to R2; first backfill pending",
     "state_stages": "not yet published to R2; first backfill pending",
     "state_comments": "not yet published to R2; first backfill pending",
+    # SEC rulemakings and public comments. Promote sec_rulemakings to a
+    # DateCheck on issue_date (and/or fetched_at) once the first publish lands.
+    "sec_rulemakings": "not yet published to R2; first backfill pending",
+    "sec_comments": "not yet published to R2; first backfill pending",
 }
 
 
