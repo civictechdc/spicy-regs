@@ -6,6 +6,41 @@ per-release copy lives in [`CHANGELOG.md`](https://github.com/civictechdc/spicy-
 at the repository root and on the
 [GitHub Releases](https://github.com/civictechdc/spicy-regs/releases) page.
 
+## 2026-12-26
+
+Spicy Regs expanded beyond regulations.gov and the FCC to ingest **five more
+independent federal rulemaking portals** — the **SEC**, **FDIC**, **PCAOB**,
+**FEC**, and **Copyright Royalty Board (CRB)** — adding ten new public Parquet
+tables with resumable nightly crawls and extracted comment PDF/HTML text.
+
+!!! note "New tables"
+    Every table below is published as `https://data.spicy-regs.dev/<name>.parquet`,
+    exposed through the MCP server, and documented under **Tables** in the nav.
+
+### New data sources
+
+| Table | Source | PR |
+| --- | --- | --- |
+| `sec_rulemakings`, `sec_comments` | SEC rulemaking activity, comment letters, meeting memos, and form-letter tallies (`www.sec.gov`) | [#280](https://github.com/civictechdc/spicy-regs/pull/280) |
+| `fdic_rulemakings`, `fdic_comments` | FDIC Federal Register publications, public comments, staff disclosures, and form letters (`www.fdic.gov`, 2009–present) | [#281](https://github.com/civictechdc/spicy-regs/pull/281), [#285](https://github.com/civictechdc/spicy-regs/pull/285) |
+| `pcaob_rulemakings`, `pcaob_comments` | PCAOB rulemaking dockets, comment letters, and public meeting statements (`pcaobus.org`, 2003–present), with SEC Form 19b-4 & release join keys | [#286](https://github.com/civictechdc/spicy-regs/pull/286) |
+| `fec_rulemakings`, `fec_rulemaking_documents` | FEC rulemakings and rulemaking documents/comments via OpenFEC `/v1/rulemaking/search/` (1989–present) | [#283](https://github.com/civictechdc/spicy-regs/pull/283) |
+| `crb_proceedings`, `crb_filings` | Copyright Royalty Board active & archived proceedings and filings (`app.crb.gov`, 1978–present) | [#284](https://github.com/civictechdc/spicy-regs/pull/284) |
+
+### Fixed & improved
+
+- **FDIC legacy comment parser:** fixed mixed `"Comments and Staff Disclosures"` /
+  stacked-header tables, legacy form-letter submission counts, multi-page
+  comment subpages (`Page 2–4`), and 404 HTML responses on `.pdf` links, with
+  automatic `COMMENT_PARSER_VERSION = 2` re-crawl repair ([#285](https://github.com/civictechdc/spicy-regs/pull/285)).
+- **Freshness monitoring:** promoted live `sec_rulemakings` and
+  `fdic_rulemakings` to `EXTERNAL_DATE_CHECKS` in `check_rollup_freshness.py`
+  ([#285](https://github.com/civictechdc/spicy-regs/pull/285)).
+- **Docs:** refreshed the Data Dictionary overview (`docs/index.md`) to include
+  all 42 published tables (including the 10 new independent-agency tables and
+  derived lifecycle/link rollups) and added Python query examples for
+  independent-agency tables.
+
 ## 2026-08-26
 
 This cycle was mostly about how the data is served rather than what's in it: the

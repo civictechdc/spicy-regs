@@ -127,6 +127,43 @@ con.execute(f"""
 """).fetchall()
 ```
 
+### Independent agencies (SEC, FDIC, PCAOB, FEC, CRB)
+
+Agencies that do not use regulations.gov live in their own paired tables
+(`*_rulemakings` / `*_comments`, `fec_rulemaking_documents`, `crb_proceedings` /
+`crb_filings`) with extracted comment PDF/HTML text in `text_content`:
+
+```python
+# Top SEC rulemakings by total submissions (individual comments + form letters)
+con.execute(f"""
+    SELECT file_number, title, comment_count, form_letter_total
+    FROM {table('sec_rulemakings')}
+    ORDER BY comment_count + form_letter_total DESC
+    LIMIT 10
+""").fetchall()
+
+# FDIC publications joined to their comments via shared canonical comment_page_id
+con.execute(f"""
+    SELECT r.publication_date, r.rin, r.title,
+           COUNT(c.comment_id) AS rows,
+           SUM(c.submission_count) AS total_submissions
+    FROM {table('fdic_rulemakings')} r
+    JOIN {table('fdic_comments')} c USING (comment_page_id)
+    WHERE r.rin IS NOT NULL
+    GROUP BY ALL
+    ORDER BY total_submissions DESC
+    LIMIT 10
+""").fetchall()
+
+# PCAOB dockets alongside their SEC approval dates and comment counts
+con.execute(f"""
+    SELECT docket_number, title, sec_approval_date, comment_count
+    FROM {table('pcaob_rulemakings')}
+    ORDER BY latest_release_date DESC
+    LIMIT 10
+""").fetchall()
+```
+
 ## Comments (the large one)
 
 `comments` is tens of millions of rows. Reading the whole thing isn't the way
