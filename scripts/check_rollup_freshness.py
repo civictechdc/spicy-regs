@@ -77,6 +77,17 @@ EXTERNAL_DATE_CHECKS = (
     # (2018-19 shutdown) and 14 days (Jan 2025 regulatory freeze), so 21 days
     # avoids paging on a freeze but still catches a stalled ingest.
     DateCheck("oira_reviews", "received_date", 21),
+    # SEC issues rulemakings in batches around open meetings, with quiet
+    # summer/shutdown stretches up to ~73–95 days since 2020 (36d max in 2026).
+    # Unchanged activity pages do not rewrite fetched_at once backfill finishes,
+    # so watch issue_date with a 90-day budget rather than fetched_at.
+    DateCheck("sec_rulemakings", "issue_date", 90),
+    # FDIC publishes Federal Register notices regularly (max gap since 2020 is
+    # 30 days, 27 days in 2026) and every daily crawl refreshes the current
+    # year's index page, updating fetched_at. Watch both so a broken workflow
+    # pages within 4 days and a silent parser stall surfaces within 45 days.
+    DateCheck("fdic_rulemakings", "publication_date", 45),
+    DateCheck("fdic_rulemakings", "fetched_at", 4),
 )
 
 DATE_CHECKS = BASE_TABLE_CHECKS + EXTERNAL_DATE_CHECKS
@@ -112,14 +123,10 @@ SKIPPED = {
     "state_actions": "not yet published to R2; first backfill pending",
     "state_stages": "not yet published to R2; first backfill pending",
     "state_comments": "not yet published to R2; first backfill pending",
-    # SEC rulemakings and public comments. Promote sec_rulemakings to a
-    # DateCheck on issue_date (and/or fetched_at) once the first publish lands.
-    "sec_rulemakings": "not yet published to R2; first backfill pending",
-    "sec_comments": "not yet published to R2; first backfill pending",
-    # FDIC Federal Register publications and public comments. Promote
-    # fdic_rulemakings to a DateCheck on publication_date once first publish lands.
-    "fdic_rulemakings": "not yet published to R2; first backfill pending",
-    "fdic_comments": "not yet published to R2; first backfill pending",
+    # SEC and FDIC public comments are bursty (dockets go quiet for weeks);
+    # their parent *_rulemakings tables are watched in EXTERNAL_DATE_CHECKS.
+    "sec_comments": "bursty public comments; parent sec_rulemakings table is watched",
+    "fdic_comments": "bursty public comments; parent fdic_rulemakings table is watched",
 }
 
 

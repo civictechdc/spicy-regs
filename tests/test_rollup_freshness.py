@@ -205,3 +205,37 @@ def test_mirror_last_modified_raises_without_fallback_on_server_errors(monkeypat
         with pytest.raises(httpx.HTTPStatusError):
             freshness._mirror_last_modified(base_url)
         assert requests_seen == [("GET", "/generations/comments/manifest.json")]
+
+
+def test_sec_and_fdic_rulemakings_are_monitored():
+    """SEC and FDIC rulemaking rollups are live on R2 and watched; comment tables stay skipped."""
+    from scripts.check_rollup_freshness import DATE_CHECKS, SKIPPED
+
+    monitored = {(c.table, c.column) for c in DATE_CHECKS}
+    assert ("sec_rulemakings", "issue_date") in monitored
+    assert ("fdic_rulemakings", "publication_date") in monitored
+    assert ("fdic_rulemakings", "fetched_at") in monitored
+    assert "sec_rulemakings" not in SKIPPED
+    assert "fdic_rulemakings" not in SKIPPED
+    assert "sec_comments" in SKIPPED
+    assert "fdic_comments" in SKIPPED
+
+
+def test_sec_and_fdic_rulemakings_freshness_evaluation():
+    rows = [
+        ("sec_rulemakings", "issue_date", "2026-12-18", 935),
+        ("fdic_rulemakings", "publication_date", "2026-12-18", 1684),
+        ("fdic_rulemakings", "fetched_at", "2026-12-26T06:48:54Z", 1684),
+    ]
+    assert evaluate_date_rows(rows, date(2026, 12, 26)) == []
+
+    stale_rows = [
+        ("sec_rulemakings", "issue_date", "2026-08-01", 935),
+        ("fdic_rulemakings", "publication_date", "2026-10-01", 1684),
+        ("fdic_rulemakings", "fetched_at", "2026-12-15T06:48:54Z", 1684),
+    ]
+    failures = evaluate_date_rows(stale_rows, date(2026, 12, 26))
+    assert len(failures) == 3
+    assert any("sec_rulemakings" in f for f in failures)
+    assert any("fdic_rulemakings (publication_date)" in f for f in failures)
+    assert any("fdic_rulemakings (fetched_at)" in f for f in failures)

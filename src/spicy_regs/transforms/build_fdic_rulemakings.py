@@ -113,6 +113,8 @@ _PAGE_META_SCHEMA = pa.schema(
     ]
 )
 
+_RECRAWLED_PAGE_SCHEMA = pa.schema([("comment_page_id", pa.string())])
+
 
 @dataclass
 class FdicRulemakingsBuild:
@@ -255,9 +257,23 @@ def _known(priors: dict[str, Path | None]) -> FdicKnownState:
                 f"""
                 SELECT comment_id, comment_page_id, publication_id, rin, comments_url,
                        comment_number, comment_type, commenter_name, submission_count,
-                       document_url, document_format
+                       document_url,
+                       CASE
+                           WHEN lower(document_url) LIKE '%.pdf'
+                                AND lower(COALESCE(document_format, '')) IN ('html', 'htm')
+                           THEN 'pdf'
+                           ELSE document_format
+                       END AS document_format
                 FROM read_parquet('{c_sql}')
-                WHERE text_extraction_status IS NULL AND document_url IS NOT NULL
+                WHERE document_url IS NOT NULL
+                  AND (
+                      text_extraction_status IS NULL
+                      OR (
+                          lower(document_url) LIKE '%.pdf'
+                          AND lower(COALESCE(document_format, '')) IN ('html', 'htm')
+                          AND text_extraction_status = 'ok'
+                      )
+                  )
                 """
             ).fetchall()
             known.pending_documents = [
@@ -294,18 +310,69 @@ def _known(priors: dict[str, Path | None]) -> FdicKnownState:
 # --------------------------------------------------------------------------- #
 
 
-def _merge_comments(output_dir: Path, rows: list[dict[str, Any]], prior: Path | None) -> Path:
+def _merge_comments(
+    output_dir: Path,
+    rows: list[dict[str, Any]],
+    prior: Path | None,
+    *,
+    recrawled_page_ids: set[str] | None = None,
+) -> Path:
     """Merge new comment rows over ``prior``, preserving extracted text & resolved format on refreshes."""
     out_file = output_dir / COMMENTS_OUTPUT
     new_file = output_dir / f"_new_{COMMENTS_OUTPUT}"
     pq.write_table(pa.Table.from_pylist(rows, schema=COMMENT_SCHEMA), new_file, compression="zstd")
+
+    recrawled_tbl = pa.Table.from_pylist(
+        [{"comment_page_id": cpid} for cpid in sorted(recrawled_page_ids or ())],
+        schema=_RECRAWLED_PAGE_SCHEMA,
+    )
 
     spill_dir = output_dir / ".duckdb_tmp"
     spill_dir.mkdir(exist_ok=True)
     cols = ", ".join(COMMENT_SCHEMA.names)
     sources = [f"SELECT {cols}, 1 AS _src, row_number() OVER () AS _ord FROM read_parquet('{_sql_path(new_file)}')"]
     if prior is not None:
-        sources.append(f"SELECT {cols}, 0 AS _src, 0 AS _ord FROM read_parquet('{_sql_path(prior)}')")
+        # Repair any prior rows where an explicit .pdf URL was previously mis-tagged as HTML
+        # (drop bogus HTML error-page text if status='ok'; restore document_format='pdf').
+        sources.append(
+            f"""
+            SELECT
+                comment_id,
+                comment_page_id,
+                publication_id,
+                rin,
+                comments_url,
+                comment_number,
+                comment_type,
+                commenter_name,
+                submission_count,
+                document_url,
+                CASE
+                    WHEN lower(COALESCE(document_url, '')) LIKE '%.pdf'
+                         AND lower(COALESCE(document_format, '')) IN ('html', 'htm')
+                    THEN 'pdf'
+                    ELSE document_format
+                END AS document_format,
+                CASE
+                    WHEN lower(COALESCE(document_url, '')) LIKE '%.pdf'
+                         AND lower(COALESCE(document_format, '')) IN ('html', 'htm')
+                         AND text_extraction_status = 'ok'
+                    THEN NULL
+                    ELSE text_content
+                END AS text_content,
+                CASE
+                    WHEN lower(COALESCE(document_url, '')) LIKE '%.pdf'
+                         AND lower(COALESCE(document_format, '')) IN ('html', 'htm')
+                         AND text_extraction_status = 'ok'
+                    THEN NULL
+                    ELSE text_extraction_status
+                END AS text_extraction_status,
+                fetched_at,
+                0 AS _src,
+                0 AS _ord
+            FROM read_parquet('{_sql_path(prior)}')
+            """
+        )
     union = " UNION ALL BY NAME ".join(sources)
 
     tmp = output_dir / f"_merged_{COMMENTS_OUTPUT}"
@@ -314,11 +381,14 @@ def _merge_comments(output_dir: Path, rows: list[dict[str, Any]], prior: Path | 
         con.execute("SET memory_limit='4GB'")
         con.execute("SET threads=2")
         con.execute(f"SET temp_directory='{_sql_path(spill_dir)}'")
+        con.register("_recrawled_pages", recrawled_tbl)
         rel = con.sql(
             f"""
             WITH combined AS ({union}),
             best_meta AS (
                 SELECT * FROM combined
+                WHERE _src = 1
+                   OR comment_page_id NOT IN (SELECT comment_page_id FROM _recrawled_pages)
                 QUALIFY row_number() OVER (PARTITION BY comment_id ORDER BY _src DESC, _ord DESC) = 1
             ),
             best_text AS (
@@ -518,7 +588,12 @@ def build_fdic_rulemakings(
         elif doc["kind"] == "comment":
             comment_rows.append(_shape_comment(doc, fetched_at))
 
-    comments_out = _merge_comments(output_dir, comment_rows, priors[COMMENTS_OUTPUT])
+    comments_out = _merge_comments(
+        output_dir,
+        comment_rows,
+        priors[COMMENTS_OUTPUT],
+        recrawled_page_ids=reader.recrawled_page_ids,
+    )
     rulemakings_out = _merge_rulemakings(
         output_dir,
         rulemaking_rows,
