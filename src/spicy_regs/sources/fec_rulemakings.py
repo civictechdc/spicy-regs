@@ -175,6 +175,25 @@ def canonical_document_url(raw_url: str | None) -> str | None:
     return urljoin(FEC_WEB_BASE, cleaned)
 
 
+def _is_valid_fetch_url(url: str) -> bool:
+    """Return True if ``url`` has an HTTP(S) scheme and a DNS-resolvable hostname."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = parsed.hostname
+    if not host or "." not in host or any(ch.isspace() for ch in host):
+        return False
+    try:
+        encoded = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    labels = encoded.rstrip(".").split(".")
+    return all(1 <= len(lbl) <= 63 for lbl in labels)
+
+
 def _url_extension(url: str | None) -> str | None:
     if not url:
         return None
@@ -689,6 +708,9 @@ class FecRulemakingsClient:
         max_bytes: int = MAX_DOCUMENT_BYTES,
     ) -> tuple[bytes | None, str | None, str | None]:
         """Download one rulemaking PDF/document; returns ``(bytes_or_none, content_type, reason)``."""
+        if not _is_valid_fetch_url(url):
+            logger.warning("FEC PDF fetch: skipping malformed URL {!r}", redact_api_key(url))
+            return None, None, "error"
         last_msg = ""
         for attempt in range(1, _MAX_RETRIES + 1):
             self._wait_pdf()
@@ -698,6 +720,11 @@ class FecRulemakingsClient:
                 with self._client.stream("GET", url) as resp:
                     if resp.status_code in (404, 410):
                         return None, resp.headers.get("content-type"), "not_found"
+                    # S3/CloudFront behind www.fec.gov permanently returns HTTP 505
+                    # (HttpVersionNotSupported) for unencoded spaces in a few legacy PDF filenames.
+                    if resp.status_code == 505:
+                        logger.warning("FEC PDF fetch: permanent HTTP 505 on {}", redact_api_key(url))
+                        return None, resp.headers.get("content-type"), "error"
                     if resp.status_code == 429 or resp.status_code >= 500:
                         retry_after = _retry_after_seconds(resp)
                         raise httpx.HTTPStatusError(
@@ -718,6 +745,9 @@ class FecRulemakingsClient:
                             return None, ct, "too_large"
                         chunks.append(chunk)
                     return b"".join(chunks), ct, None
+            except (UnicodeError, ValueError) as exc:
+                logger.warning("FEC PDF fetch: skipping invalid URL {!r}: {}", redact_api_key(url), exc)
+                return None, None, "error"
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
                 last_msg = redact_api_key(f"HTTP {code} on {url}")

@@ -485,3 +485,39 @@ def test_rollup_publishes_tables_before_state_and_skips_state_on_publish_error(t
     with pytest.raises(RuntimeError, match="r2 outage"):
         FecRulemakingsRollup(output_dir=tmp_path, skip_upload=False).run()
     assert events == ["publish:fec_rulemakings", "publish:fec_rulemaking_documents"]
+
+
+def test_fec_client_treats_http_505_and_malformed_urls_as_per_document_error():
+    hits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hits.append(str(request.url))
+        return httpx.Response(
+            505,
+            headers={"content-type": "application/xml"},
+            content=b"<Error><Code>HttpVersionNotSupported</Code></Error>",
+        )
+
+    client = fec.FecRulemakingsClient(
+        api_key="test-key",
+        api_delay=0.0,
+        pdf_delay=0.0,
+        transport=httpx.MockTransport(handler),
+        sleep=lambda _s: None,
+    )
+    try:
+        # Permanent S3/CloudFront HTTP 505 on unencoded filename fails cleanly in 1 attempt (no retry storm).
+        data, _ct, reason = client.get_document(
+            "https://www.fec.gov/files/legal/rulemakings/2023-02/423838/Submission-to-FEC-%E2%80%93%20Stability-AI.pdf"
+        )
+        assert data is None
+        assert reason == "error"
+        assert len(hits) == 1
+
+        # Malformed hostname does not hit transport at all.
+        data2, _ct2, reason2 = client.get_document("https://" + "x" * 70 + ".fec.gov/bad.pdf")
+        assert data2 is None
+        assert reason2 == "error"
+        assert len(hits) == 1
+    finally:
+        client.close()
