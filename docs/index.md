@@ -20,8 +20,10 @@ The ETL flattens the raw regulations.gov JSON into a handful of flat tables and
 publishes them, plus small pre-computed rollups, to `https://data.spicy-regs.dev`.
 Alongside them it ingests a set of **complementary federal data sources** — the
 Federal Register, the Unified Agenda, Congress.gov, the CFR, SAM.gov, lobbying
-disclosures, the FEC, USASpending, federal-court litigation, and GAO/CRS reports
-— so the rulemaking lifecycle, the organizations that engage in it, and its
+disclosures, the FEC, USASpending, federal-court litigation, GAO/CRS reports,
+and **independent federal agencies that do not participate in regulations.gov**
+(FCC, SEC, FDIC, PCAOB, FEC rulemakings, and the Copyright Royalty Board) — so
+the rulemaking lifecycle, the organizations that engage in it, and its
 downstream context can all be queried from one place.
 
 ## The tables
@@ -47,6 +49,10 @@ is queryable through the MCP server (`list_sources` / `describe_table` /
 | [`agency_stats`](tables/agency_stats.md) | one row per agency |
 | [`agency_monthly_volume`](tables/agency_monthly_volume.md) | one row per agency / month / document type |
 | [`docket_daily_comment_volume`](tables/docket_daily_comment_volume.md) | one row per docket / day with comments |
+| [`rulemaking_lifecycles`](tables/rulemaking_lifecycles.md) | one row per proposed→final docket arc (`pair` or `stuck`, 2010+) |
+| [`fr_docket_links`](tables/fr_docket_links.md) | one row per `(docket_id, Federal Register document)` label match |
+| [`docket_rins`](tables/docket_rins.md) | one row per `(docket_id, rin)` edge asserted by a Federal Register document |
+| [`discovery_signals`](tables/discovery_signals.md) | one row per agency with a trailing-30d document spike (≥2× baseline) |
 
 ### Rulemaking lifecycle (external sources)
 
@@ -59,8 +65,26 @@ is queryable through the MCP server (`list_sources` / `describe_table` /
 | [`oira_meetings`](tables/oira_meetings.md) | one row per OIRA EO 12866 meeting-log entry (2024 only) | `rin` (not unique) |
 | [`congress_bills`](tables/congress_bills.md) | one row per bill | `bill_id` |
 | [`cfr_sections`](tables/cfr_sections.md) | one row per CFR granule | `granule_id` |
+
+### Independent federal agencies (not on regulations.gov)
+
+Agencies that run their own rulemaking and public-comment portals rather than
+publishing on regulations.gov:
+
+| Table | Grain | Key |
+| --- | --- | --- |
 | [`fcc_proceedings`](tables/fcc_proceedings.md) | one row per FCC proceeding (docket) | `name` |
 | [`fcc_filings`](tables/fcc_filings.md) | one row per FCC ECFS filing (comment) | `id_submission` |
+| [`sec_rulemakings`](tables/sec_rulemakings.md) | one row per SEC rulemaking activity (`sec.gov`) | `rulemaking_id` |
+| [`sec_comments`](tables/sec_comments.md) | one row per SEC public comment, meeting memo, or form-letter group | `comment_id` |
+| [`fdic_rulemakings`](tables/fdic_rulemakings.md) | one row per FDIC Federal Register publication (`fdic.gov`, 2009+) | `publication_id` |
+| [`fdic_comments`](tables/fdic_comments.md) | one row per FDIC public comment, staff disclosure, or form-letter group | `comment_id` |
+| [`pcaob_rulemakings`](tables/pcaob_rulemakings.md) | one row per PCAOB rulemaking docket (`pcaobus.org`, 2003+) | `docket_id` |
+| [`pcaob_comments`](tables/pcaob_comments.md) | one row per PCAOB comment letter or public meeting statement | `comment_id` |
+| [`fec_rulemakings`](tables/fec_rulemakings.md) | one row per FEC rulemaking proceeding (OpenFEC, 1989+) | `rm_id` |
+| [`fec_rulemaking_documents`](tables/fec_rulemaking_documents.md) | one row per FEC rulemaking document, comment, or ex-parte memo | `doc_id` |
+| [`crb_proceedings`](tables/crb_proceedings.md) | one row per Copyright Royalty Board proceeding (`app.crb.gov`, 1978+) | `docket_number` |
+| [`crb_filings`](tables/crb_filings.md) | one row per CRB filing, comment, order, or determination | `doc_id` |
 
 ### State rulemaking
 
@@ -113,11 +137,24 @@ of `dockets`; they join to the corpus (and to each other) on a few shared keys:
 
 - **RIN** (Regulation Identifier Number) links `unified_agenda` (the planned
   action) to `oira_reviews` / `oira_meetings` (OIRA's EO 12866 review of the
-  draft, and outside meetings about it) and to
-  `federal_register.regulation_id_numbers_json` (the published rule).
-- **CFR citations** link `cfr_sections` to `federal_register.cfr_references_json`
-  and `unified_agenda.cfr_references_json` (the codified text a rule amends).
-- **Docket IDs** in `federal_register.docket_ids_json` tie FR documents back to
+  draft, and outside meetings about it), to
+  `federal_register.regulation_id_numbers_json` (the published rule), to
+  regulations.gov dockets via [`docket_rins`](tables/docket_rins.md), and to
+  independent-agency rulemakings (`sec_rulemakings.rin`, `fdic_rulemakings.rin`,
+  `fec_rulemakings.rin`).
+- **Federal Register document numbers & citations** link
+  `fdic_rulemakings.fr_document_number`,
+  `sec_rulemakings.fr_document_numbers_json`, and `fr_docket_links` directly to
+  `federal_register.document_number`.
+- **SEC file & Exchange Act release numbers** in
+  `pcaob_rulemakings.sec_file_numbers_json` (`PCAOB-YYYY-NN`) and
+  `sec_release_numbers_json` (`34-XXXXX`) link PCAOB audit-standard dockets to
+  SEC approval proceedings in `sec_rulemakings`.
+- **CFR citations** link `cfr_sections` to `federal_register.cfr_references_json`,
+  `unified_agenda.cfr_references_json`, `fdic_rulemakings.cfr_parts_json`, and
+  `fec_rulemakings.cfr_parts_json` (the codified text a rule amends).
+- **Docket IDs** in `federal_register.docket_ids_json` (and exploded in
+  [`fr_docket_links`](tables/fr_docket_links.md)) tie FR documents back to
   regulations.gov dockets.
 - **UEI** (Unique Entity ID) links `sam_entities` and `usaspending_recipients`,
   and is the anchor for resolving commenter/organization names to a canonical

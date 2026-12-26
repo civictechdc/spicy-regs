@@ -5,6 +5,39 @@ All notable changes to the Spicy Regs data pipeline are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Entries link to the pull request that introduced the change.
 
+## [2026.12.26]
+
+Spicy Regs expanded beyond regulations.gov and the FCC to ingest **five more
+independent federal rulemaking portals** — the **SEC**, **FDIC**, **PCAOB**,
+**FEC**, and **Copyright Royalty Board (CRB)** — adding ten new Parquet tables
+with resumable GitHub Actions rollups and PDF/HTML comment text extraction.
+
+### Added
+
+- **SEC** ingestion — `sec_rulemakings` and `sec_comments` from `www.sec.gov`,
+  including comment letters, ex-parte meeting memos, and form-letter tallies
+  ([#280]).
+- **FDIC** ingestion — `fdic_rulemakings` and `fdic_comments` from
+  `www.fdic.gov` (`2009`–present), with RIN/FR/OMB/CFR join keys, staff
+  disclosures, and form-letter counts ([#281]).
+- **PCAOB** ingestion — `pcaob_rulemakings` and `pcaob_comments` from
+  `pcaobus.org` (`2003`–present), capturing SEC Form 19b-4 file numbers and
+  Exchange Act release numbers to join with `sec_rulemakings` ([#286]).
+- **FEC rulemakings** ingestion — `fec_rulemakings` and
+  `fec_rulemaking_documents` from OpenFEC's `/v1/rulemaking/search/` API
+  (`1989`–present) ([#283]).
+- **Copyright Royalty Board (eCRB)** ingestion — `crb_proceedings` and
+  `crb_filings` from `app.crb.gov` covering active and archived proceedings
+  (`1978`–present) ([#284]).
+
+### Fixed
+
+- **FDIC legacy comment parser:** fixed mixed `"Comments and Staff Disclosures"`
+  and stacked-header tables, legacy form-letter submission counts, paginated
+  legacy comment subpages, and 404 HTML responses on `.pdf` links; added
+  `COMMENT_PARSER_VERSION = 2` auto re-crawl and promoted live
+  `sec_rulemakings` and `fdic_rulemakings` to rollup freshness checks ([#285]).
+
 ## [2026.08.26]
 
 The headline of this cycle: the MCP server moved off Vercel onto **Cloud Run**,
@@ -169,3 +202,9 @@ this cycle hardened the rollups and made the published corpus edge-cacheable.
 [#143]: https://github.com/civictechdc/spicy-regs/pull/143
 [#145]: https://github.com/civictechdc/spicy-regs/pull/145
 [#147]: https://github.com/civictechdc/spicy-regs/pull/147
+[#280]: https://github.com/civictechdc/spicy-regs/pull/280
+[#281]: https://github.com/civictechdc/spicy-regs/pull/281
+[#283]: https://github.com/civictechdc/spicy-regs/pull/283
+[#284]: https://github.com/civictechdc/spicy-regs/pull/284
+[#285]: https://github.com/civictechdc/spicy-regs/pull/285
+[#286]: https://github.com/civictechdc/spicy-regs/pull/286
