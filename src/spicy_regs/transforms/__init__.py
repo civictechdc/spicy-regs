@@ -19,6 +19,7 @@ from spicy_regs.transforms.build_org_committee_links import build_org_committee_
 from spicy_regs.transforms.build_gao_reports import build_gao_reports
 from spicy_regs.transforms.build_lobbying_filings import build_lobbying_filings
 from spicy_regs.transforms.build_oira import build_oira_meetings, build_oira_reviews
+from spicy_regs.transforms.build_pcaob_rulemakings import build_pcaob_rulemakings
 from spicy_regs.transforms.build_rulemaking_lifecycles import build_rulemaking_lifecycles
 from spicy_regs.transforms.build_sam_entities import build_sam_entities
 from spicy_regs.transforms.build_sec_rulemakings import build_sec_rulemakings
@@ -62,6 +63,7 @@ __all__ = [
     "build_fcc_proceedings",
     "build_fcc_filings",
     "build_fdic_rulemakings",
+    "build_pcaob_rulemakings",
     "build_fec_committees",
     "build_rulemaking_lifecycles",
     "build_sam_entities",
