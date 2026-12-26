@@ -108,6 +108,7 @@ context are all joinable in one place:
 - *Outcomes & context:* `usaspending_recipients`, `court_dockets`, `gao_reports`, `crs_reports`
 - *Telecom:* `fcc_proceedings`, `fcc_filings`
 - *Securities & markets:* `sec_rulemakings`, `sec_comments`
+- *Banking:* `fdic_rulemakings`, `fdic_comments`
 
 **State rulemaking** — `state_actions`, `state_stages`, `state_comments`:
 actions, stages and full-text public comments from the Virginia Regulatory Town

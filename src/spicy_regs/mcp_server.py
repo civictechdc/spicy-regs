@@ -65,6 +65,8 @@ TABLES = (
     "fcc_filings",
     "sec_rulemakings",
     "sec_comments",
+    "fdic_rulemakings",
+    "fdic_comments",
 )
 STATEMENT_TIMEOUT = os.environ.get("SPICY_REGS_STATEMENT_TIMEOUT", "790s")
 

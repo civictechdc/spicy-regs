@@ -10,6 +10,7 @@ from spicy_regs.transforms.build_discovery_signals import build_discovery_signal
 from spicy_regs.transforms.build_docket_daily_comment_volume import build_docket_daily_comment_volume
 from spicy_regs.transforms.build_docket_rins import build_docket_rins
 from spicy_regs.transforms.build_fcc_ecfs import build_fcc_filings, build_fcc_proceedings
+from spicy_regs.transforms.build_fdic_rulemakings import build_fdic_rulemakings
 from spicy_regs.transforms.build_fec_committees import build_fec_committees
 from spicy_regs.transforms.build_federal_register import build_federal_register
 from spicy_regs.transforms.build_feed_summary import build_feed_summary
@@ -60,6 +61,7 @@ __all__ = [
     "build_docket_rins",
     "build_fcc_proceedings",
     "build_fcc_filings",
+    "build_fdic_rulemakings",
     "build_fec_committees",
     "build_rulemaking_lifecycles",
     "build_sam_entities",

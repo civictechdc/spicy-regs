@@ -1,0 +1,32 @@
+name: Rollup — fdic_rulemakings (fdic_rulemakings, fdic_comments)
+
+# Crawls FDIC Federal Register publications and public comments (2009–present)
+# on www.fdic.gov honoring its robots.txt Crawl-delay: 1. Each run refreshes
+# current/recent publications and active comment pages, then spends the rest of
+# its budget (FDIC_MAX_MINUTES, default 20) backfilling historical comment pages
+# and extracting comment PDF/HTML body text using persisted crawl state on R2.
+on:
+  schedule:
+    # 06:45 UTC (1:45 / 2:45 am Eastern): off-peak window for fdic.gov.
+    - cron: '45 6 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl state and race on the upload.
+concurrency:
+  group: rollup-fdic-rulemakings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-fdic-rulemakings
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 35
