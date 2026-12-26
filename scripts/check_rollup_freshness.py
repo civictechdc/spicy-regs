@@ -135,6 +135,10 @@ SKIPPED = {
     # fec_rulemakings to a DateCheck on last_updated once first publish lands.
     "fec_rulemakings": "not yet published to R2; first backfill pending",
     "fec_rulemaking_documents": "not yet published to R2; first backfill pending",
+    # Copyright Royalty Board (eCRB) proceedings and filings. Promote
+    # crb_proceedings to a DateCheck on latest_filing_date once first publish lands.
+    "crb_proceedings": "not yet published to R2; first backfill pending",
+    "crb_filings": "not yet published to R2; first backfill pending",
 }
 
 
