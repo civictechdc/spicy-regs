@@ -830,3 +830,71 @@ tables:
       total_page_count: "Total page count across the filing's attached documents, as a numeric string."
       documents_json: "JSON array of attached documents as `{filename, src}` objects, where `src` is the fcc.gov download URL."
       filing_url: "Canonical fcc.gov URL for the filing (`https://www.fcc.gov/ecfs/filing/<id_submission>`)."
+  sec_rulemakings:
+    summary: >-
+      One row per Securities and Exchange Commission (SEC) rulemaking, ingested
+      incrementally from `www.sec.gov/rules-regulations/rulemaking-activity` and
+      each rule's canonical detail page by `build_sec_rulemakings`. The SEC does
+      not participate in regulations.gov, so this table extends the rulemaking
+      corpus to SEC proposed rules, final rules, interim final rules, concept
+      releases, and interpretive releases. Keyed by `rulemaking_id` (the
+      normalized SEC file number such as `S7-2026-20`, falling back to the
+      primary release number or URL slug for non-S7 rules). Joins to
+      `sec_comments` on `rulemaking_id` and to `federal_register`,
+      `unified_agenda`, and `oira_reviews` via `rin` / `rins_json` and
+      `fr_document_numbers_json`. Comment count columns reflect the rows
+      currently stored in `sec_comments` for each rulemaking.
+    columns:
+      rulemaking_id: "Stable primary / dedup key: normalized SEC file number (e.g. `S7-2026-20`), falling back to the primary release number (`33-11457`) or rule URL slug when a rule has no S7 file number."
+      file_number: "SEC rulemaking file number(s) (e.g. `S7-2026-20`, or comma-separated `S7-40-02, S7-06-03`). Null for rules without an S7 file number (such as EDGAR Filer Manual updates and interpretive releases)."
+      title: "Rulemaking title as published on sec.gov."
+      overview: "Plain-text overview of the rulemaking extracted from the rule detail page."
+      status: "Current rulemaking category/stage as shown by the SEC (e.g. `Final Rule`, `Proposed Rule`, `Interim Final Rule`, `Interpretive Release`)."
+      division_office: "Originating SEC division or office (e.g. `Trading and Markets`, `Corporation Finance`, `Investment Management`), when listed in the activity index."
+      issue_date: "SEC issue date of the latest action (`YYYY-MM-DD`). Sort key and freshness watermark."
+      fr_publish_date: "Federal Register publication date of the latest published action (`YYYY-MM-DD`), when available."
+      effective_date: "Effective date as published by the SEC — an ISO date (`YYYY-MM-DD`) when fixed, or prose such as `180 Days After Date of Publication in the Federal Register`."
+      last_updated: "Page `Last Reviewed or Updated` date (`YYYY-MM-DD`) printed on the rule detail page, when present."
+      rin: "Primary Regulation Identifier Number (e.g. `3235-AN50`) collected across current and prior actions. Join key to `federal_register`, `unified_agenda`, and `oira_reviews`."
+      rins_json: "JSON array of all distinct RINs associated with the rulemaking across current and prior actions."
+      release_numbers_json: "JSON array of all distinct SEC release numbers across current and prior actions (e.g. `[\"34-107265\", \"34-105655\"]`)."
+      fr_document_numbers_json: "JSON array of linked Federal Register document numbers extracted from `federalregister.gov` links (e.g. `[\"2026-12163\"]`). Direct join key to `federal_register.document_number`."
+      actions_json: "JSON array of structured current and prior rulemaking actions (`is_current`, `rule_type`, `release_numbers`, `issue_date`, `fr_publish_date`, `effective_date`, `rins`, `release_pdf_url`, `fr_url`, `fr_document_number`)."
+      rule_url: "Canonical sec.gov URL of the rulemaking detail page (without `#fragment`)."
+      comments_url: "Public comments listing URL (`View Received Comments`) for the rulemaking; null when no comments page is linked."
+      comment_count: "Count of individual comment, ex-parte meeting memo, staff study, and roundtable rows stored in `sec_comments` for this rulemaking (excludes form-letter summary rows)."
+      form_letter_type_count: "Number of distinct form-letter campaign types (`letter_type = 'Form Letter'`) stored in `sec_comments` for this rulemaking."
+      form_letter_total: "Total public submissions represented by form-letter summary rows (`SUM(submission_count)` where `letter_type = 'Form Letter'`) for this rulemaking."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this rulemaking record was last fetched."
+  sec_comments:
+    summary: >-
+      One row per SEC public comment, ex-parte meeting memorandum, staff study,
+      investor roundtable submission, or form-letter campaign tally, ingested
+      incrementally from each rulemaking's `View Received Comments` page by
+      `build_sec_rulemakings`. Form-letter campaigns that SEC groups as a single
+      template with a submission count (for example `B: 1,078`) are represented
+      as one row with `letter_type = 'Form Letter'`, `form_letter_type = 'B'`,
+      and `submission_count = 1078` rather than duplicating synthetic rows, so
+      total public participation is `SUM(submission_count)`. Body text is
+      extracted incrementally from HTML, plain-text, and embedded-text PDF
+      comment files within each run's time budget; `text_extraction_status`
+      distinguishes pending (`NULL`), succeeded (`ok`), scanned/empty PDFs
+      (`empty`), encrypted (`encrypted`), oversized (`too_large`), missing
+      (`not_found`), unsupported (`unsupported`), and parse errors (`error`).
+      Sorted by `(rulemaking_id, date_received DESC, comment_id)` for fast
+      per-rulemaking row-group pruning.
+    columns:
+      comment_id: "Stable primary / dedup key (`<rulemaking_id>::<canonical_doc_path>` for individual submissions, `<rulemaking_id>::form_letter::<type>` for form-letter campaigns)."
+      rulemaking_id: "Foreign key to `sec_rulemakings.rulemaking_id`."
+      file_number: "SEC rulemaking file number (e.g. `S7-2026-20`), denormalized from the parent rulemaking for convenient filtering."
+      date_received: "Date the SEC received the comment or meeting memorandum (`YYYY-MM-DD`). Null for form-letter campaign summary rows."
+      letter_type: "SEC submission category: `Public Comment`, `Meeting with SEC Officials`, `Staff Study`, `Investor Roundtable`, or `Form Letter`."
+      release_number: "SEC release number(s) listed in the 4-column comment table on older dockets (e.g. `33-9186,34-63874`). Null on 3-column comment pages and form-letter rows."
+      commenter_name: "Commenter name and affiliation, or meeting memorandum description, as listed on sec.gov (e.g. `Form Letter Type B` for form-letter campaigns)."
+      form_letter_type: "Form-letter campaign identifier (e.g. `A`, `B`, `C`) for `Form Letter` rows; null for individual submissions."
+      submission_count: "Number of submissions represented by this row: `1` for individual comments and memos, or the SEC-reported campaign total (e.g. `1078`) for `Form Letter` rows."
+      document_url: "Canonical sec.gov URL of the comment letter, meeting memorandum, or form-letter template."
+      document_format: "Lowercased file extension of `document_url` (e.g. `pdf`, `htm`, `html`, `txt`), or null if absent."
+      text_content: "Plain text extracted from the HTML, plain-text, or embedded-text PDF document; null while pending extraction or when no text could be extracted."
+      text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."

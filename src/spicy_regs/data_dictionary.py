@@ -75,6 +75,8 @@ TABLES: tuple[str, ...] = (
     "usaspending_recipients",
     "fcc_proceedings",
     "fcc_filings",
+    "sec_rulemakings",
+    "sec_comments",
 )
 
 # Tables the MCP server (list_sources / describe_table / query_sql) exposes.
@@ -114,6 +116,8 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "usaspending_recipients",
         "fcc_proceedings",
         "fcc_filings",
+        "sec_rulemakings",
+        "sec_comments",
     }
 )
 
@@ -596,6 +600,48 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("total_page_count", "VARCHAR"),
         ("documents_json", "VARCHAR"),
         ("filing_url", "VARCHAR"),
+    ],
+    # Ingested from www.sec.gov/rules-regulations/rulemaking-activity
+    # (build_sec_rulemakings); the SEC does not participate in regulations.gov.
+    # Mirrors RULEMAKING_SCHEMA / COMMENT_SCHEMA there.
+    "sec_rulemakings": [
+        ("rulemaking_id", "VARCHAR"),
+        ("file_number", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("overview", "VARCHAR"),
+        ("status", "VARCHAR"),
+        ("division_office", "VARCHAR"),
+        ("issue_date", "VARCHAR"),
+        ("fr_publish_date", "VARCHAR"),
+        ("effective_date", "VARCHAR"),
+        ("last_updated", "VARCHAR"),
+        ("rin", "VARCHAR"),
+        ("rins_json", "VARCHAR"),
+        ("release_numbers_json", "VARCHAR"),
+        ("fr_document_numbers_json", "VARCHAR"),
+        ("actions_json", "VARCHAR"),
+        ("rule_url", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
+        ("comment_count", "BIGINT"),
+        ("form_letter_type_count", "BIGINT"),
+        ("form_letter_total", "BIGINT"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    "sec_comments": [
+        ("comment_id", "VARCHAR"),
+        ("rulemaking_id", "VARCHAR"),
+        ("file_number", "VARCHAR"),
+        ("date_received", "VARCHAR"),
+        ("letter_type", "VARCHAR"),
+        ("release_number", "VARCHAR"),
+        ("commenter_name", "VARCHAR"),
+        ("form_letter_type", "VARCHAR"),
+        ("submission_count", "BIGINT"),
+        ("document_url", "VARCHAR"),
+        ("document_format", "VARCHAR"),
+        ("text_content", "VARCHAR"),
+        ("text_extraction_status", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
     ],
 }
 

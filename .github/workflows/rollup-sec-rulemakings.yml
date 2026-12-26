@@ -1,0 +1,32 @@
+name: Rollup — sec_rulemakings (sec_rulemakings, sec_comments)
+
+# Crawls SEC rulemakings and public comments on sec.gov under SEC Fair Access
+# rate limits. Each run refreshes recent rulemaking activity and active comment
+# dockets, then spends the rest of its budget (SEC_MAX_MINUTES, default 20) on
+# resumable historical rule, comment-index, and comment-text backfill whose
+# state is persisted on R2.
+on:
+  schedule:
+    # 06:15 UTC (1:15 / 2:15 am Eastern): off-peak window for sec.gov.
+    - cron: '15 6 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl cursor and race on the upload.
+concurrency:
+  group: rollup-sec-rulemakings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-sec-rulemakings
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 35
