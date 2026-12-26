@@ -898,3 +898,79 @@ tables:
       text_content: "Plain text extracted from the HTML, plain-text, or embedded-text PDF document; null while pending extraction or when no text could be extracted."
       text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
       fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."
+  fdic_rulemakings:
+    summary: >-
+      One row per Federal Deposit Insurance Corporation (FDIC) Federal Register
+      publication from 2009 to present, ingested incrementally from
+      `www.fdic.gov/federal-register-publications` and its annual archive pages
+      by `build_fdic_rulemakings`. The FDIC does not participate in
+      regulations.gov, so this table extends the rulemaking corpus to FDIC
+      proposed rules, final rules, interim final rules, statements of policy,
+      information collections, and requests for information. Keyed by
+      `publication_id` (the Federal Register document number such as `2026-22495`
+      when linked, falling back to the FDIC anchor or deterministic year-hash
+      ID). Joins to `fdic_comments` on `comment_page_id` (shared cleanly across
+      original proposals and comment-period extensions that point to the same
+      comment listing page) and to `federal_register`, `unified_agenda`, and
+      `oira_reviews` via `fr_document_number` and `rin` / `rins_json`. Comment
+      and form-letter count columns reflect rows currently stored in
+      `fdic_comments` for each publication's `comment_page_id`.
+    columns:
+      publication_id: "Stable primary / dedup key: Federal Register document number (e.g. `2026-22495`) when present, else `fdic-<node_id>` or a deterministic year/date hash."
+      fdic_node_id: "FDIC internal Drupal publication anchor id (e.g. `133631`), present on 2024+ index rows; null on older static archive pages."
+      source_year: "Calendar year of the FDIC annual publications page where this row was published (2009 onward)."
+      publication_date: "Federal Register publication date (`YYYY-MM-DD`). Sort key and freshness watermark."
+      title: "Publication title as listed on fdic.gov."
+      summary: "Summary narrative from the linked FDIC comment page (when present) or cleaned publication description text from the annual index."
+      document_type: "Normalized action/document category inferred from FDIC's notice text (e.g. `Proposed Rule`, `Final Rule`, `Interim Final Rule`, `Statement of Policy`, `Request for Information`, `Information Collection Notice`, `Notice`)."
+      cfr_parts_json: "JSON array of cited Code of Federal Regulations parts/chapters (e.g. `[\"12 CFR Part 314\", \"12 CFR Part 360\"]`)."
+      rin: "Primary normalized Regulation Identifier Number (e.g. `3064-AG35`, ASCII hyphen). Join key to `federal_register`, `unified_agenda`, and `oira_reviews`."
+      rins_json: "JSON array of all distinct normalized RINs cited on the publication."
+      omb_numbers_json: "JSON array of OMB Control Numbers cited on information-collection notices (e.g. `[\"3064-0225\"]`)."
+      fr_citation: "Federal Register volume and page citation (e.g. `91 FR 69642`), when printed on the FDIC index page."
+      fr_document_number: "Federal Register document number extracted from the `govinfo.gov` / `gpo.gov` publication PDF link (e.g. `2026-22495`). Direct join key to `federal_register.document_number`."
+      fr_pdf_url: "URL to the Federal Register or FDIC publication PDF."
+      comment_end_date: "Initial public comment period closing date (`YYYY-MM-DD`), when applicable."
+      extended_comment_end_date: "Extended public comment period closing date (`YYYY-MM-DD`), when the FDIC extended the comment window."
+      effective_date: "Effective, applicable, or rescission date (`YYYY-MM-DD` when a single date, otherwise cleaned date text)."
+      comment_page_id: "Canonical slug identifying the linked FDIC `Read Comments` page (join key to `fdic_comments.comment_page_id`; null when no comments page exists). Multiple related notices (such as a proposal and its comment-period extension) share the same `comment_page_id`."
+      comments_url: "Canonical `fdic.gov` URL of the linked public comments listing page (post-redirect); null when none."
+      comments_last_updated: "`Last Updated` date (`YYYY-MM-DD`) printed on the linked FDIC comment page, when crawled."
+      comment_count: "Count of individual `Public Comment` rows stored in `fdic_comments` for this `comment_page_id`."
+      meeting_memo_count: "Count of ex-parte `Meeting Memorandum` / staff disclosure rows stored in `fdic_comments` for this `comment_page_id`."
+      form_letter_type_count: "Number of distinct `Form Letter` campaign rows stored in `fdic_comments` for this `comment_page_id`."
+      form_letter_total: "Total public submissions represented by `Form Letter` rows (`SUM(submission_count)`) for this `comment_page_id`."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this publication row was last fetched."
+  fdic_comments:
+    summary: >-
+      One row per FDIC public comment, ex-parte meeting memorandum / staff
+      disclosure, or form-letter campaign tally from 2009 to present, ingested
+      incrementally from each rulemaking's `Read Comments` page on `www.fdic.gov`
+      by `build_fdic_rulemakings`. Representative form-letter entries (both
+      legacy `Community Bankers (Standard Letter) - 681 comments` rows and modern
+      `Form Letter A, 117 other commenters` rows) are stored as a single row with
+      `comment_type = 'Form Letter'` and `submission_count` holding the total
+      represented submissions, so total public participation is
+      `SUM(submission_count)`. Multi-document rows (such as an initial comment
+      plus a follow-up or supplement) produce one row per linked file. Body text
+      is extracted incrementally from PDF, HTML, and plain-text comment files
+      within each run's time budget; `text_extraction_status` distinguishes
+      pending (`NULL`), succeeded (`ok`), scanned/empty PDFs (`empty`), encrypted
+      (`encrypted`), oversized (`too_large`), missing (`not_found`), unsupported
+      (`unsupported`), and parse errors (`error`). Sorted by
+      `(comment_page_id, comment_type, comment_number, comment_id)`.
+    columns:
+      comment_id: "Stable primary / dedup key (`<comment_page_id>::<canonical_doc_path>`, or deterministic row hash if a row has no URL)."
+      comment_page_id: "Canonical slug of the parent FDIC comment page; join key to `fdic_rulemakings.comment_page_id`."
+      publication_id: "Primary linked `fdic_rulemakings.publication_id` (earliest Federal Register notice pointing to this comment page)."
+      rin: "Primary normalized RIN of the rulemaking (e.g. `3064-AG35`), denormalized for convenient filtering and cross-table joins."
+      comments_url: "Canonical `fdic.gov` URL of the parent `Read Comments` listing page."
+      comment_number: "Sequence number printed by FDIC within its section (`1`, `2`, ...); null for unnumbered legacy form-letter rows."
+      comment_type: "Submission category: `Public Comment`, `Meeting Memorandum`, or `Form Letter`."
+      commenter_name: "Commenter name and affiliation, meeting memorandum summary title, or form-letter campaign description as listed on fdic.gov."
+      submission_count: "Number of submissions represented by this row: `1` for individual comments and meeting memos, or the FDIC-reported total for `Form Letter` rows."
+      document_url: "Canonical `fdic.gov` URL of the comment letter, meeting memorandum, or form-letter document (note: some modern Drupal media links omit `.pdf`)."
+      document_format: "Lowercased file format (`pdf`, `html`, `htm`, `txt`, etc.), inferred from URL extension, link `type` attribute, HTTP `Content-Type`, or PDF magic bytes."
+      text_content: "Plain text extracted from the embedded-text PDF, HTML, or plain-text document; null while pending extraction or when no text could be extracted."
+      text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."

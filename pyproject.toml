@@ -63,6 +63,7 @@ run-rollup-federal-register = "spicy_regs.pipelines.rollups.federal_register:app
 run-rollup-fcc-proceedings = "spicy_regs.pipelines.rollups.fcc_proceedings:app"
 run-rollup-fcc-filings = "spicy_regs.pipelines.rollups.fcc_filings:app"
 run-rollup-sec-rulemakings = "spicy_regs.pipelines.rollups.sec_rulemakings:app"
+run-rollup-fdic-rulemakings = "spicy_regs.pipelines.rollups.fdic_rulemakings:app"
 run-rollup-sam-entities = "spicy_regs.pipelines.rollups.sam_entities:app"
 run-rollup-lobbying-filings = "spicy_regs.pipelines.rollups.lobbying_filings:app"
 run-rollup-fec-committees = "spicy_regs.pipelines.rollups.fec_committees:app"

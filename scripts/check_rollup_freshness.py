@@ -116,6 +116,10 @@ SKIPPED = {
     # DateCheck on issue_date (and/or fetched_at) once the first publish lands.
     "sec_rulemakings": "not yet published to R2; first backfill pending",
     "sec_comments": "not yet published to R2; first backfill pending",
+    # FDIC Federal Register publications and public comments. Promote
+    # fdic_rulemakings to a DateCheck on publication_date once first publish lands.
+    "fdic_rulemakings": "not yet published to R2; first backfill pending",
+    "fdic_comments": "not yet published to R2; first backfill pending",
 }
 
 

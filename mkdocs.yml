@@ -78,3 +78,5 @@ nav:
       - fcc_filings: tables/fcc_filings.md
       - sec_rulemakings: tables/sec_rulemakings.md
       - sec_comments: tables/sec_comments.md
+      - fdic_rulemakings: tables/fdic_rulemakings.md
+      - fdic_comments: tables/fdic_comments.md

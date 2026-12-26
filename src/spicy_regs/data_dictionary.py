@@ -77,6 +77,8 @@ TABLES: tuple[str, ...] = (
     "fcc_filings",
     "sec_rulemakings",
     "sec_comments",
+    "fdic_rulemakings",
+    "fdic_comments",
 )
 
 # Tables the MCP server (list_sources / describe_table / query_sql) exposes.
@@ -118,6 +120,8 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "fcc_filings",
         "sec_rulemakings",
         "sec_comments",
+        "fdic_rulemakings",
+        "fdic_comments",
     }
 )
 
@@ -636,6 +640,52 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("release_number", "VARCHAR"),
         ("commenter_name", "VARCHAR"),
         ("form_letter_type", "VARCHAR"),
+        ("submission_count", "BIGINT"),
+        ("document_url", "VARCHAR"),
+        ("document_format", "VARCHAR"),
+        ("text_content", "VARCHAR"),
+        ("text_extraction_status", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    # Ingested from www.fdic.gov/federal-register-publications (2009–present)
+    # (build_fdic_rulemakings); the FDIC does not participate in regulations.gov.
+    # Mirrors RULEMAKING_SCHEMA / COMMENT_SCHEMA there.
+    "fdic_rulemakings": [
+        ("publication_id", "VARCHAR"),
+        ("fdic_node_id", "VARCHAR"),
+        ("source_year", "BIGINT"),
+        ("publication_date", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("summary", "VARCHAR"),
+        ("document_type", "VARCHAR"),
+        ("cfr_parts_json", "VARCHAR"),
+        ("rin", "VARCHAR"),
+        ("rins_json", "VARCHAR"),
+        ("omb_numbers_json", "VARCHAR"),
+        ("fr_citation", "VARCHAR"),
+        ("fr_document_number", "VARCHAR"),
+        ("fr_pdf_url", "VARCHAR"),
+        ("comment_end_date", "VARCHAR"),
+        ("extended_comment_end_date", "VARCHAR"),
+        ("effective_date", "VARCHAR"),
+        ("comment_page_id", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
+        ("comments_last_updated", "VARCHAR"),
+        ("comment_count", "BIGINT"),
+        ("meeting_memo_count", "BIGINT"),
+        ("form_letter_type_count", "BIGINT"),
+        ("form_letter_total", "BIGINT"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    "fdic_comments": [
+        ("comment_id", "VARCHAR"),
+        ("comment_page_id", "VARCHAR"),
+        ("publication_id", "VARCHAR"),
+        ("rin", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
+        ("comment_number", "BIGINT"),
+        ("comment_type", "VARCHAR"),
+        ("commenter_name", "VARCHAR"),
         ("submission_count", "BIGINT"),
         ("document_url", "VARCHAR"),
         ("document_format", "VARCHAR"),
