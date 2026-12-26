@@ -79,6 +79,8 @@ TABLES: tuple[str, ...] = (
     "sec_comments",
     "fdic_rulemakings",
     "fdic_comments",
+    "pcaob_rulemakings",
+    "pcaob_comments",
 )
 
 # Tables the MCP server (list_sources / describe_table / query_sql) exposes.
@@ -122,6 +124,8 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "sec_comments",
         "fdic_rulemakings",
         "fdic_comments",
+        "pcaob_rulemakings",
+        "pcaob_comments",
     }
 )
 
@@ -687,6 +691,43 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("comment_type", "VARCHAR"),
         ("commenter_name", "VARCHAR"),
         ("submission_count", "BIGINT"),
+        ("document_url", "VARCHAR"),
+        ("document_format", "VARCHAR"),
+        ("text_content", "VARCHAR"),
+        ("text_extraction_status", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    # Ingested from pcaobus.org/about/rules-rulemaking/rulemaking-dockets
+    # (2003–present) (build_pcaob_rulemakings); PCAOB does not participate in
+    # regulations.gov. Mirrors RULEMAKING_SCHEMA / COMMENT_SCHEMA there.
+    "pcaob_rulemakings": [
+        ("docket_id", "VARCHAR"),
+        ("docket_number", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("status", "VARCHAR"),
+        ("release_numbers_json", "VARCHAR"),
+        ("sec_file_numbers_json", "VARCHAR"),
+        ("sec_release_numbers_json", "VARCHAR"),
+        ("sec_approval_date", "VARCHAR"),
+        ("first_release_date", "VARCHAR"),
+        ("latest_release_date", "VARCHAR"),
+        ("releases_json", "VARCHAR"),
+        ("docket_url", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
+        ("comments_urls_json", "VARCHAR"),
+        ("comment_count", "BIGINT"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    "pcaob_comments": [
+        ("comment_id", "VARCHAR"),
+        ("docket_id", "VARCHAR"),
+        ("docket_number", "VARCHAR"),
+        ("comment_number", "BIGINT"),
+        ("comment_round", "VARCHAR"),
+        ("author", "VARCHAR"),
+        ("organization", "VARCHAR"),
+        ("comment_date", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
         ("document_url", "VARCHAR"),
         ("document_format", "VARCHAR"),
         ("text_content", "VARCHAR"),

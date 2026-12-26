@@ -127,6 +127,10 @@ SKIPPED = {
     # their parent *_rulemakings tables are watched in EXTERNAL_DATE_CHECKS.
     "sec_comments": "bursty public comments; parent sec_rulemakings table is watched",
     "fdic_comments": "bursty public comments; parent fdic_rulemakings table is watched",
+    # PCAOB rulemaking dockets and public comment letters. Promote
+    # pcaob_rulemakings to a DateCheck on latest_release_date once first publish lands.
+    "pcaob_rulemakings": "not yet published to R2; first backfill pending",
+    "pcaob_comments": "not yet published to R2; first backfill pending",
 }
 
 

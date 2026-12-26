@@ -974,3 +974,67 @@ tables:
       text_content: "Plain text extracted from the embedded-text PDF, HTML, or plain-text document; null while pending extraction or when no text could be extracted."
       text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
       fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."
+  pcaob_rulemakings:
+    summary: >-
+      One row per Public Company Accounting Oversight Board (PCAOB) rulemaking
+      docket from 2003 to present, ingested incrementally from
+      `pcaobus.org/about/rules-rulemaking/rulemaking-dockets` and each docket's
+      detail page by `build_pcaob_rulemakings`. The PCAOB does not participate
+      in regulations.gov, and its rules require Securities and Exchange
+      Commission (SEC) approval before taking effect; this table captures every
+      PCAOB auditing/ethics/quality-control/inspection rulemaking docket
+      (numbered dockets `001` onward plus the unnumbered `interim-standards`
+      and `bylaws` dockets), its PCAOB releases, SEC Form 19b-4 rule filings,
+      and SEC approval release numbers (`sec_release_numbers_json` joins to
+      `sec_rulemakings.release_numbers_json`). Keyed by canonical `docket_id`
+      and joined to `pcaob_comments` on `docket_id`. `comment_count` reflects
+      rows currently stored in `pcaob_comments` for each docket.
+    columns:
+      docket_id: "Stable primary / dedup key: zero-padded canonical docket identifier (e.g. `docket-059`, `docket-041`, `docket-001`) for numbered dockets, or URL slug (`interim-standards`, `bylaws`) for unnumbered dockets."
+      docket_number: "Three-digit zero-padded PCAOB docket number (e.g. `059`, `041`, `001`); null for unnumbered dockets (`interim-standards`, `bylaws`)."
+      title: "Rulemaking docket title as published on pcaobus.org."
+      status: "Current PCAOB docket status (e.g. `Comment Period Open`, `Comment Period Closed`, `Approved by SEC`, `Adopted, Withdrawn`)."
+      release_numbers_json: "JSON array of distinct PCAOB release numbers listed on the docket (e.g. `[\"2026-007\", \"2026-002\"]`)."
+      sec_file_numbers_json: "JSON array of distinct SEC Form 19b-4 rule filing identifiers normalized to `PCAOB-YYYY-NN` format (e.g. `[\"PCAOB-2024-05\"]`)."
+      sec_release_numbers_json: "JSON array of distinct SEC Exchange Act release numbers extracted from the `SEC Action` metadata and linked `sec.gov` filings (e.g. `[\"34-106791\"]`). Join key to `sec_rulemakings.release_numbers_json`."
+      sec_approval_date: "Latest SEC approval or action date (`YYYY-MM-DD`) parsed from `SEC Action`; null when no SEC approval order is recorded."
+      first_release_date: "Earliest release or rule-filing date (`YYYY-MM-DD`) recorded on the docket."
+      latest_release_date: "Most recent release or rule-filing date (`YYYY-MM-DD`) recorded on the docket. Sort key and freshness watermark."
+      releases_json: "JSON array of structured rows from the docket's `Releases and Rule Filings` table, each `{release_number, description, date, url}`."
+      docket_url: "Canonical `pcaobus.org` URL of the docket detail page."
+      comments_url: "Canonical `pcaobus.org` URL of the docket's primary `Comment Letters` listing page; null for dockets without public comment pages."
+      comments_urls_json: "JSON array of all comment-letter and public-meeting-statement subpage URLs discovered on the docket's side menu (e.g. both `/comment-letters` and `/public-meeting-statements` on Dockets 034 and 037)."
+      comment_count: "Count of comment letter and public meeting statement rows stored in `pcaob_comments` for this `docket_id`."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this docket row was last fetched."
+  pcaob_comments:
+    summary: >-
+      One row per PCAOB public comment letter or public meeting statement from
+      2003 to present, ingested incrementally from each docket's `Comment
+      Letters` (and, where present, `Public Meeting Statements`) subpages on
+      `pcaobus.org` by `build_pcaob_rulemakings`. Multi-round dockets (such as
+      Concept Release, Proposed Rule, Reproposed Rule, and Supplemental Request
+      rounds) preserve each round's heading in `comment_round`, and comment
+      letters are keyed stably across rounds and Sitefinity `?sfvrsn=` query
+      revisions by normalized asset path. Full plain text is extracted
+      incrementally from the linked PDFs on `assets.pcaobus.org` within each
+      run's time budget; `text_extraction_status` distinguishes pending
+      (`NULL`), succeeded (`ok`), scanned/empty PDFs (`empty`), encrypted
+      (`encrypted`), oversized (`too_large`), missing (`not_found`),
+      unsupported (`unsupported`), and parse errors (`error`). Sorted by
+      `(docket_id DESC, comment_date DESC, comment_round, comment_number,
+      comment_id)`.
+    columns:
+      comment_id: "Stable primary / dedup key (`<docket_id>::<canonical_doc_path>` with Sitefinity `?sfvrsn=` query parameters stripped, or deterministic row hash if a row lacks a URL)."
+      docket_id: "Foreign key to `pcaob_rulemakings.docket_id` (e.g. `docket-059`)."
+      docket_number: "Three-digit zero-padded PCAOB docket number (e.g. `059`), denormalized from the parent docket; null for unnumbered dockets."
+      comment_number: "Sequence number printed by PCAOB within its comment round (`1`, `2`, ...); restarts at `1` per round and is null for unnumbered `Public Meeting Statements` rows."
+      comment_round: "Normalized rulemaking stage / comment round heading (e.g. `Proposed Rule`, `Concept Release`, `Reproposed Rule`, `Supplemental Request`, `Second Supplemental Request`, `Comment Letters`, or `Public Meeting Statements`)."
+      author: "Comment author name and credentials/title as listed on pcaobus.org (for `Public Meeting Statements`, combines `Name` and `Title`); null on organization-signed rows where the Author column is blank."
+      organization: "Company or organization name from the `Company/Organization` (or `Organization`) column; null for individual commenters."
+      comment_date: "Date of the comment letter or public meeting statement (`YYYY-MM-DD`)."
+      comments_url: "Canonical `pcaobus.org` URL of the comment-letters or public-meeting-statements listing page where this submission appeared."
+      document_url: "Direct download URL of the comment letter PDF (typically hosted on `assets.pcaobus.org`)."
+      document_format: "Lowercased file format (`pdf`, `html`, `htm`, `txt`, etc.), inferred from URL extension, link CSS class, HTTP `Content-Type`, or PDF magic bytes."
+      text_content: "Plain text extracted from the embedded-text PDF (or HTML/plain-text document); null while pending extraction or when no text could be extracted."
+      text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment row was last fetched or enriched."

@@ -1,0 +1,32 @@
+name: Rollup — pcaob_rulemakings (pcaob_rulemakings, pcaob_comments)
+
+# Crawls PCAOB rulemaking dockets and public comment letters (2003–present) on
+# pcaobus.org. Each run refreshes open/recent/status-changed dockets and comment
+# pages, then spends the rest of its budget (PCAOB_MAX_MINUTES, default 20)
+# backfilling historical dockets and extracting comment PDF text from
+# assets.pcaobus.org using persisted crawl state on R2.
+on:
+  schedule:
+    # 07:45 UTC (2:45 / 3:45 am Eastern): off-peak window for pcaobus.org.
+    - cron: '45 7 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl state and race on the upload.
+concurrency:
+  group: rollup-pcaob-rulemakings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-pcaob-rulemakings
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 35

@@ -80,3 +80,5 @@ nav:
       - sec_comments: tables/sec_comments.md
       - fdic_rulemakings: tables/fdic_rulemakings.md
       - fdic_comments: tables/fdic_comments.md
+      - pcaob_rulemakings: tables/pcaob_rulemakings.md
+      - pcaob_comments: tables/pcaob_comments.md
