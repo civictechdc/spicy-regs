@@ -1064,3 +1064,31 @@ def test_comment_parser_version_triggers_recrawl_and_repairs_prior_parquet(tmp_p
     assert build2.error is None
     assert "/federal-register-publications/comments-rin-3064-ad56" not in hits
     assert "/federal-register-publications/comments-rin-3064-ad35" not in hits
+
+
+def test_fdic_client_skips_malformed_drupal_typo_urls():
+    called: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called.append(str(request.url))
+        return httpx.Response(200, content=b"%PDF-1.4 ok")
+
+    client = fdic.FdicRulemakingsClient(
+        delay=0.0,
+        transport=httpx.MockTransport(handler),
+        sleep=lambda _s: None,
+    )
+    try:
+        # Real Drupal editor typos observed on comments-rin-3064-ag31-august-12-2026 & legacy pages.
+        for bad_url in (
+            "https://media/195646",
+            "https://Montgomery MSA, Alabama, Patti Adams - RIN 3064-AG31",
+            "https://" + "a" * 70 + ".fdic.gov/file.pdf",
+        ):
+            data, ct, reason = client.get_document(bad_url)
+            assert data is None
+            assert ct is None
+            assert reason == "error"
+        assert called == []
+    finally:
+        client.close()

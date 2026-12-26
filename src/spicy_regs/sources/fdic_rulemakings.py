@@ -314,6 +314,31 @@ def _abs_url(href: str | None, *, base: str = BASE_URL) -> str | None:
     return urljoin(base, cleaned)
 
 
+def _is_valid_fetch_url(url: str) -> bool:
+    """Return True if ``url`` has an HTTP(S) scheme and a DNS-resolvable hostname.
+
+    Legacy FDIC Drupal comment pages occasionally contain editor typos where a
+    commenter name or relative media path was entered as a full URL (e.g.
+    ``https://media/195646`` or ``https://Montgomery MSA, Alabama...``), which
+    otherwise raise ``UnicodeError: label too long`` in ``socket.getaddrinfo``.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = parsed.hostname
+    if not host or "." not in host or any(ch.isspace() for ch in host):
+        return False
+    try:
+        encoded = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    labels = encoded.rstrip(".").split(".")
+    return all(1 <= len(lbl) <= 63 for lbl in labels)
+
+
 def _extract_attr(tag_open: str, name: str) -> str | None:
     m = re.search(rf'\b{name}\s*=\s*"([^"]*)"', tag_open, re.IGNORECASE)
     if m:
@@ -1199,6 +1224,9 @@ class FdicRulemakingsClient:
     ) -> tuple[bytes | None, str | None, str | None, str | None]:
         """Return ``(bytes_or_none, final_url, content_type, nonfatal_reason)``."""
         url = url_or_path if url_or_path.startswith(("http://", "https://")) else urljoin(BASE_URL, url_or_path)
+        if not _is_valid_fetch_url(url):
+            logger.warning("FDIC: skipping malformed URL {!r}", url)
+            return None, url, None, "error"
         last: Exception | None = None
         for attempt in range(1, _MAX_RETRIES + 1):
             self._wait()
@@ -1230,6 +1258,9 @@ class FdicRulemakingsClient:
                             return None, str(resp.url), ct, "too_large"
                         chunks.append(chunk)
                     return b"".join(chunks), str(resp.url), ct, None
+            except (UnicodeError, ValueError) as exc:
+                logger.warning("FDIC: skipping invalid URL {!r}: {}", url, exc)
+                return None, url, None, "error"
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
                 if code < 500 and code != 429:
