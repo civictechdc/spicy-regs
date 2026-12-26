@@ -83,6 +83,8 @@ TABLES: tuple[str, ...] = (
     "pcaob_comments",
     "fec_rulemakings",
     "fec_rulemaking_documents",
+    "crb_proceedings",
+    "crb_filings",
 )
 
 # Tables the MCP server (list_sources / describe_table / query_sql) exposes.
@@ -130,6 +132,8 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "pcaob_comments",
         "fec_rulemakings",
         "fec_rulemaking_documents",
+        "crb_proceedings",
+        "crb_filings",
     }
 )
 
@@ -783,6 +787,40 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("filename", "VARCHAR"),
         ("doc_description", "VARCHAR"),
         ("entities_json", "VARCHAR"),
+        ("document_url", "VARCHAR"),
+        ("document_format", "VARCHAR"),
+        ("text_content", "VARCHAR"),
+        ("text_extraction_status", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    # Ingested from https://app.crb.gov (eCRB, active and archived dockets)
+    # (build_crb_proceedings); the Copyright Royalty Board does not participate
+    # in regulations.gov. Mirrors PROCEEDING_SCHEMA / FILING_SCHEMA there.
+    "crb_proceedings": [
+        ("docket_number", "VARCHAR"),
+        ("docket_id", "VARCHAR"),
+        ("caption", "VARCHAR"),
+        ("short_name", "VARCHAR"),
+        ("proceeding_type", "VARCHAR"),
+        ("status", "VARCHAR"),
+        ("phase", "VARCHAR"),
+        ("consolidated_into", "VARCHAR"),
+        ("consolidated_dockets_json", "VARCHAR"),
+        ("case_url", "VARCHAR"),
+        ("first_filing_date", "VARCHAR"),
+        ("latest_filing_date", "VARCHAR"),
+        ("filing_count", "BIGINT"),
+        ("comment_count", "BIGINT"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    "crb_filings": [
+        ("doc_id", "VARCHAR"),
+        ("docket_number", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("filing_type", "VARCHAR"),
+        ("party", "VARCHAR"),
+        ("filing_date", "VARCHAR"),
+        ("filing_timestamp", "VARCHAR"),
         ("document_url", "VARCHAR"),
         ("document_format", "VARCHAR"),
         ("text_content", "VARCHAR"),

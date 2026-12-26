@@ -111,6 +111,7 @@ context are all joinable in one place:
 - *Banking:* `fdic_rulemakings`, `fdic_comments`
 - *Audit oversight:* `pcaob_rulemakings`, `pcaob_comments`
 - *Campaign finance & elections:* `fec_rulemakings`, `fec_rulemaking_documents`
+- *Copyright & royalties:* `crb_proceedings`, `crb_filings`
 
 **State rulemaking** — `state_actions`, `state_stages`, `state_comments`:
 actions, stages and full-text public comments from the Virginia Regulatory Town

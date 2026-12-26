@@ -71,6 +71,8 @@ TABLES = (
     "pcaob_comments",
     "fec_rulemakings",
     "fec_rulemaking_documents",
+    "crb_proceedings",
+    "crb_filings",
 )
 STATEMENT_TIMEOUT = os.environ.get("SPICY_REGS_STATEMENT_TIMEOUT", "790s")
 

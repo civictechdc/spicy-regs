@@ -84,3 +84,5 @@ nav:
       - pcaob_comments: tables/pcaob_comments.md
       - fec_rulemakings: tables/fec_rulemakings.md
       - fec_rulemaking_documents: tables/fec_rulemaking_documents.md
+      - crb_proceedings: tables/crb_proceedings.md
+      - crb_filings: tables/crb_filings.md

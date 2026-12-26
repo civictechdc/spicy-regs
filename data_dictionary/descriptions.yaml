@@ -1116,3 +1116,63 @@ tables:
       text_content: "Plain text extracted from the embedded-text PDF (or HTML/text document); null while pending extraction or when no text could be extracted."
       text_extraction_status: "Outcome of document text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
       fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this document row was last fetched or enriched."
+  crb_proceedings:
+    summary: >-
+      One row per U.S. Copyright Royalty Board (CRB) proceeding (including
+      historical CARP and CRT proceedings back to 1978), ingested incrementally
+      from the Library of Congress eCRB portal (`https://app.crb.gov/search/cases`
+      and `/search/archive`) by `build_crb_proceedings`. The CRB conducts
+      statutory copyright royalty rate-setting proceedings, royalty distribution
+      proceedings, cost-of-living adjustments, audits, and rulemakings outside
+      regulations.gov. Keyed by `docket_number` (e.g. `19-CRB-0014-RM`,
+      `25-CRB-0013-PR (2028-2032)`). Joins to `crb_filings` on `docket_number`.
+      `first_filing_date`, `latest_filing_date`, `filing_count`, and
+      `comment_count` are recomputed from rows currently stored in `crb_filings`.
+    columns:
+      docket_number: "Stable primary / dedup key: CRB/CARP/CRT docket identifier (e.g. `19-CRB-0014-RM`, `25-CRB-0013-PR (2028-2032)`)."
+      docket_id: "Internal numeric eCRB docket identifier (e.g. `387`), populated once the case detail page is crawled."
+      caption: "Full proceeding caption as listed on app.crb.gov."
+      short_name: "Short display name for the proceeding (e.g. `Phonorecords V`, `Claims Categories Regulations`)."
+      proceeding_type: "Normalized proceeding category inferred from docket number and caption (`Rulemaking`, `Rate Setting`, `Distribution`, `Distribution - DART`, `Cost of Living Adjustment`, `Audit`, `Administrative Assessment`, or `Other`)."
+      status: "Proceeding status reported by eCRB (`Open`, `Inactive`, `Archived`, etc.)."
+      phase: "Current or last procedural phase displayed on the eCRB case detail page (e.g. `Discovery`, `On Appeal`); null when absent."
+      consolidated_into: "Parent consolidated docket number when this proceeding has been consolidated into another docket; null otherwise."
+      consolidated_dockets_json: "JSON array of constituent docket numbers consolidated under this proceeding (e.g. `[\"16-CRB-0009-CD (2014-17)\", \"16-CRB-0010-SD (2014-17)\"]`)."
+      case_url: "Canonical `https://app.crb.gov/case/detail/...` URL for this proceeding."
+      first_filing_date: "Earliest `filing_date` (`YYYY-MM-DD`) observed in `crb_filings` for this docket; null when no filings are stored yet."
+      latest_filing_date: "Most recent `filing_date` (`YYYY-MM-DD`) observed in `crb_filings` for this docket; null when no filings are stored yet."
+      filing_count: "Total number of filing rows currently stored in `crb_filings` for this `docket_number`."
+      comment_count: "Count of public comment filings (`lower(filing_type) LIKE '%comment%'`, including `Comment` and `Comment - Reply`) stored in `crb_filings` for this `docket_number`."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this proceeding row was last fetched."
+  crb_filings:
+    summary: >-
+      One row per electronic filing in a U.S. Copyright Royalty Board (eCRB)
+      proceeding, ingested incrementally from paginated `/case/detail/<docket>`
+      tables on `https://app.crb.gov` by `build_crb_proceedings`. Covers public
+      comments, reply comments, initial and final determinations, rulemakings,
+      Federal Register publications, orders, motions, petitions, written
+      statements, and restricted/confidential docket entries. Keyed by eCRB's
+      globally unique numeric `doc_id` (`Unique doc. #`); joins to
+      `crb_proceedings` on `docket_number`. Document text is extracted
+      incrementally from PDF downloads (`/document/download/<doc_id>`) and HTML
+      view pages (`/petitionToParticipate/view/<doc_id>`) within each run's time
+      budget, prioritizing comments, determinations, rulemakings, and orders
+      newest-first. `text_extraction_status` distinguishes pending (`NULL`),
+      succeeded (`ok`), restricted/confidential entries (`restricted`),
+      scanned/empty PDFs (`empty`), encrypted (`encrypted`), oversized
+      (`too_large`), missing (`not_found`), unsupported (`unsupported`), and
+      parse errors (`error`). Sorted by `(docket_number, filing_date DESC,
+      doc_id DESC)`.
+    columns:
+      doc_id: "Stable primary / dedup key: eCRB globally unique document number (`Unique doc. #`, e.g. `27262`)."
+      docket_number: "Parent proceeding docket number; join key to `crb_proceedings.docket_number`."
+      title: "Filing title as listed in the eCRB document table."
+      filing_type: "eCRB filing category from the `Type` column (e.g. `Comment`, `Comment - Reply`, `Order`, `Final Determination`, `Final Rule Publication`, `Motion`, `Petition to Participate`, `Notice of Appearance`)."
+      party: "Filing party name from the `Party` column (e.g. `Copyright Royalty Board`, `National Public Radio (NPR)`); null when blank."
+      filing_date: "Submission date (`YYYY-MM-DD`) parsed from the eCRB `Date` column."
+      filing_timestamp: "ISO-8601 submission timestamp with Eastern offset (e.g. `2022-09-27T11:56:00-04:00`) when parseable, else cleaned raw eCRB timestamp text."
+      document_url: "Canonical `https://app.crb.gov/document/download/<doc_id>` or `/petitionToParticipate/view/<doc_id>` URL; null for restricted/confidential filings with no public link."
+      document_format: "Lowercased file format (`pdf`, `html`, `docx`, `xlsx`, etc.), resolved from URL path, `%PDF-` magic bytes, `Content-Disposition` filename, or HTTP `Content-Type`; null while unattempted or restricted."
+      text_content: "Plain text extracted from the embedded-text PDF or HTML filing; null while pending, restricted, or when no text could be extracted."
+      text_extraction_status: "Outcome of document text extraction (`ok`, `restricted`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this filing row was last fetched or enriched."

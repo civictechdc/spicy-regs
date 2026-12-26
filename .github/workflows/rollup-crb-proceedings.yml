@@ -1,0 +1,32 @@
+name: Rollup — crb_proceedings (crb_proceedings, crb_filings)
+
+# Crawls Copyright Royalty Board (eCRB) active and archived proceedings and
+# filings from https://app.crb.gov with polite pacing. Each run indexes all
+# proceedings, refreshes open dockets and backfills paginated case history,
+# then spends remaining budget (CRB_MAX_MINUTES, default 20) extracting PDF
+# and HTML filing body text using persisted crawl state on R2.
+on:
+  schedule:
+    # 08:45 UTC (3:45 / 4:45 am Eastern): off-peak window for app.crb.gov.
+    - cron: '45 8 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl state and race on the upload.
+concurrency:
+  group: rollup-crb-proceedings
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-crb-proceedings
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 35
