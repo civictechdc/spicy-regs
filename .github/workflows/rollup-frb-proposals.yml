@@ -24,6 +24,9 @@ concurrency:
   group: rollup-frb-proposals
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   run:
     uses: ./.github/workflows/_rollup.yml

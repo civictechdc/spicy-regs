@@ -138,7 +138,7 @@ def comment_document_url(comment_id: str) -> str:
 # Page parsers (pure functions)
 # --------------------------------------------------------------------------- #
 
-_NOISE_RE = re.compile(r"<!--.*?-->|<script\b.*?</script>|<style\b.*?</style>", _FLAGS)
+_NOISE_RE = re.compile(r"<!--.*?--!?>|<(script|style)\b.*?</\1\b[^>]*>", _FLAGS)
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _COUNT_RE = re.compile(r"Comments\s*\(([\d,]+)\)")
@@ -676,7 +676,11 @@ class FrbProposalsReader(Reader):
         if document.data is None:
             status = "too_large"
         elif fmt == "pdf" and self._pdf_extractor is not None:
-            text, status = self._pdf_extractor(document.data)
+            try:
+                text, status = self._pdf_extractor(document.data)
+            except Exception as exc:  # noqa: BLE001 - one bad PDF must not lose the run's progress
+                logger.warning("FRB: {} text extraction failed: {!r}", comment_id, exc)
+                text, status = None, "error"
         else:
             status = "unsupported"
 

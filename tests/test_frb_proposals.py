@@ -287,6 +287,22 @@ def test_huge_backlog_goes_last_and_resumes(monkeypatch):
     assert second.known.downloaded["FR-2026-0002-01"] == set(range(1, 61))
 
 
+def test_unreadable_pdf_is_recorded_once_and_does_not_stop_the_crawl():
+    def extract(data: bytes) -> tuple[str | None, str]:
+        if data == b"%PDF-2":
+            raise RecursionError("malformed PDF")
+        return data.decode(), "ok"
+
+    site = FakeSite({"FR-2026-0001-01": (RULE, "12/20/2026", {1, 2, 3})})
+    first = _reader(site, pdf_extractor=extract)
+    status = {
+        r["comment_number"]: r["text_extraction_status"] for r in first.iter_records() if r.get("source_filename")
+    }
+    assert status == {1: "ok", 2: "error", 3: "ok"}
+    list(_resume(site, first, pdf_extractor=extract).iter_records())
+    assert site.comment_requests() == []
+
+
 def test_refusal_stops_the_crawl_without_retrying():
     site = FakeSite({"FR-2026-0001-01": (RULE, "12/20/2026", {1})})
     site.refuse = True
