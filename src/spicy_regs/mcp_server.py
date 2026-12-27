@@ -27,6 +27,7 @@ from mcp.types import Icon
 from starlette.requests import Request
 from starlette.responses import Response
 
+from spicy_regs import serenedb
 from spicy_regs._icon import ICON_DATA_URI
 
 DEFAULT_R2_BASE_URL = "https://data.spicy-regs.dev"
@@ -849,6 +850,54 @@ def _json_list(raw: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+INSTRUCTIONS_SERENEDB = (
+    INSTRUCTIONS + " Full-text and semantic search are enabled via SereneDB: prefer search_comments, "
+    "search_corpus, and semantic_search over ILIKE scans on comment or PDF text."
+)
+
+
+def _use_serenedb() -> bool:
+    return serenedb.resolve_sql_backend() == "serenedb"
+
+
+def _query_cursor() -> Any:
+    return serenedb.get_client() if _use_serenedb() else _get_connection().cursor()
+
+
+@contextmanager
+def _query_timeout(cursor: Any) -> Iterator[None]:
+    if _use_serenedb():
+        started = _monotonic()
+        error_type = None
+        try:
+            yield
+        except Exception as exc:
+            error_type = type(exc).__name__
+            raise
+        finally:
+            logger.warning(
+                json.dumps(
+                    {
+                        "event": "mcp_operation",
+                        "stage": "query_or_serenedb",
+                        "elapsed_ms": round((_monotonic() - started) * 1000, 2),
+                        "error_type": error_type,
+                        "outcome": "error" if error_type else "ok",
+                    }
+                )
+            )
+        return
+    with _statement_timeout(cursor):
+        yield
+
+
+def _resolve_mcp_path(mcp_path: str | None = None) -> str:
+    raw = (mcp_path if mcp_path is not None else os.environ.get("SPICY_REGS_MCP_PATH", "/mcp")).strip()
+    if not raw.startswith("/") or any(ch in raw for ch in ("\x00", "\n", "\r", " ")):
+        raise RuntimeError(f"SPICY_REGS_MCP_PATH must start with '/' and contain no whitespace, got: {raw!r}")
+    return raw.rstrip("/") or "/"
+
+
 def _register_tools(mcp: FastMCP) -> None:
     @mcp.tool()
     @_observed("action")
@@ -884,8 +933,8 @@ def _register_tools(mcp: FastMCP) -> None:
         )
         if column:
             try:
-                cursor = _get_connection().cursor()
-                with _statement_timeout(cursor):
+                cursor = _query_cursor()
+                with _query_timeout(cursor):
                     row = cursor.execute(f"SELECT MAX(TRY_CAST({column} AS TIMESTAMP)) FROM {table}").fetchone()
                 result["watermark"] = {"column": column, "latest": _jsonify(row[0]) if row else None}
             except Exception as exc:
@@ -896,11 +945,14 @@ def _register_tools(mcp: FastMCP) -> None:
     @_observed("action")
     def list_sources() -> dict[str, Any]:
         """List the logical tables available in the Spicy Regs R2 dataset."""
-        return {
-            "source": "r2",
+        payload: dict[str, Any] = {
+            "source": "serenedb" if _use_serenedb() else "r2",
             "base_url": R2_BASE_URL,
             "tables": list(TABLES),
         }
+        if _use_serenedb():
+            payload["search_corpora"] = sorted(serenedb.SEARCH_CORPORA)
+        return payload
 
     @mcp.tool()
     @_observed("action")
@@ -915,8 +967,8 @@ def _register_tools(mcp: FastMCP) -> None:
                 "error": f"Unknown table '{table}'",
                 "available_tables": list(TABLES),
             }
-        cursor = _get_connection().cursor()
-        with _statement_timeout(cursor):
+        cursor = _query_cursor()
+        with _query_timeout(cursor):
             rows = cursor.execute(f"DESCRIBE {table}").fetchall()
         return {
             "table": table,
@@ -946,6 +998,25 @@ def _register_tools(mcp: FastMCP) -> None:
         """
         if max_rows <= 0 or max_rows > 500:
             return {"error": "max_rows must be between 1 and 500"}
+
+        if _use_serenedb():
+            disallowed = serenedb.first_disallowed_statement(sql)
+            if disallowed is not None:
+                return {"error": f"query_sql is read-only; refusing {disallowed} statement"}
+            client = serenedb.get_client()
+            with _query_timeout(client):
+                res = client.execute_query(sql, max_rows=max_rows, wrap_limit=True)
+                columns = [desc[0] for desc in res.description] if res.description else []
+                rows = res.fetchall()
+            result_rows = [{col: _jsonify(val) for col, val in zip(columns, row)} for row in rows]
+            return {
+                "source": "serenedb",
+                "base_url": R2_BASE_URL,
+                "columns": columns,
+                "row_count_shown": len(result_rows),
+                "max_rows": max_rows,
+                "rows": result_rows,
+            }
 
         cursor = _get_connection().cursor()
         write_statement = _first_write_statement(cursor, sql)
@@ -980,8 +1051,8 @@ def _register_tools(mcp: FastMCP) -> None:
         submits it themselves at comment_url. Help them write in their own
         words; agencies weigh the substance of comments, not their number.
         """
-        cursor = _get_connection().cursor()
-        with _statement_timeout(cursor):
+        cursor = _query_cursor()
+        with _query_timeout(cursor):
             return _prepare_comment(cursor, docket_id, draft, datetime.now(timezone.utc))
 
     @mcp.tool()
@@ -1011,13 +1082,128 @@ def _register_tools(mcp: FastMCP) -> None:
         Quote the section numbers you rely on. The text is GPO's official
         Federal Register copy on govinfo.gov.
         """
-        cursor = _get_connection().cursor()
-        with _statement_timeout(cursor):
+        cursor = _query_cursor()
+        with _query_timeout(cursor):
             return _get_rule_text(cursor, document, section, offset, max_chars, publication_date=publication_date)
+
+    if _use_serenedb():
+
+        @mcp.tool()
+        @_observed("action")
+        def search_comments(
+            query: str,
+            phrase: bool = False,
+            agency_code: str = "",
+            docket_id: str = "",
+            since_date: str = "",
+            until_date: str = "",
+            limit: int = 20,
+        ) -> dict[str, Any]:
+            """Full-text BM25 or exact-phrase search across all ~27M regulations.gov public comments and PDF attachment text.
+
+            Use phrase=True for exact phrase matching (ts_phrase). Filter with
+            optional agency_code (e.g. 'EPA'), docket_id, and YYYY-MM-DD
+            since_date/until_date bounds. Returns top ranked comment metadata
+            (up to 100 rows); fetch full comment bodies by comment_id via query_sql.
+            """
+            try:
+                client = serenedb.get_client()
+                with _query_timeout(client):
+                    return serenedb.search_corpus(
+                        client,
+                        query,
+                        corpus="comments",
+                        phrase=phrase,
+                        agency_code=agency_code or None,
+                        docket_id=docket_id or None,
+                        since_date=since_date or None,
+                        until_date=until_date or None,
+                        limit=limit,
+                        jsonify=_jsonify,
+                    )
+            except ValueError as exc:
+                return {"error": str(exc)}
+
+        @mcp.tool()
+        @_observed("action")
+        def search_corpus(
+            query: str,
+            corpus: str = "all",
+            phrase: bool = False,
+            agency_code: str = "",
+            docket_id: str = "",
+            since_date: str = "",
+            until_date: str = "",
+            limit: int = 20,
+        ) -> dict[str, Any]:
+            """Full-text BM25 or exact-phrase search across indexed federal and state regulatory corpora.
+
+            corpus may be 'all' or one of: comments, dockets, documents,
+            federal_register, state_comments, fcc_filings, sec_comments,
+            fdic_comments, pcaob_comments, fec_rulemaking_documents, crb_filings.
+            Use phrase=True for exact phrase matching.
+            """
+            try:
+                client = serenedb.get_client()
+                with _query_timeout(client):
+                    return serenedb.search_corpus(
+                        client,
+                        query,
+                        corpus=corpus,
+                        phrase=phrase,
+                        agency_code=agency_code or None,
+                        docket_id=docket_id or None,
+                        since_date=since_date or None,
+                        until_date=until_date or None,
+                        limit=limit,
+                        jsonify=_jsonify,
+                    )
+            except ValueError as exc:
+                return {"error": str(exc)}
+
+        @mcp.tool()
+        @_observed("action")
+        def semantic_search(
+            query: str,
+            corpus: str = "all",
+            mode: str = "hybrid",
+            agency_code: str = "",
+            docket_id: str = "",
+            since_date: str = "",
+            until_date: str = "",
+            limit: int = 20,
+        ) -> dict[str, Any]:
+            """Hybrid semantic + keyword (BM25 + 384d vector RRF) search across multi-chunk rules, documents, and deduplicated comments.
+
+            mode is 'hybrid' (default, Reciprocal Rank Fusion of BM25 + vector
+            similarity), 'vector' (pure semantic similarity), or 'fts' (BM25
+            only). If the daily AI embedding budget is reached or the encoder
+            is unavailable, automatically degrades to BM25 full-text search.
+            """
+            try:
+                client = serenedb.get_client()
+                embedder = serenedb.get_embedder()
+                with _query_timeout(client):
+                    return serenedb.semantic_search(
+                        client,
+                        embedder,
+                        query,
+                        corpus=corpus,
+                        mode=mode,
+                        agency_code=agency_code or None,
+                        docket_id=docket_id or None,
+                        since_date=since_date or None,
+                        until_date=until_date or None,
+                        limit=limit,
+                        jsonify=_jsonify,
+                    )
+            except ValueError as exc:
+                return {"error": str(exc)}
 
 
 def build_server() -> FastMCP:
-    mcp = FastMCP("spicy-regs", instructions=INSTRUCTIONS, icons=ICONS)
+    instructions = INSTRUCTIONS_SERENEDB if _use_serenedb() else INSTRUCTIONS
+    mcp = FastMCP("spicy-regs", instructions=instructions, icons=ICONS)
     _register_tools(mcp)
     return mcp
 
@@ -1070,13 +1256,14 @@ def _register_landing_page(mcp: FastMCP) -> None:
         )
 
 
-def build_app():
+def build_app(mcp_path: str | None = None):
+    instructions = INSTRUCTIONS_SERENEDB if _use_serenedb() else INSTRUCTIONS
     mcp = FastMCP(
         "spicy-regs",
-        instructions=INSTRUCTIONS,
+        instructions=instructions,
         icons=ICONS,
         stateless_http=True,
-        streamable_http_path="/mcp",
+        streamable_http_path=_resolve_mcp_path(mcp_path),
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     _register_tools(mcp)

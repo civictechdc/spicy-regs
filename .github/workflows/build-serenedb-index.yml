@@ -1,0 +1,236 @@
+name: Build SereneDB R2-tablespace index
+
+# Nightly ephemeral builder for Spicy Regs MCP v2 (SereneDB 26.12.1).
+# Runs decoupled from ETL & comments mirror publication so an index failure can
+# never block public R2 publishing.
+#
+# Flow:
+#   1. Start an ephemeral SereneDB 26.12.1 container with a random one-time
+#      postgres password (never reusing SERENEDB_RO_PASSWORD).
+#   2. Build all 42 views, 11 covering FTS indexes, optional multi-chunk 384d IVF
+#      vector index, and hardened spicy_mcp_ro role into an immutable versioned
+#      prefix inside the PRIVATE R2 bucket (R2_SERENEDB_BUCKET=spicy-regs-serenedb)
+#      using a non-persistent build secret, then persist ONLY R2_RO_* credentials,
+#      lock postgres (ALTER ROLE postgres NOLOGIN), and CHECKPOINT.
+#   3. Stop the builder cleanly, scan disk for zero leaked RW secrets, archive
+#      meta.tar.zst, smoke-test a fresh read-only SereneDB container booting from
+#      meta.tar.zst, and ONLY THEN publish meta.tar.zst + flip serenedb/latest.json.
+
+on:
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+    inputs:
+      corpora:
+        description: 'Space-separated subset of FTS corpora (empty = all 11)'
+        required: false
+        default: ''
+        type: string
+      embeddings_glob:
+        description: 'Optional s3:// glob for multi-chunk 384d embeddings Parquet'
+        required: false
+        default: ''
+        type: string
+      skip_upload:
+        description: 'Build locally without uploading meta.tar.zst / latest.json'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-serenedb-index
+  cancel-in-progress: false
+
+jobs:
+  build-index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Free runner disk and show headroom
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          df -h /
+          free -m
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install dependencies (with serenedb extra)
+        run: uv sync --locked --extra serenedb
+
+      - name: Start ephemeral SereneDB builder container
+        run: |
+          BUILDER_ADMIN_PW="$(openssl rand -hex 32)"
+          echo "::add-mask::${BUILDER_ADMIN_PW}"
+          echo "BUILDER_ADMIN_PW=${BUILDER_ADMIN_PW}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/serenedb-data"
+          chmod 777 "$RUNNER_TEMP/serenedb-data"
+          docker run -d --name serenedb-builder \
+            -p 127.0.0.1:7890:7890 \
+            -e "POSTGRES_PASSWORD=${BUILDER_ADMIN_PW}" \
+            -v "$RUNNER_TEMP/serenedb-data:/var/lib/serenedb" \
+            serenedb/serenedb:26.12.1
+          for i in $(seq 1 40); do
+            if BUILDER_ADMIN_PW="$BUILDER_ADMIN_PW" uv run --extra serenedb python -c "
+          import os, psycopg
+          from urllib.parse import quote
+          pw = quote(os.environ['BUILDER_ADMIN_PW'], safe='')
+          with psycopg.connect(f'postgresql://postgres:{pw}@127.0.0.1:7890/postgres', autocommit=True) as c:
+              c.execute('SELECT 1')
+          " 2>/dev/null; then
+              echo "SereneDB builder ready"
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs serenedb-builder
+          exit 1
+
+      - name: Build R2-tablespace views, indexes, and RO role
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_SERENEDB_BUCKET: ${{ vars.R2_SERENEDB_BUCKET || 'spicy-regs-serenedb' }}
+          R2_CATALOG_URI: ${{ secrets.R2_CATALOG_URI }}
+          R2_CATALOG_WAREHOUSE: ${{ secrets.R2_CATALOG_WAREHOUSE }}
+          R2_RO_CATALOG_TOKEN: ${{ secrets.R2_RO_CATALOG_TOKEN }}
+          R2_CATALOG_TOKEN: ${{ secrets.R2_CATALOG_TOKEN }}
+          R2_CATALOG_NAMESPACE: ${{ secrets.R2_CATALOG_NAMESPACE }}
+          SERENEDB_RO_PASSWORD: ${{ secrets.SERENEDB_RO_PASSWORD }}
+          INPUT_CORPORA: ${{ inputs.corpora }}
+          INPUT_EMBEDDINGS_GLOB: ${{ inputs.embeddings_glob }}
+          DEFAULT_EMBEDDINGS_GLOB: ${{ vars.SERENEDB_EMBEDDINGS_GLOB }}
+        run: |
+          VERSION="v$(date -u +%Y-%m-%d-%H%M%S)"
+          echo "INDEX_VERSION=$VERSION" >> "$GITHUB_ENV"
+          ENCODED_PW="$(python3 -c 'import os; from urllib.parse import quote; print(quote(os.environ["BUILDER_ADMIN_PW"], safe=""))')"
+          ADMIN_DSN="postgresql://postgres:${ENCODED_PW}@127.0.0.1:7890/postgres"
+          ARGS=(--admin-dsn "$ADMIN_DSN" --version "$VERSION")
+          if [ -n "$INPUT_CORPORA" ]; then
+            read -r -a CORPUS_ARR <<< "$INPUT_CORPORA"
+            ARGS+=(--corpora "${CORPUS_ARR[@]}")
+          fi
+          EMB_GLOB="${INPUT_EMBEDDINGS_GLOB:-$DEFAULT_EMBEDDINGS_GLOB}"
+          if [ -n "$EMB_GLOB" ]; then
+            ARGS+=(--embeddings-glob "$EMB_GLOB")
+          fi
+          uv run --extra serenedb python scripts/build_serenedb_index.py "${ARGS[@]}"
+
+      - name: Stop builder, archive metadata, smoke-test RO replica, and publish
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          R2_RO_CATALOG_TOKEN: ${{ secrets.R2_RO_CATALOG_TOKEN }}
+          R2_CATALOG_TOKEN: ${{ secrets.R2_CATALOG_TOKEN }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_SERENEDB_BUCKET: ${{ vars.R2_SERENEDB_BUCKET || 'spicy-regs-serenedb' }}
+          SERENEDB_RO_PASSWORD: ${{ secrets.SERENEDB_RO_PASSWORD }}
+          INPUT_CORPORA: ${{ inputs.corpora }}
+          INPUT_EMBEDDINGS_GLOB: ${{ inputs.embeddings_glob }}
+          DEFAULT_EMBEDDINGS_GLOB: ${{ vars.SERENEDB_EMBEDDINGS_GLOB }}
+          INPUT_SKIP_UPLOAD: ${{ inputs.skip_upload }}
+        run: |
+          docker stop -t 30 serenedb-builder
+          docker rm serenedb-builder
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/serenedb-data"
+
+          ARCHIVE_ARGS=(
+            --archive-only
+            --skip-upload
+            --version "$INDEX_VERSION"
+            --data-dir "$RUNNER_TEMP/serenedb-data"
+            --output-meta "$RUNNER_TEMP/meta.tar.zst"
+          )
+          if [ -n "$INPUT_CORPORA" ]; then
+            read -r -a CORPUS_ARR <<< "$INPUT_CORPORA"
+            ARCHIVE_ARGS+=(--corpora "${CORPUS_ARR[@]}")
+          fi
+          EMB_GLOB="${INPUT_EMBEDDINGS_GLOB:-$DEFAULT_EMBEDDINGS_GLOB}"
+          if [ -n "$EMB_GLOB" ]; then
+            ARCHIVE_ARGS+=(--embeddings-glob "$EMB_GLOB")
+          fi
+          uv run --extra serenedb python scripts/build_serenedb_index.py "${ARCHIVE_ARGS[@]}"
+
+          # Smoke-test a fresh read-only container booting from meta.tar.zst before flipping latest.json
+          mkdir -p "$RUNNER_TEMP/smoke-data"
+          tar --zstd -xf "$RUNNER_TEMP/meta.tar.zst" -C "$RUNNER_TEMP/smoke-data"
+          chmod -R a+rwX "$RUNNER_TEMP/smoke-data"
+          docker run -d --name serenedb-smoke \
+            -p 127.0.0.1:7891:7890 \
+            -v "$RUNNER_TEMP/smoke-data:/var/lib/serenedb" \
+            serenedb/serenedb:26.12.1 \
+            serened /var/lib/serenedb --listen=postgres://0.0.0.0:7890 --require_existing
+
+          uv run --extra serenedb python - <<'PY'
+          import os, sys, time
+          from urllib.parse import quote
+          import psycopg
+
+          ro_pw = quote(os.environ["SERENEDB_RO_PASSWORD"], safe="")
+          ro_dsn = f"postgresql://spicy_mcp_ro:{ro_pw}@127.0.0.1:7891/postgres"
+          admin_pw = quote(os.environ["BUILDER_ADMIN_PW"], safe="")
+          admin_dsn = f"postgresql://postgres:{admin_pw}@127.0.0.1:7891/postgres"
+
+          deadline = time.monotonic() + 20.0
+          while time.monotonic() < deadline:
+              try:
+                  with psycopg.connect(ro_dsn, autocommit=False) as conn:
+                      assert conn.execute("SELECT 1").fetchone() == (1,)
+                      assert conn.execute("SHOW transaction_read_only").fetchone() == ("on",)
+                      break
+              except Exception:
+                  time.sleep(0.5)
+          else:
+              raise SystemExit("RO smoke test timed out connecting as spicy_mcp_ro")
+
+          # Verify locked superuser cannot log in
+          try:
+              psycopg.connect(admin_dsn, connect_timeout=3).close()
+          except Exception:
+              print("Smoke test passed: spicy_mcp_ro online and postgres superuser locked")
+          else:
+              raise SystemExit("Smoke test failed: postgres superuser login unexpectedly succeeded")
+          PY
+
+          docker stop -t 15 serenedb-smoke
+          docker rm serenedb-smoke
+
+          if [ "$INPUT_SKIP_UPLOAD" != "true" ]; then
+            PUBLISH_ARGS=(
+              --publish-only
+              --version "$INDEX_VERSION"
+              --output-meta "$RUNNER_TEMP/meta.tar.zst"
+            )
+            if [ -n "$INPUT_CORPORA" ]; then
+              read -r -a CORPUS_ARR <<< "$INPUT_CORPORA"
+              PUBLISH_ARGS+=(--corpora "${CORPUS_ARR[@]}")
+            fi
+            if [ -n "$EMB_GLOB" ]; then
+              PUBLISH_ARGS+=(--embeddings-glob "$EMB_GLOB")
+            fi
+            uv run --extra serenedb python scripts/build_serenedb_index.py "${PUBLISH_ARGS[@]}"
+          fi
+
+      - name: Cleanup builder and smoke containers on failure
+        if: ${{ always() }}
+        run: |
+          docker rm -f serenedb-builder serenedb-smoke 2>/dev/null || true

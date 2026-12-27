@@ -24,6 +24,10 @@ embed = [
     "sentence-transformers",
     "torch",
 ]
+serenedb = [
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
+]
 
 [dependency-groups]
 dev = [

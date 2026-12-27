@@ -1,0 +1,95 @@
+name: Deploy MCP v2 (Cloudflare Containers)
+
+# Validates and deploys the Cloudflare Containers MCP v2 stack (/v2/mcp):
+# co-located SereneDB 26.12.1 (R2 tablespace) + FastMCP + Workers AI.
+# Runs independently of deploy-mcp.yml (Cloud Run v1 /mcp) for parallel blue/green rollout.
+
+on:
+  pull_request:
+    paths:
+      - 'src/spicy_regs/mcp_server.py'
+      - 'src/spicy_regs/serenedb.py'
+      - 'src/spicy_regs/_icon.py'
+      - 'pyproject.toml'
+      - 'deploy/cloudflare/**'
+      - '.github/workflows/deploy-mcp-v2.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'src/spicy_regs/mcp_server.py'
+      - 'src/spicy_regs/serenedb.py'
+      - 'src/spicy_regs/_icon.py'
+      - 'pyproject.toml'
+      - 'deploy/cloudflare/**'
+      - '.github/workflows/deploy-mcp-v2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-mcp-v2
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Install dependencies (with serenedb extra)
+        run: uv sync --locked --extra serenedb
+
+      - name: Run MCP & SereneDB unit tests
+        run: uv run --extra serenedb pytest tests/test_mcp_server.py tests/test_serenedb.py
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: deploy/cloudflare/package-lock.json
+
+      - name: Validate Worker types and Wrangler dry-run
+        working-directory: deploy/cloudflare
+        run: |
+          npm ci
+          npm run check
+
+  deploy:
+    needs: check
+    if: ${{ github.event_name != 'pull_request' && vars.ENABLE_CF_MCP_V2_DEPLOY == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: mcp-v2-cloudflare
+      url: https://mcp.spicy-regs.dev/v2/mcp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: deploy/cloudflare/package-lock.json
+
+      - name: Deploy Cloudflare Container & Worker
+        working-directory: deploy/cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CONTAINERS_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm ci
+          npm run deploy
