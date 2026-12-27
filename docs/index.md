@@ -22,7 +22,8 @@ Alongside them it ingests a set of **complementary federal data sources** — th
 Federal Register, the Unified Agenda, Congress.gov, the CFR, SAM.gov, lobbying
 disclosures, the FEC, USASpending, federal-court litigation, GAO/CRS reports,
 and **independent federal agencies that do not participate in regulations.gov**
-(FCC, SEC, FDIC, PCAOB, FEC rulemakings, and the Copyright Royalty Board) — so
+(FCC, SEC, FDIC, PCAOB, FEC rulemakings, the Copyright Royalty Board, and the
+Federal Reserve) — so
 the rulemaking lifecycle, the organizations that engage in it, and its
 downstream context can all be queried from one place.
 
@@ -85,6 +86,8 @@ publishing on regulations.gov:
 | [`fec_rulemaking_documents`](tables/fec_rulemaking_documents.md) | one row per FEC rulemaking document, comment, or ex-parte memo | `doc_id` |
 | [`crb_proceedings`](tables/crb_proceedings.md) | one row per Copyright Royalty Board proceeding (`app.crb.gov`, 1978+) | `docket_number` |
 | [`crb_filings`](tables/crb_filings.md) | one row per CRB filing, comment, order, or determination | `doc_id` |
+| [`frb_proposals`](tables/frb_proposals.md) | one row per Federal Reserve proposal (`federalreserve.gov`, mostly 2019+) | `proposal_id` |
+| [`frb_comments`](tables/frb_comments.md) | one row per public comment on a Federal Reserve proposal | `comment_id` |
 
 ### State rulemaking
 
@@ -144,7 +147,8 @@ of `dockets`; they join to the corpus (and to each other) on a few shared keys:
   `fec_rulemakings.rin`).
 - **Federal Register document numbers & citations** link
   `fdic_rulemakings.fr_document_number`,
-  `sec_rulemakings.fr_document_numbers_json`, and `fr_docket_links` directly to
+  `sec_rulemakings.fr_document_numbers_json`,
+  `frb_proposals.fr_document_numbers_json`, and `fr_docket_links` directly to
   `federal_register.document_number`.
 - **SEC file & Exchange Act release numbers** in
   `pcaob_rulemakings.sec_file_numbers_json` (`PCAOB-YYYY-NN`) and

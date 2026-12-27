@@ -85,6 +85,8 @@ TABLES: tuple[str, ...] = (
     "fec_rulemaking_documents",
     "crb_proceedings",
     "crb_filings",
+    "frb_proposals",
+    "frb_comments",
 )
 
 # Tables the MCP server (list_sources / describe_table / query_sql) exposes.
@@ -134,6 +136,8 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "fec_rulemaking_documents",
         "crb_proceedings",
         "crb_filings",
+        "frb_proposals",
+        "frb_comments",
     }
 )
 
@@ -822,6 +826,42 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("filing_date", "VARCHAR"),
         ("filing_timestamp", "VARCHAR"),
         ("document_url", "VARCHAR"),
+        ("document_format", "VARCHAR"),
+        ("text_content", "VARCHAR"),
+        ("text_extraction_status", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    # Ingested from https://www.federalreserve.gov/apps/proposals
+    # (build_frb_proposals). Mirrors PROPOSAL_SCHEMA / COMMENT_SCHEMA there.
+    "frb_proposals": [
+        ("proposal_id", "VARCHAR"),
+        ("docket_number", "VARCHAR"),
+        ("title", "VARCHAR"),
+        ("proposal_type", "VARCHAR"),
+        ("abstract", "VARCHAR"),
+        ("closing_date", "VARCHAR"),
+        ("comments_due_text", "VARCHAR"),
+        ("fr_document_numbers_json", "VARCHAR"),
+        ("links_json", "VARCHAR"),
+        ("proposal_url", "VARCHAR"),
+        ("comments_url", "VARCHAR"),
+        ("listed_comment_count", "BIGINT"),
+        ("comment_count", "BIGINT"),
+        ("first_comment_date", "VARCHAR"),
+        ("latest_comment_date", "VARCHAR"),
+        ("fetched_at", "VARCHAR"),
+    ],
+    "frb_comments": [
+        ("comment_id", "VARCHAR"),
+        ("proposal_id", "VARCHAR"),
+        ("comment_number", "BIGINT"),
+        ("commenter", "VARCHAR"),
+        ("organization", "VARCHAR"),
+        ("organization_type", "VARCHAR"),
+        ("comment_date", "VARCHAR"),
+        ("posted_date", "VARCHAR"),
+        ("document_url", "VARCHAR"),
+        ("source_filename", "VARCHAR"),
         ("document_format", "VARCHAR"),
         ("text_content", "VARCHAR"),
         ("text_extraction_status", "VARCHAR"),

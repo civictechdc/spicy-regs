@@ -73,6 +73,8 @@ TABLES = (
     "fec_rulemaking_documents",
     "crb_proceedings",
     "crb_filings",
+    "frb_proposals",
+    "frb_comments",
 )
 STATEMENT_TIMEOUT = os.environ.get("SPICY_REGS_STATEMENT_TIMEOUT", "790s")
 

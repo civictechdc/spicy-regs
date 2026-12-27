@@ -108,7 +108,7 @@ context are all joinable in one place:
 - *Outcomes & context:* `usaspending_recipients`, `court_dockets`, `gao_reports`, `crs_reports`
 - *Telecom:* `fcc_proceedings`, `fcc_filings`
 - *Securities & markets:* `sec_rulemakings`, `sec_comments`
-- *Banking:* `fdic_rulemakings`, `fdic_comments`
+- *Banking:* `fdic_rulemakings`, `fdic_comments`, `frb_proposals`, `frb_comments`
 - *Audit oversight:* `pcaob_rulemakings`, `pcaob_comments`
 - *Campaign finance & elections:* `fec_rulemakings`, `fec_rulemaking_documents`
 - *Copyright & royalties:* `crb_proceedings`, `crb_filings`

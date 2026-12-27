@@ -18,6 +18,7 @@ from spicy_regs.transforms.build_federal_register import build_federal_register
 from spicy_regs.transforms.build_feed_summary import build_feed_summary
 from spicy_regs.transforms.build_fr_docket_links import build_fr_docket_links
 from spicy_regs.transforms.build_org_committee_links import build_org_committee_links
+from spicy_regs.transforms.build_frb_proposals import build_frb_proposals
 from spicy_regs.transforms.build_gao_reports import build_gao_reports
 from spicy_regs.transforms.build_lobbying_filings import build_lobbying_filings
 from spicy_regs.transforms.build_oira import build_oira_meetings, build_oira_reviews
@@ -76,6 +77,7 @@ __all__ = [
     "build_fr_docket_links",
     "build_state_program_approvals",
     "build_org_committee_links",
+    "build_frb_proposals",
     "build_gao_reports",
     "build_lobbying_filings",
     "build_unified_agenda",
