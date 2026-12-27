@@ -1,0 +1,34 @@
+name: Rollup — frb_proposals (frb_proposals, frb_comments)
+
+# Crawls Federal Reserve Board proposals and public comments from
+# https://www.federalreserve.gov/apps/proposals at one request per second. Each
+# run refreshes open and recently closed proposals, re-checks a slice of older
+# IDs, then spends the rest of its budget (FRB_MAX_MINUTES, default 30)
+# downloading comment PDFs using persisted crawl state on R2. The first backfill
+# takes about two weeks of nightly runs; R-1884, with over 12,000 comments, is
+# most of that and goes last.
+on:
+  schedule:
+    # 09:20 UTC (4:20 / 5:20 am Eastern): off-peak window for federalreserve.gov.
+    - cron: '20 9 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same crawl state and race on the upload.
+concurrency:
+  group: rollup-frb-proposals
+  cancel-in-progress: false
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-frb-proposals
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 50

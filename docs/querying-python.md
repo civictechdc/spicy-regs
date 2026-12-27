@@ -127,11 +127,12 @@ con.execute(f"""
 """).fetchall()
 ```
 
-### Independent agencies (SEC, FDIC, PCAOB, FEC, CRB)
+### Independent agencies (SEC, FDIC, PCAOB, FEC, CRB, Federal Reserve)
 
 Agencies that do not use regulations.gov live in their own paired tables
 (`*_rulemakings` / `*_comments`, `fec_rulemaking_documents`, `crb_proceedings` /
-`crb_filings`) with extracted comment PDF/HTML text in `text_content`:
+`crb_filings`, `frb_proposals` / `frb_comments`) with extracted comment PDF/HTML
+text in `text_content`:
 
 ```python
 # Top SEC rulemakings by total submissions (individual comments + form letters)
@@ -160,6 +161,15 @@ con.execute(f"""
     SELECT docket_number, title, sec_approval_date, comment_count
     FROM {table('pcaob_rulemakings')}
     ORDER BY latest_release_date DESC
+    LIMIT 10
+""").fetchall()
+
+# Federal Reserve rulemakings: comments listed on the site vs. collected so far
+con.execute(f"""
+    SELECT docket_number, title, closing_date, listed_comment_count, comment_count
+    FROM {table('frb_proposals')}
+    WHERE proposal_type = 'Rulemaking Proposal'
+    ORDER BY closing_date DESC
     LIMIT 10
 """).fetchall()
 ```

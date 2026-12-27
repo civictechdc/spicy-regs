@@ -1176,3 +1176,62 @@ tables:
       text_content: "Plain text extracted from the embedded-text PDF or HTML filing; null while pending, restricted, or when no text could be extracted."
       text_extraction_status: "Outcome of document text extraction (`ok`, `restricted`, `empty`, `encrypted`, `error`, `too_large`, `not_found`, `unsupported`), or null when not yet attempted."
       fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this filing row was last fetched or enriched."
+  frb_proposals:
+    summary: >-
+      One row per Federal Reserve Board proposal open to public comment,
+      ingested incrementally from `https://www.federalreserve.gov/apps/proposals`
+      by `build_frb_proposals`. The Board runs its own comment site, and the
+      regulations.gov tables hold no comments on its proposals. Covers rulemakings, information collections,
+      Privacy Act system-of-records notices, and other requests for comment;
+      filter on `proposal_type` for rulemakings only. **Coverage is mostly 2019
+      onward:** the site keeps very few older proposals, so an absent proposal
+      does not mean the Board took no action. Use `federal_register` for the
+      full history of Board rules. Keyed by `proposal_id`; joins to
+      `frb_comments` on `proposal_id`. A revised proposal can appear as several
+      rows that share a `docket_number`. Compare `comment_count` with
+      `listed_comment_count` to see whether a proposal's comments are fully
+      collected.
+    columns:
+      proposal_id: "Stable primary / dedup key: the site's ID (`FR-YYYY-NNNN-RR`, where `RR` is the revision, e.g. `FR-2026-0005-01`). Older proposals use the year `0000`."
+      docket_number: "Board docket or reference number (e.g. `R-1885` for a rulemaking, `OP-1828`, `ICP-202109`). Not unique: revisions of a proposal share it."
+      title: "Proposal title, without the docket number."
+      proposal_type: "Category shown on the site (e.g. `Rulemaking Proposal`, `Information Collection Proposal`, `System of Records Notice`, `Other Proposal`)."
+      abstract: "Summary paragraph from the proposal page."
+      closing_date: "Date the comment period closes (`YYYY-MM-DD`); null when the site gives a description instead of a date (see `comments_due_text`)."
+      comments_due_text: "Comment deadline exactly as shown on the site (e.g. `08/21/2026`, `30 days after publication in the Federal Register`)."
+      fr_document_numbers_json: "JSON array of Federal Register document numbers linked from the proposal page (e.g. `[\"2026-12460\"]`); joins to `federal_register.document_number`."
+      links_json: "JSON array of `{label, url}` links on the proposal page, such as the Federal Register notice and press release."
+      proposal_url: "URL of the proposal's details page."
+      comments_url: "URL of the proposal's comments page."
+      listed_comment_count: "Number of comments the site says the proposal has."
+      comment_count: "Number of comment rows currently stored in `frb_comments` for this proposal. Lower than `listed_comment_count` while the backfill is in progress."
+      first_comment_date: "Earliest `comment_date` stored in `frb_comments` for this proposal; null when there is none."
+      latest_comment_date: "Most recent `comment_date` stored in `frb_comments` for this proposal; null when there is none."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this proposal was last fetched."
+  frb_comments:
+    summary: >-
+      One row per public comment on a Federal Reserve Board proposal, ingested
+      incrementally from `https://www.federalreserve.gov/apps/proposals` by
+      `build_frb_proposals`. Keyed by `comment_id`; joins to `frb_proposals` on
+      `proposal_id`. The site lists names and posted dates for the 10 newest
+      comments of a proposal only. For the rest, `commenter`, `organization` and
+      `comment_date` come from labelled fields that the Board prints on the
+      comment PDF or from the PDF's filename, and are null when neither has them;
+      they are never inferred from the letter itself. One proposal (`R-1884`,
+      reputation risk) holds about 73% of all comments, so exclude it or group by
+      proposal when you compare volumes.
+    columns:
+      comment_id: "Stable primary / dedup key: the site's comment ID (e.g. `FR-2026-0005-01-C27`)."
+      proposal_id: "Proposal commented on; join key to `frb_proposals.proposal_id`."
+      comment_number: "Comment number within the proposal. Numbers have gaps, so the highest number is not a count."
+      commenter: "Commenter as published by the Board, usually `Organization, Person` or a person's name; `Anonymous` when submitted that way. Null when not labelled."
+      organization: "Organization name from the PDF cover page; null when the cover page has none or the PDF predates cover pages."
+      organization_type: "Organization type from the PDF cover page (e.g. `Company`, `Organization`); null when not given."
+      comment_date: "Date the Board received the comment (`YYYY-MM-DD`), from the PDF cover page's submitted date or, failing that, the PDF filename."
+      posted_date: "Date the comment was posted on the site (`YYYY-MM-DD`); null for comments never seen among the newest 10 of a listing."
+      document_url: "URL of the comment document."
+      source_filename: "Filename the site gives the document. Newer names end in the date and time received (`MMDDYYYYHHMM`)."
+      document_format: "Lowercased file format (normally `pdf`); null while not yet downloaded."
+      text_content: "Plain text extracted from the PDF, including the Board's cover page; null while pending or when no text could be extracted."
+      text_extraction_status: "Outcome of text extraction (`ok`, `empty`, `encrypted`, `error`, `too_large`, `unsupported`), or null when not yet downloaded."
+      fetched_at: "UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when this comment was last fetched."

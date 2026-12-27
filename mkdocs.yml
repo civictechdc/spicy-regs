@@ -86,3 +86,5 @@ nav:
       - fec_rulemaking_documents: tables/fec_rulemaking_documents.md
       - crb_proceedings: tables/crb_proceedings.md
       - crb_filings: tables/crb_filings.md
+      - frb_proposals: tables/frb_proposals.md
+      - frb_comments: tables/frb_comments.md
