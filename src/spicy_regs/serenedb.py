@@ -1,0 +1,1439 @@
+"""SereneDB (PostgreSQL wire protocol) read-only query, full-text, and vector search adapter.
+
+Designed to stay dependency-light when imported by ``spicy_regs.mcp_server``:
+uses only stdlib + ``httpx`` at import time, and imports ``psycopg`` /
+``psycopg_pool`` lazily when a SereneDB DSN is configured.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import logging
+import math
+import os
+import re
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+EMBEDDING_MODEL_CF = "@cf/baai/bge-small-en-v1.5"
+EMBEDDING_MODEL_HF = "BAAI/bge-small-en-v1.5"
+EMBEDDING_DIMS = 384
+MAX_EMBED_QUERY_CHARS = 512
+DEFAULT_DAILY_NEURON_BUDGET = 9000
+NEURONS_PER_MILLION_TOKENS = 1841
+DEFAULT_EMBED_CACHE_SIZE = 2048
+DEFAULT_RRF_K = 60
+DEFAULT_RRF_CANDIDATES = 50
+DEFAULT_RO_ROLE = "spicy_mcp_ro"
+VECTOR_CHUNKS_VIEW = "vec_chunks"
+VECTOR_CHUNKS_INDEX = "idx_vec_chunks"
+
+_SAFE_IDENT_RE = re.compile(r"\A[a-z][a-z0-9_]{0,62}\Z")
+_SAFE_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_SAFE_CODE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_ALLOWED_LEADING_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "WITH",
+        "FROM",
+        "EXPLAIN",
+        "DESCRIBE",
+        "DESC",
+        "SHOW",
+        "SUMMARIZE",
+        "VALUES",
+        "TABLE",
+    }
+)
+_BLOCKED_EXPLAIN_KEYWORDS = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "COPY",
+        "TRUNCATE",
+        "GRANT",
+        "REVOKE",
+        "SET",
+        "RESET",
+        "ATTACH",
+        "DETACH",
+        "CALL",
+        "PRAGMA",
+        "REINDEX",
+        "VACUUM",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CorpusSearchSpec:
+    """Declarative specification for one view-backed SereneDB full-text index."""
+
+    name: str
+    index_name: str
+    id_col: str
+    text_cols: tuple[str, ...]
+    exact_cols: tuple[str, ...]
+    include_cols: tuple[str, ...]
+    agency_col: str | None = None
+    docket_col: str | None = None
+    date_col: str | None = None
+    title_col: str | None = None
+    url_col: str | None = None
+
+
+SEARCH_CORPORA: dict[str, CorpusSearchSpec] = {
+    "comments": CorpusSearchSpec(
+        name="comments",
+        index_name="idx_comments",
+        id_col="comment_id",
+        text_cols=("organization", "title", "comment", "text_content"),
+        exact_cols=("comment_id", "docket_id", "agency_code", "posted_date"),
+        include_cols=("comment_id", "docket_id", "agency_code", "organization", "title", "posted_date"),
+        agency_col="agency_code",
+        docket_col="docket_id",
+        date_col="posted_date",
+        title_col="title",
+    ),
+    "dockets": CorpusSearchSpec(
+        name="dockets",
+        index_name="idx_dockets",
+        id_col="docket_id",
+        text_cols=("title", "abstract"),
+        exact_cols=("docket_id", "agency_code", "docket_type", "modify_date"),
+        include_cols=("docket_id", "agency_code", "title", "docket_type", "modify_date", "rin"),
+        agency_col="agency_code",
+        docket_col="docket_id",
+        date_col="modify_date",
+        title_col="title",
+    ),
+    "documents": CorpusSearchSpec(
+        name="documents",
+        index_name="idx_documents",
+        id_col="document_id",
+        text_cols=("title", "text_content"),
+        exact_cols=("document_id", "docket_id", "agency_code", "document_type", "posted_date"),
+        include_cols=(
+            "document_id",
+            "docket_id",
+            "agency_code",
+            "title",
+            "document_type",
+            "subtype",
+            "posted_date",
+            "fr_doc_num",
+        ),
+        agency_col="agency_code",
+        docket_col="docket_id",
+        date_col="posted_date",
+        title_col="title",
+    ),
+    "federal_register": CorpusSearchSpec(
+        name="federal_register",
+        index_name="idx_federal_register",
+        id_col="document_number",
+        text_cols=("title", "abstract", "agency_slugs"),
+        exact_cols=("document_number", "document_type", "publication_date"),
+        include_cols=(
+            "document_number",
+            "title",
+            "document_type",
+            "publication_date",
+            "agency_slugs",
+            "html_url",
+        ),
+        date_col="publication_date",
+        title_col="title",
+        url_col="html_url",
+    ),
+    "state_comments": CorpusSearchSpec(
+        name="state_comments",
+        index_name="idx_state_comments",
+        id_col="comment_id",
+        text_cols=("commenter", "organization", "title", "comment"),
+        exact_cols=("jurisdiction", "comment_id", "forum_type", "posted_date"),
+        include_cols=(
+            "jurisdiction",
+            "comment_id",
+            "forum_type",
+            "forum_id",
+            "commenter",
+            "organization",
+            "title",
+            "posted_date",
+            "url",
+        ),
+        agency_col="jurisdiction",
+        date_col="posted_date",
+        title_col="title",
+        url_col="url",
+    ),
+    "fcc_filings": CorpusSearchSpec(
+        name="fcc_filings",
+        index_name="idx_fcc_filings",
+        id_col="id_submission",
+        text_cols=("filers_json", "text_data"),
+        exact_cols=("id_submission", "submission_type", "date_received"),
+        include_cols=(
+            "id_submission",
+            "proceeding_names_json",
+            "submission_type",
+            "date_received",
+            "filers_json",
+            "filing_url",
+        ),
+        date_col="date_received",
+        url_col="filing_url",
+    ),
+    "sec_comments": CorpusSearchSpec(
+        name="sec_comments",
+        index_name="idx_sec_comments",
+        id_col="comment_id",
+        text_cols=("commenter_name", "text_content"),
+        exact_cols=("comment_id", "rulemaking_id", "file_number", "letter_type", "date_received"),
+        include_cols=(
+            "comment_id",
+            "rulemaking_id",
+            "file_number",
+            "date_received",
+            "letter_type",
+            "commenter_name",
+            "submission_count",
+            "document_url",
+        ),
+        docket_col="file_number",
+        date_col="date_received",
+        title_col="commenter_name",
+        url_col="document_url",
+    ),
+    "fdic_comments": CorpusSearchSpec(
+        name="fdic_comments",
+        index_name="idx_fdic_comments",
+        id_col="comment_id",
+        text_cols=("commenter_name", "text_content"),
+        exact_cols=("comment_id", "comment_page_id", "rin", "comment_type"),
+        include_cols=(
+            "comment_id",
+            "comment_page_id",
+            "publication_id",
+            "rin",
+            "comment_type",
+            "commenter_name",
+            "submission_count",
+            "document_url",
+        ),
+        docket_col="comment_page_id",
+        title_col="commenter_name",
+        url_col="document_url",
+    ),
+    "pcaob_comments": CorpusSearchSpec(
+        name="pcaob_comments",
+        index_name="idx_pcaob_comments",
+        id_col="comment_id",
+        text_cols=("author", "organization", "text_content"),
+        exact_cols=("comment_id", "docket_id", "docket_number", "comment_date"),
+        include_cols=(
+            "comment_id",
+            "docket_id",
+            "docket_number",
+            "comment_round",
+            "author",
+            "organization",
+            "comment_date",
+            "document_url",
+        ),
+        docket_col="docket_id",
+        date_col="comment_date",
+        title_col="organization",
+        url_col="document_url",
+    ),
+    "fec_rulemaking_documents": CorpusSearchSpec(
+        name="fec_rulemaking_documents",
+        index_name="idx_fec_rulemaking_documents",
+        id_col="doc_id",
+        text_cols=("filename", "doc_description", "entities_json", "text_content"),
+        exact_cols=("doc_id", "rm_no", "doc_type_label", "doc_date"),
+        include_cols=(
+            "doc_id",
+            "rm_id",
+            "rm_no",
+            "doc_date",
+            "doc_type_label",
+            "is_public_comment",
+            "filename",
+            "document_url",
+        ),
+        docket_col="rm_no",
+        date_col="doc_date",
+        title_col="filename",
+        url_col="document_url",
+    ),
+    "crb_filings": CorpusSearchSpec(
+        name="crb_filings",
+        index_name="idx_crb_filings",
+        id_col="doc_id",
+        text_cols=("title", "party", "text_content"),
+        exact_cols=("doc_id", "docket_number", "filing_type", "filing_date"),
+        include_cols=(
+            "doc_id",
+            "docket_number",
+            "title",
+            "filing_type",
+            "party",
+            "filing_date",
+            "document_url",
+        ),
+        docket_col="docket_number",
+        date_col="filing_date",
+        title_col="title",
+        url_col="document_url",
+    ),
+}
+
+
+def resolve_dsn() -> str | None:
+    raw = os.environ.get("SERENEDB_DSN", "").strip()
+    if not raw:
+        return None
+    if any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise RuntimeError("SERENEDB_DSN contains illegal control characters")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("postgresql", "postgres") or not parsed.hostname:
+        raise RuntimeError("SERENEDB_DSN must be a postgresql:// or postgres:// URI with a host")
+    return raw
+
+
+def is_configured() -> bool:
+    return resolve_dsn() is not None
+
+
+def resolve_sql_backend() -> str:
+    """Resolve active MCP SQL backend: ``'serenedb'`` or ``'duckdb'``.
+
+    Defaults to ``'serenedb'`` whenever ``SERENEDB_DSN`` is set (Option B),
+    falling back to ``'duckdb'`` for zero-infra local stdio mode. Setting
+    ``SPICY_REGS_SQL_BACKEND=duckdb`` provides an instant 1-env-var rollback
+    even when ``SERENEDB_DSN`` is present.
+    """
+    explicit = os.environ.get("SPICY_REGS_SQL_BACKEND", "").strip().lower()
+    if explicit:
+        if explicit not in ("duckdb", "serenedb"):
+            raise RuntimeError(f"SPICY_REGS_SQL_BACKEND must be 'duckdb' or 'serenedb', got: {explicit!r}")
+        if explicit == "serenedb" and not is_configured():
+            raise RuntimeError("SPICY_REGS_SQL_BACKEND=serenedb requires SERENEDB_DSN to be set")
+        return explicit
+    return "serenedb" if is_configured() else "duckdb"
+
+
+# --- Zero-dependency SQL lexer & read-only guard -----------------------------
+
+
+def _tokenize_sql_statements(sql: str) -> list[list[str]]:
+    """Split ``sql`` into statements of uppercase leading word tokens.
+
+    Skips ``--`` line comments, nested ``/* ... */`` block comments, single-quoted
+    strings (including ``''`` escapes), double-quoted identifiers, and PostgreSQL
+    dollar-quoted literals (``$$...$$`` / ``$tag$...$tag$``) so comments or string
+    literals cannot smuggle writes or hide stacked statements.
+    """
+    statements: list[list[str]] = []
+    current: list[str] = []
+    n = len(sql)
+    i = 0
+
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            current.append("<STR>")
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            current.append("<IDENT>")
+            continue
+        if ch == "$":
+            tag_match = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql[i:])
+            if tag_match:
+                tag = tag_match.group(0)
+                end = sql.find(tag, i + len(tag))
+                i = n if end == -1 else end + len(tag)
+                current.append("<STR>")
+                continue
+        if ch == ";":
+            if current:
+                statements.append(current)
+                current = []
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+                i += 1
+            current.append(sql[start:i].upper())
+            continue
+        current.append(ch)
+        i += 1
+
+    if current:
+        statements.append(current)
+    return statements
+
+
+def first_disallowed_statement(sql: str) -> str | None:
+    """Return the first disallowed SQL verb in ``sql``, or ``None`` if read-only.
+
+    Blocks writes, DDL, transactions, ``COPY``, ``ATTACH``, ``PRAGMA``, and
+    session mutation (``SET``/``RESET`` — critical because PostgreSQL roles can
+    otherwise raise their own ``statement_timeout``). Also inspects statements
+    wrapped in ``EXPLAIN`` or parenthesized CTEs and rejects stacked writes.
+    """
+    for tokens in _tokenize_sql_statements(sql):
+        idx = 0
+        while idx < len(tokens) and tokens[idx] == "(":
+            idx += 1
+        if idx >= len(tokens):
+            continue
+        verb = tokens[idx]
+        if verb not in _ALLOWED_LEADING_KEYWORDS:
+            return verb
+        if verb == "EXPLAIN":
+            for inner in tokens[idx + 1 :]:
+                if inner in _BLOCKED_EXPLAIN_KEYWORDS:
+                    return inner
+        if verb == "WITH":
+            # Guard against data-modifying CTEs (WITH x AS (DELETE/INSERT/UPDATE ...))
+            for inner in tokens[idx + 1 :]:
+                if inner in ("INSERT", "UPDATE", "DELETE", "MERGE"):
+                    return inner
+    return None
+
+
+def adapt_placeholders(sql: str) -> str:
+    """Convert DuckDB-style ``?`` parameter placeholders to psycopg ``%s``.
+
+    Ignores ``?`` inside single-quoted strings, double-quoted identifiers,
+    dollar-quoted literals, and SQL comments. Also escapes literal ``%`` as
+    ``%%`` so psycopg does not misread ``ILIKE '%foo%'`` as a format specifier.
+    """
+    out: list[str] = []
+    n = len(sql)
+    i = 0
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            end = n if nl == -1 else nl + 1
+            out.append(sql[i:end].replace("%", "%%"))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            start = i
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(sql[start:i].replace("%", "%%"))
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(sql[start:i].replace("%", "%%"))
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(sql[start:i].replace("%", "%%"))
+            continue
+        if ch == "$":
+            tag_match = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*\$|\$\$", sql[i:])
+            if tag_match:
+                tag = tag_match.group(0)
+                end = sql.find(tag, i + len(tag))
+                stop = n if end == -1 else end + len(tag)
+                out.append(sql[i:stop].replace("%", "%%"))
+                i = stop
+                continue
+        if ch == "?":
+            out.append("%s")
+            i += 1
+            continue
+        if ch == "%":
+            out.append("%%")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# --- Bot-protected query-time embedding client -------------------------------
+
+
+class EmbeddingBudgetExceeded(RuntimeError):
+    """Raised when the daily neuron budget circuit breaker trips."""
+
+
+class EmbeddingUnavailableError(RuntimeError):
+    """Raised when no query-time embedding backend is configured or reachable."""
+
+
+def estimate_query_neurons(text: str) -> int:
+    """Conservative neuron estimate for ``@cf/baai/bge-small-en-v1.5``.
+
+    Counts ~4 chars per token (minimum 16 tokens) and bills at least 1 neuron
+    per uncached live call so tiny repeated probes still count against the cap.
+    """
+    est_tokens = max(16, math.ceil(len(text) / 4))
+    return max(1, math.ceil(est_tokens * NEURONS_PER_MILLION_TOKENS / 1_000_000))
+
+
+class DailyNeuronBudget:
+    """Thread-safe UTC daily neuron counter acting as an AI spend circuit breaker."""
+
+    def __init__(
+        self,
+        daily_limit: int = DEFAULT_DAILY_NEURON_BUDGET,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        if daily_limit < 0:
+            raise ValueError(f"daily_limit must be >= 0, got {daily_limit}")
+        self.daily_limit = daily_limit
+        self._now = now_fn or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.Lock()
+        self._day = self._now().date()
+        self._used = 0
+
+    def _roll_day(self) -> None:
+        today = self._now().date()
+        if today != self._day:
+            self._day = today
+            self._used = 0
+
+    def consume(self, neurons: int) -> int:
+        if neurons < 0:
+            raise ValueError("neurons must be non-negative")
+        with self._lock:
+            self._roll_day()
+            if self._used + neurons > self.daily_limit:
+                raise EmbeddingBudgetExceeded(
+                    f"Daily embedding neuron budget ({self.daily_limit}) exhausted for {self._day.isoformat()}"
+                )
+            self._used += neurons
+            return self._used
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._roll_day()
+            return {
+                "utc_day": self._day.isoformat(),
+                "used": self._used,
+                "limit": self.daily_limit,
+                "remaining": max(0, self.daily_limit - self._used),
+            }
+
+
+def _normalize_query(text: str) -> str:
+    cleaned = " ".join(text.strip().split())
+    if len(cleaned) > MAX_EMBED_QUERY_CHARS:
+        cleaned = cleaned[:MAX_EMBED_QUERY_CHARS].rstrip()
+    return cleaned
+
+
+def _l2_normalize(vec: Sequence[float]) -> list[float]:
+    floats = [float(x) for x in vec]
+    norm = math.sqrt(sum(x * x for x in floats))
+    if norm <= 0.0:
+        return floats
+    return [x / norm for x in floats]
+
+
+def _validate_embed_endpoint(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and (
+        host == "api.cloudflare.com" or host == "mcp.spicy-regs.dev" or host.endswith(".workers.dev")
+    ):
+        return url
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost"):
+        return url
+    raise EmbeddingUnavailableError(
+        f"Refusing untrusted embedding endpoint host {host!r}; "
+        "only api.cloudflare.com, mcp.spicy-regs.dev, *.workers.dev (https) or localhost allowed"
+    )
+
+
+def _call_workers_ai_embed(query: str) -> list[float]:
+    """Encode one query via Worker-internal proxy or Cloudflare Workers AI REST API."""
+    proxy_url = os.environ.get("SPICY_REGS_EMBED_URL", "").strip()
+    if proxy_url:
+        target = _validate_embed_endpoint(proxy_url)
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        shared_secret = os.environ.get("SPICY_REGS_EMBED_SECRET", "").strip()
+        if shared_secret:
+            headers["X-Embed-Token"] = shared_secret
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(target, json={"text": [query]}, headers=headers)
+            resp.raise_for_status()
+            payload = resp.json()
+    else:
+        account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        token = os.environ.get("CLOUDFLARE_AI_TOKEN", "").strip() or os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+        if not (account_id and token):
+            raise EmbeddingUnavailableError(
+                "Workers AI embedding not configured (set SPICY_REGS_EMBED_URL or CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_TOKEN)"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", account_id):
+            raise EmbeddingUnavailableError("CLOUDFLARE_ACCOUNT_ID contains invalid characters")
+        url = _validate_embed_endpoint(
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{EMBEDDING_MODEL_CF}"
+        )
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(
+                url,
+                json={"text": [query]},
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+
+    data = payload.get("result", payload).get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list) or not data or not isinstance(data[0], list):
+        raise EmbeddingUnavailableError("Unexpected response shape from Workers AI embedding endpoint")
+    vec = _l2_normalize(data[0])
+    if len(vec) != EMBEDDING_DIMS:
+        raise EmbeddingUnavailableError(f"Expected {EMBEDDING_DIMS}d embedding, got {len(vec)}d")
+    return vec
+
+
+class QueryEmbedder:
+    """4-layer bot-protected query-time embedder (length cap + LRU cache + neuron cap + provider)."""
+
+    def __init__(
+        self,
+        encode_fn: Callable[[str], list[float]] | None = None,
+        *,
+        daily_neuron_budget: int | None = None,
+        cache_size: int = DEFAULT_EMBED_CACHE_SIZE,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        if daily_neuron_budget is None:
+            raw_budget = os.environ.get("SPICY_REGS_DAILY_NEURON_BUDGET", "").strip()
+            daily_neuron_budget = int(raw_budget) if raw_budget else DEFAULT_DAILY_NEURON_BUDGET
+        self._encode_fn = encode_fn or _call_workers_ai_embed
+        self.budget = DailyNeuronBudget(daily_limit=daily_neuron_budget, now_fn=now_fn)
+        self._cache_size = max(1, cache_size)
+        self._cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def embed(self, raw_query: str) -> tuple[list[float], bool]:
+        """Return ``(normalized_384d_vector, cache_hit)``."""
+        query = _normalize_query(raw_query)
+        if not query:
+            raise ValueError("Search query must not be empty")
+        key = hashlib.sha256(query.lower().encode("utf-8")).hexdigest()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached, True
+
+        neurons = estimate_query_neurons(query)
+        self.budget.consume(neurons)
+        vec = _l2_normalize(self._encode_fn(query))
+        if len(vec) != EMBEDDING_DIMS:
+            raise EmbeddingUnavailableError(f"Expected {EMBEDDING_DIMS}d embedding, got {len(vec)}d")
+        with self._lock:
+            self._cache[key] = vec
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._cache_size:
+                self._cache.popitem(last=False)
+        return vec, False
+
+
+def format_vector_literal(vec: Sequence[float]) -> str:
+    """Format a float vector as a SereneDB/PostgreSQL array literal ``'[0.1,...]'``."""
+    if len(vec) != EMBEDDING_DIMS:
+        raise ValueError(f"Expected {EMBEDDING_DIMS}d vector, got {len(vec)}d")
+    parts = []
+    for val in vec:
+        f = float(val)
+        if not math.isfinite(f):
+            raise ValueError("Vector contains non-finite value")
+        parts.append(f"{f:.7g}")
+    return "[" + ",".join(parts) + "]"
+
+
+# --- SereneDB client & cursor adapter ----------------------------------------
+
+
+class _QueryResult:
+    """Thin DB-API-like wrapper matching DuckDB's ``cursor.execute(...).fetchall()`` idiom."""
+
+    def __init__(self, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+        self.description = [(col,) for col in columns] if columns else None
+        self._rows = rows
+        self._pos = 0
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        if self._pos >= len(self._rows):
+            return None
+        row = self._rows[self._pos]
+        self._pos += 1
+        return row
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        rest = self._rows[self._pos :]
+        self._pos = len(self._rows)
+        return rest
+
+    def fetchmany(self, size: int = 1) -> list[tuple[Any, ...]]:
+        end = min(len(self._rows), self._pos + max(0, size))
+        chunk = self._rows[self._pos : end]
+        self._pos = end
+        return chunk
+
+
+class SereneDBClient:
+    """Read-only SereneDB client backed by psycopg (with optional connection pool)."""
+
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        statement_timeout_ms: int | None = None,
+        pool_max_size: int = 8,
+        connect_fn: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.dsn = dsn
+        self.statement_timeout_ms = statement_timeout_ms
+        self._pool_max_size = pool_max_size
+        self._connect_fn = connect_fn
+        self._pool: Any = None
+        self._lock = threading.Lock()
+
+    def _get_pool(self) -> Any:
+        if self._connect_fn is not None:
+            return None
+        with self._lock:
+            if self._pool is None:
+                try:
+                    pool_mod = importlib.import_module("psycopg_pool")
+                    self._pool = pool_mod.ConnectionPool(
+                        conninfo=self.dsn,
+                        min_size=1,
+                        max_size=self._pool_max_size,
+                        open=True,
+                        kwargs={"autocommit": True},
+                    )
+                except ImportError:
+                    self._pool = False
+            return self._pool if self._pool is not False else None
+
+    def _open_direct(self) -> Any:
+        if self._connect_fn is not None:
+            return self._connect_fn(self.dsn)
+        try:
+            psycopg_mod = importlib.import_module("psycopg")
+        except ImportError as exc:
+            raise RuntimeError(
+                "psycopg is required for SERENEDB_DSN; install with `pip install 'spicy-regs[serenedb]'`"
+            ) from exc
+        return psycopg_mod.connect(self.dsn, autocommit=True)
+
+    def execute_query(
+        self,
+        sql: str,
+        params: Sequence[Any] | None = None,
+        *,
+        max_rows: int | None = None,
+        adapt_qmark: bool = False,
+    ) -> _QueryResult:
+        query_sql = adapt_placeholders(sql) if adapt_qmark else sql
+        pool = self._get_pool()
+        if pool is not None:
+            with pool.connection() as conn:
+                return self._run_on_conn(conn, query_sql, params, max_rows=max_rows)
+        conn = self._open_direct()
+        try:
+            return self._run_on_conn(conn, query_sql, params, max_rows=max_rows)
+        finally:
+            conn.close()
+
+    def _run_on_conn(
+        self,
+        conn: Any,
+        sql: str,
+        params: Sequence[Any] | None,
+        *,
+        max_rows: int | None,
+    ) -> _QueryResult:
+        with conn.cursor() as cur:
+            if params:
+                cur.execute(sql, tuple(params))
+            else:
+                cur.execute(sql)
+            desc = cur.description
+            columns = [d[0] for d in desc] if desc else []
+            if not columns:
+                return _QueryResult([], [])
+            rows = cur.fetchmany(max_rows) if max_rows is not None else cur.fetchall()
+            return _QueryResult(columns, list(rows))
+
+    def execute(self, sql: str, params: Sequence[Any] | None = None) -> _QueryResult:
+        """DuckDB-compatible ``cursor.execute(sql, params)`` shim for shared MCP helpers."""
+        return self.execute_query(sql, params, adapt_qmark=True)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._pool and self._pool is not False:
+                self._pool.close()
+            self._pool = None
+
+
+_client_lock = threading.Lock()
+_cached_client: SereneDBClient | None = None
+_cached_embedder: QueryEmbedder | None = None
+
+
+def get_client() -> SereneDBClient:
+    global _cached_client
+    dsn = resolve_dsn()
+    if dsn is None:
+        raise RuntimeError("SERENEDB_DSN is not configured")
+    with _client_lock:
+        if _cached_client is None or _cached_client.dsn != dsn:
+            if _cached_client is not None:
+                _cached_client.close()
+            _cached_client = SereneDBClient(dsn)
+        return _cached_client
+
+
+def get_embedder() -> QueryEmbedder:
+    global _cached_embedder
+    with _client_lock:
+        if _cached_embedder is None:
+            _cached_embedder = QueryEmbedder()
+        return _cached_embedder
+
+
+def reset_client_cache() -> None:
+    global _cached_client, _cached_embedder
+    with _client_lock:
+        if _cached_client is not None:
+            _cached_client.close()
+        _cached_client = None
+        _cached_embedder = None
+
+
+# --- High-level search query builders & runners ------------------------------
+
+
+def _validate_date(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _SAFE_DATE_RE.fullmatch(cleaned):
+        raise ValueError(f"{name} must be YYYY-MM-DD, got {value!r}")
+    return cleaned
+
+
+def _validate_code(value: str | None, name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _SAFE_CODE_RE.fullmatch(cleaned):
+        raise ValueError(f"{name} contains invalid characters: {value!r}")
+    return cleaned
+
+
+def build_fts_query(
+    spec: CorpusSearchSpec,
+    query: str,
+    *,
+    phrase: bool = False,
+    agency_code: str | None = None,
+    docket_id: str | None = None,
+    since_date: str | None = None,
+    until_date: str | None = None,
+    limit: int = 20,
+) -> tuple[str, list[Any]]:
+    """Build a parameterized covering BM25 / ``ts_phrase`` query against ``idx_<corpus>``."""
+    cleaned_query = _normalize_query(query)
+    if not cleaned_query:
+        raise ValueError("Search query must not be empty")
+    if limit <= 0 or limit > 100:
+        raise ValueError("limit must be between 1 and 100")
+
+    agency = _validate_code(agency_code, "agency_code")
+    docket = _validate_code(docket_id, "docket_id")
+    since = _validate_date(since_date, "since_date")
+    until = _validate_date(until_date, "until_date")
+
+    idx = spec.index_name
+    params: list[Any] = []
+    fts_terms: list[str] = []
+    for col in spec.text_cols:
+        if phrase:
+            fts_terms.append(f'"{col}" @@ ts_phrase(%s)')
+        else:
+            fts_terms.append(f'"{col}" @@ %s')
+        params.append(cleaned_query)
+
+    where_clauses = ["(" + " OR ".join(fts_terms) + ")"]
+    if agency and spec.agency_col:
+        where_clauses.append(f'"{spec.agency_col}" = %s')
+        params.append(agency.upper() if spec.agency_col in ("agency_code", "jurisdiction") else agency)
+    if docket and spec.docket_col:
+        where_clauses.append(f'"{spec.docket_col}" = %s')
+        params.append(docket)
+    if since and spec.date_col:
+        where_clauses.append(f'"{spec.date_col}" >= %s')
+        params.append(since)
+    if until and spec.date_col:
+        where_clauses.append(f'"{spec.date_col}" <= %s')
+        params.append(until + "T23:59:59Z" if spec.name in ("comments", "documents", "dockets") else until)
+
+    select_cols = ", ".join(f'"{c}"' for c in spec.include_cols)
+    params.append(limit)
+    sql = (
+        f"SELECT {select_cols}, bm25({idx}.tableoid) AS bm25_score "
+        f"FROM {idx} "
+        f"WHERE {' AND '.join(where_clauses)} "
+        f"ORDER BY bm25_score DESC "
+        f"LIMIT %s"
+    )
+    return sql, params
+
+
+def build_semantic_query(
+    query: str,
+    query_vector: Sequence[float] | None,
+    *,
+    corpus: str = "all",
+    mode: str = "hybrid",
+    agency_code: str | None = None,
+    docket_id: str | None = None,
+    since_date: str | None = None,
+    until_date: str | None = None,
+    limit: int = 20,
+    rrf_candidates: int = DEFAULT_RRF_CANDIDATES,
+) -> tuple[str, list[Any]]:
+    """Build a parameterized hybrid RRF or pure ANN query on ``idx_vec_chunks``.
+
+    Preserves the Phase 0 2-step CTE pattern (``LIMIT`` inside ``lex_raw`` and
+    ``vec_raw`` BEFORE ``ROW_NUMBER()``) so SereneDB keeps Top-K pushdown (~1.3 ms
+    p50 instead of ~102 ms), and deduplicates multi-chunk hits to the highest-
+    scoring passage per ``(corpus, parent_id)``.
+    """
+    cleaned_query = _normalize_query(query)
+    if not cleaned_query:
+        raise ValueError("Search query must not be empty")
+    if mode not in ("hybrid", "vector", "fts"):
+        raise ValueError("mode must be 'hybrid', 'vector', or 'fts'")
+    if mode in ("hybrid", "vector") and query_vector is None:
+        raise ValueError(f"mode={mode!r} requires a query_vector")
+    if corpus != "all" and corpus not in SEARCH_CORPORA:
+        raise ValueError(f"Unknown corpus {corpus!r}; valid: 'all' or {sorted(SEARCH_CORPORA)}")
+    if limit <= 0 or limit > 100:
+        raise ValueError("limit must be between 1 and 100")
+
+    agency = _validate_code(agency_code, "agency_code")
+    docket = _validate_code(docket_id, "docket_id")
+    since = _validate_date(since_date, "since_date")
+    until = _validate_date(until_date, "until_date")
+
+    filter_clauses: list[str] = []
+    filter_params: list[Any] = []
+    if corpus != "all":
+        filter_clauses.append("corpus = %s")
+        filter_params.append(corpus)
+    if agency:
+        filter_clauses.append("agency_code = %s")
+        filter_params.append(agency.upper())
+    if docket:
+        filter_clauses.append("docket_id = %s")
+        filter_params.append(docket)
+    if since:
+        filter_clauses.append("posted_date >= %s")
+        filter_params.append(since)
+    if until:
+        filter_clauses.append("posted_date <= %s")
+        filter_params.append(until + "T23:59:59Z")
+
+    filter_sql = (" AND " + " AND ".join(filter_clauses)) if filter_clauses else ""
+    idx = VECTOR_CHUNKS_INDEX
+    cols = "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, posted_date, title, snippet, submission_count"
+    cand_limit = max(rrf_candidates, limit * 3)
+
+    if mode == "vector":
+        if query_vector is None:
+            raise ValueError("mode='vector' requires a query_vector")
+        vec_lit = format_vector_literal(query_vector)
+        where = f"WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
+        sql = (
+            f"WITH vec_raw AS ("
+            f"  SELECT {cols}, (embedding <=> %s::REAL[{EMBEDDING_DIMS}]) AS cosine_distance "
+            f"  FROM {idx} {where} "
+            f"  ORDER BY cosine_distance ASC LIMIT %s"
+            f") "
+            f"SELECT {cols}, cosine_distance "
+            f"FROM vec_raw "
+            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY corpus, parent_id ORDER BY cosine_distance ASC) = 1 "
+            f"ORDER BY cosine_distance ASC LIMIT %s"
+        )
+        return sql, [vec_lit, *filter_params, cand_limit, limit]
+
+    if mode == "fts":
+        sql = (
+            f"WITH lex_raw AS ("
+            f"  SELECT {cols}, bm25({idx}.tableoid) AS bm25_score "
+            f"  FROM {idx} "
+            f"  WHERE (title @@ %s OR chunk_text @@ %s){filter_sql} "
+            f"  ORDER BY bm25_score DESC LIMIT %s"
+            f") "
+            f"SELECT {cols}, bm25_score "
+            f"FROM lex_raw "
+            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY corpus, parent_id ORDER BY bm25_score DESC) = 1 "
+            f"ORDER BY bm25_score DESC LIMIT %s"
+        )
+        return sql, [cleaned_query, cleaned_query, *filter_params, cand_limit, limit]
+
+    # Hybrid BM25 + Vector Reciprocal Rank Fusion (2-step CTE preserving Top-K pushdown)
+    if query_vector is None:
+        raise ValueError("mode='hybrid' requires a query_vector")
+    vec_lit = format_vector_literal(query_vector)
+    vec_where = f"WHERE {' AND '.join(filter_clauses)}" if filter_clauses else ""
+    sql = (
+        f"WITH lex_raw AS ("
+        f"  SELECT {cols}, bm25({idx}.tableoid) AS bm25_score "
+        f"  FROM {idx} "
+        f"  WHERE (title @@ %s OR chunk_text @@ %s){filter_sql} "
+        f"  ORDER BY bm25_score DESC LIMIT %s"
+        f"), "
+        f"lex AS ("
+        f"  SELECT *, ROW_NUMBER() OVER (ORDER BY bm25_score DESC) AS lex_rank FROM lex_raw"
+        f"), "
+        f"vec_raw AS ("
+        f"  SELECT {cols}, (embedding <=> %s::REAL[{EMBEDDING_DIMS}]) AS cosine_distance "
+        f"  FROM {idx} {vec_where} "
+        f"  ORDER BY cosine_distance ASC LIMIT %s"
+        f"), "
+        f"vec AS ("
+        f"  SELECT *, ROW_NUMBER() OVER (ORDER BY cosine_distance ASC) AS vec_rank FROM vec_raw"
+        f"), "
+        f"fused AS ("
+        f"  SELECT "
+        f"    COALESCE(l.chunk_id, v.chunk_id) AS chunk_id, "
+        f"    COALESCE(l.corpus, v.corpus) AS corpus, "
+        f"    COALESCE(l.parent_id, v.parent_id) AS parent_id, "
+        f"    COALESCE(l.chunk_index, v.chunk_index) AS chunk_index, "
+        f"    COALESCE(l.agency_code, v.agency_code) AS agency_code, "
+        f"    COALESCE(l.docket_id, v.docket_id) AS docket_id, "
+        f"    COALESCE(l.posted_date, v.posted_date) AS posted_date, "
+        f"    COALESCE(l.title, v.title) AS title, "
+        f"    COALESCE(l.snippet, v.snippet) AS snippet, "
+        f"    COALESCE(l.submission_count, v.submission_count) AS submission_count, "
+        f"    COALESCE(1.0 / ({DEFAULT_RRF_K} + l.lex_rank), 0.0) "
+        f"      + COALESCE(1.0 / ({DEFAULT_RRF_K} + v.vec_rank), 0.0) AS rrf_score, "
+        f"    l.bm25_score AS bm25_score, "
+        f"    v.cosine_distance AS cosine_distance "
+        f"  FROM lex l FULL OUTER JOIN vec v ON l.chunk_id = v.chunk_id"
+        f") "
+        f"SELECT * FROM fused "
+        f"QUALIFY ROW_NUMBER() OVER (PARTITION BY corpus, parent_id ORDER BY rrf_score DESC) = 1 "
+        f"ORDER BY rrf_score DESC LIMIT %s"
+    )
+    params: list[Any] = [
+        cleaned_query,
+        cleaned_query,
+        *filter_params,
+        cand_limit,
+        vec_lit,
+        *filter_params,
+        cand_limit,
+        limit,
+    ]
+    return sql, params
+
+
+def search_corpus(
+    client: SereneDBClient,
+    query: str,
+    *,
+    corpus: str = "all",
+    phrase: bool = False,
+    agency_code: str | None = None,
+    docket_id: str | None = None,
+    since_date: str | None = None,
+    until_date: str | None = None,
+    limit: int = 20,
+    jsonify: Callable[[Any], Any] = lambda v: v,
+) -> dict[str, Any]:
+    """Run covering BM25 or ``ts_phrase`` search over one corpus or across all indexed corpora."""
+    if corpus != "all" and corpus not in SEARCH_CORPORA:
+        return {"error": f"Unknown corpus '{corpus}'", "available_corpora": sorted(SEARCH_CORPORA)}
+    targets = list(SEARCH_CORPORA.values()) if corpus == "all" else [SEARCH_CORPORA[corpus]]
+    per_target_limit = limit if len(targets) == 1 else min(limit, max(5, math.ceil(limit / 2)))
+
+    hits: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for spec in targets:
+        sql, params = build_fts_query(
+            spec,
+            query,
+            phrase=phrase,
+            agency_code=agency_code,
+            docket_id=docket_id,
+            since_date=since_date,
+            until_date=until_date,
+            limit=per_target_limit,
+        )
+        try:
+            res = client.execute_query(sql, params, max_rows=per_target_limit)
+        except Exception as exc:
+            if len(targets) == 1:
+                raise
+            logger.warning("Skipping corpus %s during fan-out search: %s", spec.name, type(exc).__name__)
+            skipped.append(spec.name)
+            continue
+        cols = [d[0] for d in res.description] if res.description else []
+        for row in res.fetchall():
+            item = {col: jsonify(val) for col, val in zip(cols, row)}
+            item["corpus"] = spec.name
+            hits.append(item)
+
+    hits.sort(key=lambda r: float(r.get("bm25_score") or 0.0), reverse=True)
+    hits = hits[:limit]
+    result: dict[str, Any] = {
+        "engine": "serenedb",
+        "corpus": corpus,
+        "phrase": phrase,
+        "query": _normalize_query(query),
+        "result_count": len(hits),
+        "results": hits,
+    }
+    if skipped:
+        result["skipped_corpora"] = skipped
+    return result
+
+
+def semantic_search(
+    client: SereneDBClient,
+    embedder: QueryEmbedder,
+    query: str,
+    *,
+    corpus: str = "all",
+    mode: str = "hybrid",
+    agency_code: str | None = None,
+    docket_id: str | None = None,
+    since_date: str | None = None,
+    until_date: str | None = None,
+    limit: int = 20,
+    jsonify: Callable[[Any], Any] = lambda v: v,
+) -> dict[str, Any]:
+    """Run hybrid BM25 + vector RRF search with automatic BM25 fallback on budget/encoder errors."""
+    if corpus != "all" and corpus not in SEARCH_CORPORA:
+        return {"error": f"Unknown corpus '{corpus}'", "available_corpora": sorted(SEARCH_CORPORA)}
+    if mode not in ("hybrid", "vector", "fts"):
+        return {"error": "mode must be 'hybrid', 'vector', or 'fts'"}
+
+    query_vec: list[float] | None = None
+    cache_hit = False
+    fallback_reason: str | None = None
+    effective_mode = mode
+
+    if mode in ("hybrid", "vector"):
+        try:
+            query_vec, cache_hit = embedder.embed(query)
+        except EmbeddingBudgetExceeded:
+            fallback_reason = "bm25_daily_budget_reached"
+            effective_mode = "fts"
+        except (EmbeddingUnavailableError, httpx.HTTPError) as exc:
+            logger.warning("Query encoder unavailable (%s); degrading semantic_search to BM25", type(exc).__name__)
+            fallback_reason = "bm25_encoder_unavailable"
+            effective_mode = "fts"
+
+    if fallback_reason is not None:
+        # Degrade directly to full-text search on the main covering FTS index (works even without vec_chunks).
+        fallback_result = search_corpus(
+            client,
+            query,
+            corpus=corpus,
+            phrase=False,
+            agency_code=agency_code,
+            docket_id=docket_id,
+            since_date=since_date,
+            until_date=until_date,
+            limit=limit,
+            jsonify=jsonify,
+        )
+        fallback_result["requested_mode"] = mode
+        fallback_result["effective_mode"] = "fts"
+        fallback_result["semantic_fallback"] = fallback_reason
+        return fallback_result
+
+    sql, params = build_semantic_query(
+        query,
+        query_vec,
+        corpus=corpus,
+        mode=effective_mode,
+        agency_code=agency_code,
+        docket_id=docket_id,
+        since_date=since_date,
+        until_date=until_date,
+        limit=limit,
+    )
+    res = client.execute_query(sql, params, max_rows=limit)
+    cols = [d[0] for d in res.description] if res.description else []
+    rows = [{col: jsonify(val) for col, val in zip(cols, row)} for row in res.fetchall()]
+    return {
+        "engine": "serenedb",
+        "corpus": corpus,
+        "mode": effective_mode,
+        "query": _normalize_query(query),
+        "embed_cache_hit": cache_hit,
+        "result_count": len(rows),
+        "results": rows,
+    }
+
+
+# --- Declarative bootstrap SQL renderer (for R2 tablespace builder) ----------
+
+
+def _sql_quote(value: str) -> str:
+    if any(ch in value for ch in ("\x00", "\n", "\r")):
+        raise ValueError("SQL literal contains illegal control characters")
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _validate_identifier(name: str, label: str) -> str:
+    if not _SAFE_IDENT_RE.fullmatch(name):
+        raise ValueError(f"Unsafe {label}: {name!r}")
+    return name
+
+
+def render_bootstrap_sql(
+    *,
+    tables: Sequence[str],
+    r2_bucket: str,
+    r2_endpoint_host: str,
+    r2_access_key_id: str,
+    r2_secret_access_key: str,
+    tablespace_bucket: str | None = None,
+    tablespace_prefix: str | None = None,
+    basin_uri: str | None = None,
+    basin_warehouse: str | None = None,
+    basin_token: str | None = None,
+    basin_namespace: str = "default",
+    embeddings_glob: str | None = None,
+    ro_role: str = DEFAULT_RO_ROLE,
+    ro_password: str = "",
+    ro_statement_timeout: str = "60s",
+    corpora: Sequence[str] | None = None,
+    include_vector_index: bool = False,
+) -> list[str]:
+    """Generate ordered, Phase-0-verified DDL statements to initialize a SereneDB index build.
+
+    Uses every verified SereneDB 26.12.1 quirk from Phase 0:
+    - ``CREATE PERSISTENT SECRET`` with ``URL_STYLE 'path', USE_SSL true, REGION 'auto'``
+    - Basin ``iceberg_fdw`` with ``authorization_type 'oauth2'`` queried via 3-part name
+    - ``stem_words('en')`` + ``WITH (frequency, position)`` (omitting ``offset`` cuts disk ~50%)
+    - Covering ``INCLUDE (...)`` on every index
+    - Optional ``CREATE TABLESPACE r2_idx LOCATION 's3://...'`` (in dedicated private
+      ``tablespace_bucket`` when provided) so 100% of segments live in R2
+    - Hardened ``spicy_mcp_ro`` with ``REVOKE TEMP ON DATABASE postgres FROM PUBLIC`` and
+      ``GRANT SELECT`` on curated views (indexes inherit permissions automatically)
+    """
+    _validate_identifier(ro_role, "ro_role")
+    _validate_identifier(basin_namespace, "basin_namespace")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", r2_bucket):
+        raise ValueError(f"Unsafe r2_bucket: {r2_bucket!r}")
+    idx_bucket = tablespace_bucket or r2_bucket
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", idx_bucket):
+        raise ValueError(f"Unsafe tablespace_bucket: {idx_bucket!r}")
+
+    stmts: list[str] = [
+        (
+            "CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret ("
+            f"TYPE s3, KEY_ID {_sql_quote(r2_access_key_id)}, "
+            f"SECRET {_sql_quote(r2_secret_access_key)}, "
+            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
+            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
+        ),
+        (
+            "CREATE TEXT SEARCH DICTIONARY english_pos AS "
+            "split_text(case := 'lower') | normalize_tokens('en_US.UTF-8', accent := false) | stem_words('en') "
+            "WITH (frequency, position)"
+        ),
+    ]
+
+    ts_clause = ""
+    if tablespace_prefix:
+        clean_prefix = tablespace_prefix.strip("/")
+        if not clean_prefix or ".." in clean_prefix:
+            raise ValueError(f"Unsafe tablespace_prefix: {tablespace_prefix!r}")
+        stmts.append(f"CREATE TABLESPACE r2_idx LOCATION {_sql_quote(f's3://{idx_bucket}/{clean_prefix}')}")
+        ts_clause = " TABLESPACE r2_idx"
+
+    use_basin = bool(basin_uri and basin_warehouse and basin_token)
+    if use_basin:
+        stmts.append(
+            "CREATE SERVER r2_basin FOREIGN DATA WRAPPER iceberg_fdw OPTIONS ("
+            f"warehouse {_sql_quote(basin_warehouse or '')}, "
+            f"uri {_sql_quote(basin_uri or '')}, "
+            "authorization_type 'oauth2', "
+            f"token {_sql_quote(basin_token or '')})"
+        )
+
+    for table in tables:
+        _validate_identifier(table, "table")
+        if table == "comments" and use_basin:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f'SELECT * FROM r2_basin."{basin_namespace}"."comments" '
+                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY comment_id ORDER BY modify_date DESC NULLS LAST) = 1"
+            )
+        elif table == "dockets" and use_basin:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS SELECT * FROM r2_basin."{basin_namespace}"."dockets"'
+            )
+        elif table == "comments":
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/comments/agency/agency_code=*/part-0.parquet')}, hive_partitioning=false)"
+            )
+        else:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/{table}.parquet')})"
+            )
+
+    selected_corpora = list(corpora) if corpora is not None else list(SEARCH_CORPORA)
+    for name in selected_corpora:
+        if name not in SEARCH_CORPORA:
+            raise ValueError(f"Unknown search corpus: {name!r}")
+        spec = SEARCH_CORPORA[name]
+        idx_cols = [*spec.exact_cols, *(f'"{c}" english_pos' for c in spec.text_cols)]
+        # Quote bare exact column names uniformly while keeping dictionary annotations valid
+        formatted_idx_cols = [f'"{c}"' if " " not in c else c for c in idx_cols]
+        include_cols = ", ".join(f'"{c}"' for c in spec.include_cols)
+        stmts.append(
+            f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
+            f"USING inverted ({', '.join(formatted_idx_cols)}) "
+            f"INCLUDE ({include_cols}){ts_clause}"
+        )
+
+    if include_vector_index and embeddings_glob:
+        stmts.append(
+            f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
+            "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
+            "posted_date, title, chunk_text, snippet, submission_count, "
+            f"CAST(embedding AS FLOAT[{EMBEDDING_DIMS}]) AS embedding "
+            f"FROM read_parquet({_sql_quote(embeddings_glob)}, union_by_name=true)"
+        )
+        stmts.append(
+            f'CREATE INDEX {VECTOR_CHUNKS_INDEX} ON public."{VECTOR_CHUNKS_VIEW}" '
+            "USING inverted ("
+            "chunk_id, corpus, parent_id, agency_code, docket_id, posted_date, "
+            "title english_pos, chunk_text english_pos, "
+            "embedding ivf (metric = 'cosine', quant = 'sq8')"
+            ") INCLUDE ("
+            "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
+            "posted_date, title, snippet, submission_count"
+            f"){ts_clause}"
+        )
+
+    role_clause = f"LOGIN PASSWORD {_sql_quote(ro_password)}" if ro_password else "LOGIN"
+    stmts.extend(
+        [
+            f"CREATE ROLE {ro_role} {role_clause}",
+            f"ALTER ROLE {ro_role} SET default_transaction_read_only = on",
+            f"ALTER ROLE {ro_role} SET statement_timeout = {_sql_quote(ro_statement_timeout)}",
+            "REVOKE TEMP ON DATABASE postgres FROM PUBLIC",
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC",
+            f"GRANT USAGE ON SCHEMA public TO {ro_role}",
+            *[f'GRANT SELECT ON public."{t}" TO {ro_role}' for t in tables],
+        ]
+    )
+    if include_vector_index and embeddings_glob:
+        stmts.append(f'GRANT SELECT ON public."{VECTOR_CHUNKS_VIEW}" TO {ro_role}')
+    return stmts

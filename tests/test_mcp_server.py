@@ -999,3 +999,118 @@ def test_legacy_rule_numbers_are_preserved_in_direct_and_docket_lookups(number):
     for ref in (number, "USBC-2026-0628-0001"):
         mcp_server._get_rule_text(con, ref, "", 0, 8000, _fixture_fetch(calls), publication_date="2026-09-10")
     assert calls == [(number, "2026-09-10")] * 2
+
+
+# --- SereneDB Option B & /v2/mcp route --------------------------------------
+
+
+class _StubSereneClient:
+    def __init__(self, columns: list[str], rows: list[tuple]) -> None:
+        self._columns = columns
+        self._rows = rows
+        self.queries: list[tuple[str, list | tuple | None]] = []
+
+    def execute_query(self, sql: str, params=None, *, max_rows=None, adapt_qmark: bool = False):
+        self.queries.append((sql, params))
+        from spicy_regs.serenedb import _QueryResult
+
+        rows = self._rows[:max_rows] if max_rows is not None else self._rows
+        return _QueryResult(self._columns, rows)
+
+    def execute(self, sql: str, params=None):
+        return self.execute_query(sql, params, adapt_qmark=True)
+
+
+def test_build_server_registers_serenedb_search_tools_when_dsn_set(monkeypatch):
+    monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
+    server = mcp_server.build_server()
+    assert _tool_names(server) == {
+        "list_sources",
+        "describe_table",
+        "query_sql",
+        "prepare_comment",
+        "get_rule_text",
+        "get_data_freshness",
+        "search_comments",
+        "search_corpus",
+        "semantic_search",
+    }
+
+
+def test_app_supports_versioned_v2_mcp_route():
+    from starlette.testclient import TestClient
+
+    with TestClient(mcp_server.build_app(mcp_path="/v2/mcp")) as client:
+        handshake = client.post(
+            "/v2/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-v2", "version": "2"},
+                },
+            },
+        )
+        assert handshake.status_code == 200
+        assert b'"spicy-regs"' in handshake.content
+        assert client.post("/mcp", json={}).status_code == 404
+
+
+def test_option_b_query_sql_routes_to_serenedb_and_blocks_set(monkeypatch):
+    monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
+    monkeypatch.delenv("SPICY_REGS_SQL_BACKEND", raising=False)
+    stub = _StubSereneClient(["n"], [(42,)])
+    monkeypatch.setattr(mcp_server.serenedb, "get_client", lambda: stub)
+
+    server = mcp_server.build_server()
+    blocked = asyncio.run(server.call_tool("query_sql", {"sql": "SET statement_timeout = '0'"}))
+    assert "read-only" in str(blocked)
+    assert stub.queries == []
+
+    ok = asyncio.run(server.call_tool("query_sql", {"sql": "SELECT count(*) AS n FROM dockets", "max_rows": 5}))
+    assert '"source": "serenedb"' in str(ok) or "'source': 'serenedb'" in str(ok)
+    assert "42" in str(ok)
+    assert len(stub.queries) == 1
+
+
+def test_option_b_search_and_semantic_fallback_through_mcp(monkeypatch):
+    monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
+    stub = _StubSereneClient(
+        ["comment_id", "docket_id", "agency_code", "organization", "title", "posted_date", "bm25_score"],
+        [("EPA-1", "EPA-2026-0001", "EPA", "Water Org", "PFAS", "2026-06-01", 6.1)],
+    )
+    zero_budget = mcp_server.serenedb.QueryEmbedder(lambda _: [0.0] * 384, daily_neuron_budget=0)
+    monkeypatch.setattr(mcp_server.serenedb, "get_client", lambda: stub)
+    monkeypatch.setattr(mcp_server.serenedb, "get_embedder", lambda: zero_budget)
+
+    server = mcp_server.build_server()
+    fts = asyncio.run(server.call_tool("search_comments", {"query": "PFAS", "agency_code": "EPA", "limit": 5}))
+    assert "EPA-1" in str(fts)
+
+    sem = asyncio.run(server.call_tool("semantic_search", {"query": "PFAS", "corpus": "comments", "limit": 5}))
+    assert "bm25_daily_budget_reached" in str(sem)
+    assert "EPA-1" in str(sem)
+
+
+def test_mcp_server_import_pulls_no_etl_deps():
+    """Importing spicy_regs.mcp_server must stay free of ETL deps (boto3/loguru/polars/pyarrow).
+
+    Both deploy/cloudflare/Dockerfile (Cloud Run v1) and Dockerfile.v2 install the
+    package with --no-deps; pulling spicy_regs.sources.__init__ would crash startup.
+    """
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys, spicy_regs.mcp_server; "
+        "bad = sorted({'boto3', 'loguru', 'polars', 'pyarrow', 'pandas', 'pypdf'} & set(sys.modules)); "
+        "assert not bad, f'unexpected ETL imports: {bad}'"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
