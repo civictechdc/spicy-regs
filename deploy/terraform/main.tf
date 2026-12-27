@@ -87,10 +87,12 @@ resource "cloudflare_r2_bucket" "serenedb" {
 }
 
 # R2 lifecycle hygiene for SereneDB S3 tablespaces:
-#   1. Abort incomplete multipart uploads after 1 day (prevents billed orphans).
-#   2. Expire old immutable index generations under serenedb/v* after 14 days
-#      (serenedb/latest.json sits outside serenedb/v* and never expires).
-# Note: Cloudflare Terraform provider v5 `max_age` is in SECONDS, not days.
+#   Abort incomplete multipart uploads after 1 day (prevents billed orphans).
+#   Note: old serenedb/v* index generations are pruned explicitly by
+#   scripts/build_serenedb_index.py (--keep-versions 7) AFTER a new generation
+#   passes smoke tests and flips serenedb/latest.json — never by blind age expiry,
+#   which could delete the live index if nightly builds paused.
+#   (Cloudflare Terraform provider v5 `max_age` is in SECONDS, not days.)
 resource "cloudflare_r2_bucket_lifecycle" "serenedb" {
   account_id  = var.cloudflare_account_id
   bucket_name = cloudflare_r2_bucket.serenedb.name
@@ -109,26 +111,13 @@ resource "cloudflare_r2_bucket_lifecycle" "serenedb" {
         }
       }
     },
-    {
-      id      = "expire-old-serenedb-index-versions"
-      enabled = true
-      conditions = {
-        prefix = "serenedb/v"
-      }
-      delete_objects_transition = {
-        condition = {
-          type    = "Age"
-          max_age = 1209600
-        }
-      }
-    },
   ]
 }
 
 # Edge WAF rate limiting on public unauthenticated MCP endpoints (/v2/mcp and /mcp)
 # to throttle bot floods before requests reach Workers AI or containers.
-# Uses Free-plan-compatible predicates (no regex `matches`), ip.src tracking,
-# and 10s period/mitigation window.
+# Uses Free-plan-compatible predicates (no regex `matches`), per-colo ip.src
+# tracking (`["cf.colo.id", "ip.src"]`), and 10s period/mitigation window.
 resource "cloudflare_ruleset" "mcp_ratelimit" {
   zone_id = var.cloudflare_zone_id
   name    = "default"
@@ -142,7 +131,7 @@ resource "cloudflare_ruleset" "mcp_ratelimit" {
     action      = "block"
     enabled     = true
     ratelimit = {
-      characteristics     = ["ip.src"]
+      characteristics     = ["cf.colo.id", "ip.src"]
       period              = 10
       requests_per_period = var.mcp_ratelimit_requests_per_10s
       mitigation_timeout  = 10

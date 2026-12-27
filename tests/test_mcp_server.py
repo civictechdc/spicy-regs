@@ -1008,10 +1008,21 @@ class _StubSereneClient:
     def __init__(self, columns: list[str], rows: list[tuple]) -> None:
         self._columns = columns
         self._rows = rows
-        self.queries: list[tuple[str, list | tuple | None]] = []
+        self.queries: list[tuple[str, list | tuple | None, bool]] = []
 
-    def execute_query(self, sql: str, params=None, *, max_rows=None, adapt_qmark: bool = False):
-        self.queries.append((sql, params))
+    def has_vector_index(self) -> bool:
+        return True
+
+    def execute_query(
+        self,
+        sql: str,
+        params=None,
+        *,
+        max_rows=None,
+        adapt_qmark: bool = False,
+        wrap_limit: bool = False,
+    ):
+        self.queries.append((sql, params, wrap_limit))
         from spicy_regs.serenedb import _QueryResult
 
         rows = self._rows[:max_rows] if max_rows is not None else self._rows
@@ -1063,6 +1074,23 @@ def test_app_supports_versioned_v2_mcp_route():
         assert client.post("/mcp", json={}).status_code == 404
 
 
+def test_build_server_duckdb_rollback_disables_serenedb_tools_even_with_dsn(monkeypatch):
+    monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
+    monkeypatch.setenv("SPICY_REGS_SQL_BACKEND", "duckdb")
+    server = mcp_server.build_server()
+    assert _tool_names(server) == {
+        "list_sources",
+        "describe_table",
+        "query_sql",
+        "prepare_comment",
+        "get_rule_text",
+        "get_data_freshness",
+    }
+    listed = asyncio.run(server.call_tool("list_sources", {}))
+    assert "search_corpora" not in str(listed)
+    assert '"source": "r2"' in str(listed) or "'source': 'r2'" in str(listed)
+
+
 def test_option_b_query_sql_routes_to_serenedb_and_blocks_set(monkeypatch):
     monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
     monkeypatch.delenv("SPICY_REGS_SQL_BACKEND", raising=False)
@@ -1078,6 +1106,7 @@ def test_option_b_query_sql_routes_to_serenedb_and_blocks_set(monkeypatch):
     assert '"source": "serenedb"' in str(ok) or "'source': 'serenedb'" in str(ok)
     assert "42" in str(ok)
     assert len(stub.queries) == 1
+    assert stub.queries[0][2] is True  # wrap_limit=True enforced server-side
 
 
 def test_option_b_search_and_semantic_fallback_through_mcp(monkeypatch):

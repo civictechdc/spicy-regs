@@ -9,11 +9,15 @@ version prefix (``serenedb/vYYYY-MM-DD-HHMMSS/``).
 
 Security invariants:
 - Refuses to publish ``meta.tar.zst`` into the public ``R2_BUCKET_NAME`` bucket
-  (because SereneDB's local catalog holds persistent secrets) unless explicitly
-  overridden with ``--allow-shared-bucket``.
-- When ``R2_RO_ACCESS_KEY_ID`` + ``R2_RO_SECRET_ACCESS_KEY`` are set, downgrades
-  ``r2_s3_secret`` to read-only credentials BEFORE archiving ``meta.tar.zst`` so
-  serving replicas can never mutate R2 index segments.
+  unless explicitly overridden with ``--allow-shared-bucket``.
+- Uses an **in-memory non-persistent** ``CREATE SECRET r2_build_s3`` for RW
+  credentials during build, drops it, and persists ONLY ``R2_RO_*`` credentials
+  into ``r2_s3_secret`` so RW secret bytes never enter SereneDB's WAL or snapshot.
+- Locks the ``postgres`` superuser role (``ALTER ROLE postgres NOLOGIN``) and
+  requires a non-empty ``SERENEDB_RO_PASSWORD`` unless ``--allow-empty-ro-password``.
+- Runs a mandatory pre-archive binary scan over ``--data-dir`` that aborts if
+  raw RW secret bytes appear anywhere on disk.
+- Never logs raw credential-bearing DDL statements.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -35,15 +40,16 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from spicy_regs.mcp_server import TABLES
-from spicy_regs.sources import r2
 from spicy_regs.serenedb import (
     DEFAULT_RO_ROLE,
     SEARCH_CORPORA,
-    _sql_quote,
     render_bootstrap_sql,
 )
+from spicy_regs.sources import r2
 
 DEFAULT_SERENEDB_BUCKET = "spicy-regs-serenedb"
+DEFAULT_KEEP_VERSIONS = 7
+_SAFE_VERSION_RE = re.compile(r"\Av[A-Za-z0-9._-]{1,64}\Z")
 
 
 def _endpoint_host(raw_endpoint: str) -> str:
@@ -55,31 +61,121 @@ def _default_version() -> str:
     return datetime.now(timezone.utc).strftime("v%Y-%m-%d-%H%M%S")
 
 
-def _render_downgrade_secret_sql(
+def _validate_version(version: str) -> str:
+    if not _SAFE_VERSION_RE.fullmatch(version) or ".." in version:
+        raise ValueError(f"Unsafe index version {version!r}; must match {_SAFE_VERSION_RE.pattern}")
+    return version
+
+
+def _safe_statement_label(stmt: str) -> str:
+    """Return a compile-time constant summary label for DDL logging.
+
+    Returning only constant string literals guarantees zero credential bytes
+    (and zero taint) can ever flow from rendered SQL into CI logs.
+    """
+    if stmt.startswith("CREATE SECRET "):
+        return "CREATE SECRET (ephemeral build)"
+    if stmt.startswith("DROP SECRET "):
+        return "DROP SECRET (ephemeral build)"
+    if stmt.startswith("CREATE PERSISTENT SECRET "):
+        return "CREATE PERSISTENT SECRET (read-only)"
+    if stmt.startswith("DROP PERSISTENT SECRET "):
+        return "DROP PERSISTENT SECRET"
+    if stmt.startswith("CREATE SERVER "):
+        return "CREATE SERVER (r2_basin)"
+    if stmt.startswith("CREATE TABLESPACE "):
+        return "CREATE TABLESPACE"
+    if stmt.startswith("CREATE TEXT SEARCH DICTIONARY "):
+        return "CREATE TEXT SEARCH DICTIONARY"
+    if stmt.startswith("CREATE OR REPLACE VIEW "):
+        return "CREATE OR REPLACE VIEW"
+    if stmt.startswith("CREATE INDEX "):
+        return "CREATE INDEX"
+    if stmt.startswith("CREATE ROLE "):
+        return "CREATE ROLE"
+    if stmt.startswith("ALTER ROLE "):
+        return "ALTER ROLE"
+    if stmt.startswith("REVOKE "):
+        return "REVOKE"
+    if stmt.startswith("GRANT USAGE "):
+        return "GRANT USAGE"
+    if stmt.startswith("GRANT SELECT "):
+        return "GRANT SELECT"
+    if stmt == "CHECKPOINT":
+        return "CHECKPOINT"
+    return "DDL statement"
+
+
+def verify_no_leaked_secrets(data_dir: Path, forbidden_values: list[tuple[str, str]]) -> None:
+    """Abort if any forbidden secret byte sequence appears in ``data_dir``."""
+    needles = [(name, val.encode("utf-8")) for name, val in forbidden_values if val and len(val) >= 6]
+    if not needles:
+        return
+    for path in sorted(data_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        blob = path.read_bytes()
+        for name, needle in needles:
+            if needle in blob:
+                raise RuntimeError(
+                    f"Refusing to archive {data_dir}: forbidden secret {name} bytes found in {path.relative_to(data_dir)}"
+                )
+
+
+def _archive_metadata(
+    data_dir: Path,
+    out_archive: Path,
     *,
-    ro_access_key_id: str,
-    ro_secret_access_key: str,
-    r2_endpoint_host: str,
-) -> list[str]:
-    return [
-        "DROP PERSISTENT SECRET IF EXISTS r2_s3_secret",
-        (
-            "CREATE PERSISTENT SECRET r2_s3_secret ("
-            f"TYPE s3, KEY_ID {_sql_quote(ro_access_key_id)}, "
-            f"SECRET {_sql_quote(ro_secret_access_key)}, "
-            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
-            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
-        ),
-    ]
-
-
-def _archive_metadata(data_dir: Path, out_archive: Path) -> tuple[Path, str, int]:
-    """Create a zstd-compressed tarball of SereneDB's local catalog/WAL metadata."""
+    forbidden_secrets: list[tuple[str, str]] | None = None,
+) -> tuple[Path, str, int]:
+    """Verify no RW secrets on disk, then create a zstd-compressed metadata tarball."""
+    if forbidden_secrets:
+        verify_no_leaked_secrets(data_dir, forbidden_secrets)
     out_archive.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["tar", "--zstd", "-cf", str(out_archive), "-C", str(data_dir), "."]
     subprocess.run(cmd, check=True)
     digest = hashlib.sha256(out_archive.read_bytes()).hexdigest()
     return out_archive, digest, out_archive.stat().st_size
+
+
+def _prune_old_versions(
+    client: Any,
+    *,
+    index_bucket: str,
+    active_version: str,
+    keep_versions: int,
+) -> list[str]:
+    """Delete retired ``serenedb/v*`` prefixes after a verified publish, keeping ``keep_versions``."""
+    if keep_versions <= 0:
+        return []
+    paginator = client.get_paginator("list_objects_v2")
+    prefixes: set[str] = set()
+    for page in paginator.paginate(Bucket=index_bucket, Prefix="serenedb/v", Delimiter="/"):
+        for cp in page.get("CommonPrefixes", []):
+            pfx = cp.get("Prefix", "")
+            if pfx:
+                prefixes.add(pfx)
+
+    active_prefix = f"serenedb/{active_version}/"
+    ordered = sorted(prefixes, reverse=True)
+    keep = set(ordered[:keep_versions])
+    keep.add(active_prefix)
+    to_delete = sorted(p for p in ordered if p not in keep)
+
+    deleted_prefixes: list[str] = []
+    for pfx in to_delete:
+        keys: list[dict[str, str]] = []
+        for page in paginator.paginate(Bucket=index_bucket, Prefix=pfx):
+            for obj in page.get("Contents", []):
+                keys.append({"Key": obj["Key"]})
+                if len(keys) == 1000:
+                    client.delete_objects(Bucket=index_bucket, Delete={"Objects": keys})
+                    keys = []
+        if keys:
+            client.delete_objects(Bucket=index_bucket, Delete={"Objects": keys})
+        deleted_prefixes.append(pfx)
+        logger.info("Pruned retired SereneDB index prefix s3://{}/{}", index_bucket, pfx)
+    return deleted_prefixes
 
 
 def _publish_metadata(
@@ -92,22 +188,24 @@ def _publish_metadata(
     size_bytes: int,
     corpora: list[str],
     include_vector_index: bool,
+    keep_versions: int = DEFAULT_KEEP_VERSIONS,
 ) -> dict[str, object]:
-    """Upload immutable ``meta.tar.zst`` and flip ``serenedb/latest.json`` in private R2."""
+    """Upload immutable ``meta.tar.zst``, flip ``serenedb/latest.json``, and prune old generations."""
     client = r2.get_r2_client()
     meta_key = f"{tablespace_prefix}/meta.tar.zst"
     latest_key = "serenedb/latest.json"
 
-    r2._upload_file(
-        client,
+    client.upload_file(
+        str(archive_path),
         index_bucket,
-        archive_path,
         meta_key,
-        cache_control="private, max-age=31536000, immutable",
-        purge=False,
-        extra_metadata={"sha256": sha256, "serenedb-version": version},
-        check_shrink=False,
+        ExtraArgs={
+            "ContentType": "application/zstd",
+            "CacheControl": "private, max-age=31536000, immutable",
+            "Metadata": {"sha256": sha256, "serenedb-version": version},
+        },
     )
+    logger.info("Uploaded private metadata archive s3://{}/{} ({} bytes)", index_bucket, meta_key, size_bytes)
 
     manifest: dict[str, object] = {
         "format": "spicy-regs-serenedb-index/1",
@@ -131,6 +229,12 @@ def _publish_metadata(
         Metadata={"serenedb-version": version},
     )
     logger.info("Published s3://{}/{} -> {} ({} bytes)", index_bucket, latest_key, meta_key, size_bytes)
+    _prune_old_versions(
+        client,
+        index_bucket=index_bucket,
+        active_version=version,
+        keep_versions=keep_versions,
+    )
     return manifest
 
 
@@ -140,12 +244,13 @@ def _execute_statements(admin_dsn: str, statements: list[str]) -> None:
     except ImportError as exc:
         raise RuntimeError("Install serenedb extra first: `uv sync --extra serenedb`") from exc
 
+    total = len(statements)
     with psycopg_mod.connect(admin_dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             for idx, stmt in enumerate(statements, start=1):
                 started = time.monotonic()
-                label = stmt.split("\n", 1)[0][:72]
-                logger.info("[{}/{}] {}", idx, len(statements), label)
+                label = _safe_statement_label(stmt)
+                logger.info("[{}/{}] {}", idx, total, label)
                 cur.execute(stmt)
                 logger.info("  done in {:.2f}s", time.monotonic() - started)
 
@@ -163,6 +268,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-shared-bucket",
         action="store_true",
         help="Allow writing SereneDB index metadata into the same bucket as R2_BUCKET_NAME (unsafe if bucket is public)",
+    )
+    parser.add_argument(
+        "--allow-rw-secret",
+        action="store_true",
+        help="Allow persisting RW R2 credentials when R2_RO_* is unset (local dev only; unsafe for production)",
+    )
+    parser.add_argument(
+        "--allow-empty-ro-password",
+        action="store_true",
+        help="Allow creating passwordless spicy_mcp_ro role (local dev only)",
+    )
+    parser.add_argument(
+        "--allow-live-archive",
+        action="store_true",
+        help="Allow archiving --data-dir without --archive-only (unsafe while serened is running)",
     )
     parser.add_argument(
         "--corpora",
@@ -186,17 +306,55 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip SQL build and only archive/publish an already-stopped --data-dir (crash-consistent WAL)",
     )
+    parser.add_argument(
+        "--publish-only",
+        action="store_true",
+        help="Upload an already-created --output-meta archive and flip serenedb/latest.json (post-smoke-test)",
+    )
     parser.add_argument("--output-meta", type=Path, default=Path("output/serenedb_meta.tar.zst"))
+    parser.add_argument(
+        "--keep-versions",
+        type=int,
+        default=DEFAULT_KEEP_VERSIONS,
+        help=f"Number of recent serenedb/v* index generations to retain after publish (default: {DEFAULT_KEEP_VERSIONS})",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print rendered SQL (redacting secrets) and exit")
     parser.add_argument("--skip-upload", action="store_true", help="Do not upload meta.tar.zst / latest.json to R2")
     return parser
+
+
+def _forbidden_secret_list() -> list[tuple[str, str]]:
+    """Collect RW/admin secrets that must NEVER appear inside ``meta.tar.zst``."""
+    ro_ak = os.environ.get("R2_RO_ACCESS_KEY_ID", "").strip()
+    ro_sk = os.environ.get("R2_RO_SECRET_ACCESS_KEY", "").strip()
+    rw_ak = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+    rw_sk = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+    ro_cat = os.environ.get("R2_RO_CATALOG_TOKEN", "").strip()
+    rw_cat = os.environ.get("R2_CATALOG_TOKEN", "").strip()
+    builder_pw = os.environ.get("BUILDER_ADMIN_PW", "").strip()
+
+    forbidden: list[tuple[str, str]] = []
+    if rw_sk and rw_sk != ro_sk:
+        forbidden.append(("R2_SECRET_ACCESS_KEY", rw_sk))
+    if rw_ak and rw_ak != ro_ak:
+        forbidden.append(("R2_ACCESS_KEY_ID", rw_ak))
+    if rw_cat and ro_cat and rw_cat != ro_cat:
+        forbidden.append(("R2_CATALOG_TOKEN", rw_cat))
+    if builder_pw:
+        forbidden.append(("BUILDER_ADMIN_PW", builder_pw))
+    return forbidden
 
 
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = build_parser().parse_args(argv)
 
-    version = args.version or _default_version()
+    try:
+        version = _validate_version(args.version or _default_version())
+    except ValueError as exc:
+        logger.error("{}", exc)
+        return 2
+
     data_bucket = os.environ.get("R2_BUCKET_NAME", "spicy-regs")
     index_bucket = args.index_bucket or os.environ.get("R2_SERENEDB_BUCKET", DEFAULT_SERENEDB_BUCKET)
     if not args.dry_run and not args.skip_upload and index_bucket == data_bucket and not args.allow_shared_bucket:
@@ -212,11 +370,37 @@ def main(argv: list[str] | None = None) -> int:
     corpora = args.corpora if args.corpora is not None else list(SEARCH_CORPORA)
     include_vectors = bool(args.embeddings_glob)
 
+    if args.publish_only:
+        if not args.output_meta.exists():
+            logger.error("--publish-only archive not found: {}", args.output_meta)
+            return 2
+        if tablespace_prefix is None:
+            logger.error("--publish-only cannot be combined with --no-tablespace")
+            return 2
+        digest = hashlib.sha256(args.output_meta.read_bytes()).hexdigest()
+        size_bytes = args.output_meta.stat().st_size
+        _publish_metadata(
+            args.output_meta,
+            index_bucket=index_bucket,
+            version=version,
+            tablespace_prefix=tablespace_prefix,
+            sha256=digest,
+            size_bytes=size_bytes,
+            corpora=corpora,
+            include_vector_index=include_vectors,
+            keep_versions=args.keep_versions,
+        )
+        return 0
+
     if args.archive_only:
         if args.data_dir is None:
             logger.error("--archive-only requires --data-dir")
             return 2
-        archive, sha256, size_bytes = _archive_metadata(args.data_dir, args.output_meta)
+        archive, sha256, size_bytes = _archive_metadata(
+            args.data_dir,
+            args.output_meta,
+            forbidden_secrets=_forbidden_secret_list(),
+        )
         logger.info("Archived SereneDB metadata: {} ({} bytes, sha256={})", archive, size_bytes, sha256[:12])
         if not args.skip_upload and tablespace_prefix is not None:
             _publish_metadata(
@@ -228,46 +412,76 @@ def main(argv: list[str] | None = None) -> int:
                 size_bytes=size_bytes,
                 corpora=corpora,
                 include_vector_index=include_vectors,
+                keep_versions=args.keep_versions,
             )
         return 0
 
+    if args.data_dir is not None and not args.allow_live_archive and not args.dry_run:
+        logger.error(
+            "Refusing to archive --data-dir while serened is running; stop serened cleanly and run --archive-only "
+            "(or pass --allow-live-archive for local testing)."
+        )
+        return 2
+
     endpoint = _endpoint_host(os.environ.get("R2_ENDPOINT", "example.r2.cloudflarestorage.com"))
-    access_key = os.environ.get("R2_ACCESS_KEY_ID", "<R2_ACCESS_KEY_ID>" if args.dry_run else "")
-    secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "<R2_SECRET_ACCESS_KEY>" if args.dry_run else "")
+    rw_access_key = os.environ.get("R2_ACCESS_KEY_ID", "<R2_ACCESS_KEY_ID>" if args.dry_run else "").strip()
+    rw_secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "<R2_SECRET_ACCESS_KEY>" if args.dry_run else "").strip()
     ro_access_key = os.environ.get("R2_RO_ACCESS_KEY_ID", "").strip()
     ro_secret_key = os.environ.get("R2_RO_SECRET_ACCESS_KEY", "").strip()
-    ro_password = args.ro_password or os.environ.get("SERENEDB_RO_PASSWORD", "")
+    ro_password = (
+        args.ro_password if args.ro_password is not None else os.environ.get("SERENEDB_RO_PASSWORD", "")
+    ).strip()
+
+    has_ro_r2 = bool(ro_access_key and ro_secret_key)
+    if not args.dry_run and not has_ro_r2 and not args.allow_rw_secret:
+        logger.error(
+            "R2_RO_ACCESS_KEY_ID and R2_RO_SECRET_ACCESS_KEY are required so read-write R2 credentials are never "
+            "persisted into meta.tar.zst (pass --allow-rw-secret only for local dev)."
+        )
+        return 2
+
+    if not args.dry_run and not ro_password and not args.allow_empty_ro_password:
+        logger.error(
+            "SERENEDB_RO_PASSWORD (or --ro-password) must be non-empty (pass --allow-empty-ro-password only for local dev)."
+        )
+        return 2
+
+    ro_catalog_token = os.environ.get("R2_RO_CATALOG_TOKEN", "").strip()
+    rw_catalog_token = os.environ.get("R2_CATALOG_TOKEN", "").strip()
+    basin_token = ro_catalog_token or rw_catalog_token or None
+    if basin_token and not ro_catalog_token and not args.dry_run:
+        logger.warning(
+            "Using R2_CATALOG_TOKEN for r2_basin because R2_RO_CATALOG_TOKEN is unset; "
+            "configure a dedicated read-only R2_RO_CATALOG_TOKEN for production builds."
+        )
 
     statements = render_bootstrap_sql(
         tables=TABLES,
         r2_bucket=data_bucket,
         r2_endpoint_host=endpoint,
-        r2_access_key_id="<REDACTED>" if args.dry_run else access_key,
-        r2_secret_access_key="<REDACTED>" if args.dry_run else secret_key,
+        r2_access_key_id="<REDACTED_RO>" if args.dry_run else (ro_access_key if has_ro_r2 else rw_access_key),
+        r2_secret_access_key="<REDACTED_RO>" if args.dry_run else (ro_secret_key if has_ro_r2 else rw_secret_key),
+        rw_access_key_id=("<REDACTED_RW>" if args.dry_run else rw_access_key) if (has_ro_r2 or args.dry_run) else None,
+        rw_secret_access_key=("<REDACTED_RW>" if args.dry_run else rw_secret_key)
+        if (has_ro_r2 or args.dry_run)
+        else None,
         tablespace_bucket=index_bucket,
         tablespace_prefix=tablespace_prefix,
         basin_uri=os.environ.get("R2_CATALOG_URI") or None,
         basin_warehouse=os.environ.get("R2_CATALOG_WAREHOUSE") or None,
-        basin_token="<REDACTED>"
-        if (args.dry_run and os.environ.get("R2_CATALOG_TOKEN"))
-        else os.environ.get("R2_CATALOG_TOKEN") or None,
+        basin_token="<REDACTED>" if (args.dry_run and basin_token) else basin_token,
         basin_namespace=os.environ.get("R2_CATALOG_NAMESPACE") or "default",
         embeddings_glob=args.embeddings_glob,
         ro_role=args.ro_role,
-        ro_password="<REDACTED>" if (args.dry_run and ro_password) else ro_password,
+        ro_password="<REDACTED>"
+        if (args.dry_run and ro_password)
+        else (ro_password or ("<REDACTED>" if args.dry_run else "")),
+        allow_empty_ro_password=args.allow_empty_ro_password,
+        lock_superuser=True,
         ro_statement_timeout=args.ro_timeout,
         corpora=corpora,
         include_vector_index=include_vectors,
     )
-
-    if ro_access_key and ro_secret_key:
-        statements.extend(
-            _render_downgrade_secret_sql(
-                ro_access_key_id="<REDACTED_RO>" if args.dry_run else ro_access_key,
-                ro_secret_access_key="<REDACTED_RO>" if args.dry_run else ro_secret_key,
-                r2_endpoint_host=endpoint,
-            )
-        )
 
     if args.dry_run:
         for stmt in statements:
@@ -277,14 +491,18 @@ def main(argv: list[str] | None = None) -> int:
     if not args.admin_dsn:
         logger.error("--admin-dsn or SERENEDB_ADMIN_DSN is required unless --dry-run is set")
         return 2
-    if not (access_key and secret_key):
+    if not (rw_access_key and rw_secret_key):
         logger.error("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be set")
         return 2
 
     _execute_statements(args.admin_dsn, statements)
 
     if args.data_dir is not None:
-        archive, sha256, size_bytes = _archive_metadata(args.data_dir, args.output_meta)
+        archive, sha256, size_bytes = _archive_metadata(
+            args.data_dir,
+            args.output_meta,
+            forbidden_secrets=_forbidden_secret_list(),
+        )
         logger.info("Archived SereneDB metadata: {} ({} bytes, sha256={})", archive, size_bytes, sha256[:12])
         if not args.skip_upload and tablespace_prefix is not None:
             _publish_metadata(
@@ -296,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
                 size_bytes=size_bytes,
                 corpora=corpora,
                 include_vector_index=include_vectors,
+                keep_versions=args.keep_versions,
             )
 
     return 0

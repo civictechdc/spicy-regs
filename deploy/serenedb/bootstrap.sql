@@ -14,7 +14,11 @@
 --      REVOKE TEMP ON DATABASE postgres FROM PUBLIC, default_transaction_read_only = on,
 --      and hard statement_timeout.
 
-CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret (
+-- 1. Build uses a NON-PERSISTENT `CREATE SECRET r2_build_s3` for RW credentials so
+--    write keys never enter SereneDB's WAL or snapshot; after index build completes,
+--    `DROP SECRET r2_build_s3` + `CREATE PERSISTENT SECRET r2_s3_secret` stores ONLY
+--    read-only R2 credentials (`R2_RO_*`).
+CREATE SECRET r2_build_s3 (
     TYPE s3,
     KEY_ID '${R2_ACCESS_KEY_ID}',
     SECRET '${R2_SECRET_ACCESS_KEY}',
@@ -30,13 +34,13 @@ CREATE TEXT SEARCH DICTIONARY english_pos AS
     | stem_words('en')
     WITH (frequency, position);
 
-CREATE TABLESPACE r2_idx LOCATION 's3://${R2_BUCKET_NAME}/serenedb/${INDEX_VERSION}';
+CREATE TABLESPACE r2_idx LOCATION 's3://${R2_SERENEDB_BUCKET}/serenedb/${INDEX_VERSION}';
 
 CREATE SERVER r2_basin FOREIGN DATA WRAPPER iceberg_fdw OPTIONS (
     warehouse '${R2_CATALOG_WAREHOUSE}',
     uri '${R2_CATALOG_URI}',
     authorization_type 'oauth2',
-    token '${R2_CATALOG_TOKEN}'
+    token '${R2_RO_CATALOG_TOKEN}'
 );
 
 -- Core curated views (all 42 tables in spicy_regs.mcp_server.TABLES are created by bootstrap)
@@ -74,7 +78,19 @@ CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
     posted_date, title, snippet, submission_count
 ) TABLESPACE r2_idx;
 
--- Hardened read-only serving role
+-- Drop ephemeral RW build secret and persist ONLY read-only R2 credentials
+DROP SECRET r2_build_s3;
+CREATE PERSISTENT SECRET r2_s3_secret (
+    TYPE s3,
+    KEY_ID '${R2_RO_ACCESS_KEY_ID}',
+    SECRET '${R2_RO_SECRET_ACCESS_KEY}',
+    ENDPOINT '${R2_ENDPOINT_HOST}',
+    URL_STYLE 'path',
+    USE_SSL true,
+    REGION 'auto'
+);
+
+-- Hardened read-only serving role & lock superuser before CHECKPOINT
 CREATE ROLE spicy_mcp_ro LOGIN PASSWORD '${SERENEDB_RO_PASSWORD}';
 ALTER ROLE spicy_mcp_ro SET default_transaction_read_only = on;
 ALTER ROLE spicy_mcp_ro SET statement_timeout = '60s';
@@ -82,3 +98,5 @@ REVOKE TEMP ON DATABASE postgres FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO spicy_mcp_ro;
 -- GRANT SELECT ON public."<table>" TO spicy_mcp_ro; (applied for every published view)
+ALTER ROLE postgres NOLOGIN;
+CHECKPOINT;

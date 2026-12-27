@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import json
 import math
 import os
 import re
 import sys
-from collections.abc import Callable, Sequence
+import time
+from array import array
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -94,7 +97,6 @@ class CorpusEmbedSpec:
     docket_col: str | None = None
     date_col: str | None = None
     count_col: str | None = None
-    include_title_in_body: bool = True
 
 
 CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
@@ -108,7 +110,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         agency_col="agency_code",
         docket_col="docket_id",
         date_col="posted_date",
-        include_title_in_body=False,
     ),
     "dockets": CorpusEmbedSpec(
         corpus="dockets",
@@ -145,7 +146,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         agency_col="jurisdiction",
         docket_col="forum_id",
         date_col="posted_date",
-        include_title_in_body=False,
     ),
     "fcc_filings": CorpusEmbedSpec(
         corpus="fcc_filings",
@@ -154,7 +154,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         agency_col=None,
         docket_col="proceeding_names_json",
         date_col="date_received",
-        include_title_in_body=False,
     ),
     "sec_comments": CorpusEmbedSpec(
         corpus="sec_comments",
@@ -164,7 +163,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         docket_col="file_number",
         date_col="date_received",
         count_col="submission_count",
-        include_title_in_body=False,
     ),
     "fdic_comments": CorpusEmbedSpec(
         corpus="fdic_comments",
@@ -173,7 +171,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         title_col="commenter_name",
         docket_col="comment_page_id",
         count_col="submission_count",
-        include_title_in_body=False,
     ),
     "pcaob_comments": CorpusEmbedSpec(
         corpus="pcaob_comments",
@@ -182,7 +179,6 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         title_col="organization",
         docket_col="docket_id",
         date_col="comment_date",
-        include_title_in_body=False,
     ),
     "fec_rulemaking_documents": CorpusEmbedSpec(
         corpus="fec_rulemaking_documents",
@@ -263,7 +259,10 @@ def chunk_text(
         if piece:
             chunks.append(piece)
 
-        next_start = max(start + 1, cut - overlap_chars)
+        # Guarantee at least half the emitted window of forward progress even
+        # when callers pass large overlap_chars values.
+        min_next = start + max(1, (cut - start) // 2)
+        next_start = max(min_next, cut - overlap_chars)
         # Snap overlap start forward to a word boundary so we don't slice mid-word.
         if next_start < n and next_start > 0 and not cleaned[next_start - 1].isspace():
             space_after = cleaned.find(" ", next_start)
@@ -272,6 +271,39 @@ def chunk_text(
         start = next_start
 
     return chunks
+
+
+def _normalize_docket_value(raw: Any, corpus: str) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if corpus == "fcc_filings" and text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list) and parsed:
+                first = str(parsed[0]).strip()
+                return first or None
+        except ValueError:
+            pass
+    return text
+
+
+def _normalize_agency_value(raw: Any, corpus: str) -> str | None:
+    if raw is None:
+        if corpus in ("sec_comments", "fdic_comments", "pcaob_comments", "fcc_filings", "crb_filings"):
+            return corpus.split("_", 1)[0].upper()
+        if corpus == "fec_rulemaking_documents":
+            return "FEC"
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if corpus == "federal_register":
+        first = text.split(",", 1)[0].strip()
+        return first.upper() if first else None
+    return text.upper()
 
 
 def get_text_for_embedding(row: dict[str, Any], data_type: str) -> str:
@@ -286,21 +318,22 @@ def get_text_for_embedding(row: dict[str, Any], data_type: str) -> str:
 
 
 def build_deduped_chunks(
-    rows: Sequence[dict[str, Any]],
+    rows: Iterable[dict[str, Any]],
     corpus: str,
     *,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
 ) -> list[dict[str, Any]]:
-    """Deduplicate records by normalized body SHA-256 and emit overlapping chunks.
+    """Deduplicate records by ``(agency_code, docket_id, body_sha256)`` and emit chunks.
 
-    Form-letter campaigns collapse to one representative ``parent_id`` carrying
-    the summed ``submission_count``, then split into overlapping chunks for long
-    bodies/PDFs. Identical chunks across parents are further deduplicated by
-    ``chunk_hash`` while preserving highest ``submission_count``.
+    Scoping dedup by ``(agency_code, docket_id)`` ensures identical form-letter
+    campaigns collapse cleanly within each rulemaking without dropping
+    cross-docket or cross-agency attribution. Downstream ``embed_parquet`` still
+    reuses computed 384d vectors globally by ``chunk_hash`` so duplicate text
+    across dockets is only embedded once.
     """
     spec = CORPUS_SPECS[corpus]
-    unique_bodies: dict[str, dict[str, Any]] = {}
+    unique_bodies: dict[tuple[str | None, str | None, str], dict[str, Any]] = {}
 
     for row in rows:
         parent_id = row.get(spec.id_col)
@@ -317,46 +350,44 @@ def build_deduped_chunks(
         except (TypeError, ValueError):
             count = 1
 
-        existing = unique_bodies.get(bhash)
+        agency_code = _normalize_agency_value(row.get(spec.agency_col) if spec.agency_col else None, corpus)
+        docket_id = _normalize_docket_value(row.get(spec.docket_col) if spec.docket_col else None, corpus)
+        body_key = (agency_code, docket_id, bhash)
+
+        existing = unique_bodies.get(body_key)
         if existing is not None:
             existing["submission_count"] += count
             continue
 
-        agency_val = row.get(spec.agency_col) if spec.agency_col else None
-        if agency_val is None and corpus in (
-            "sec_comments",
-            "fdic_comments",
-            "pcaob_comments",
-            "fcc_filings",
-            "crb_filings",
-        ):
-            agency_val = corpus.split("_", 1)[0].upper()
-        elif agency_val is None and corpus == "fec_rulemaking_documents":
-            agency_val = "FEC"
-
-        unique_bodies[bhash] = {
+        unique_bodies[body_key] = {
             "parent_id": str(parent_id),
-            "agency_code": str(agency_val) if agency_val is not None else None,
-            "docket_id": str(row[spec.docket_col])
-            if spec.docket_col and row.get(spec.docket_col) is not None
-            else None,
+            "agency_code": agency_code,
+            "docket_id": docket_id,
             "posted_date": str(row[spec.date_col]) if spec.date_col and row.get(spec.date_col) is not None else None,
             "title": normalize_body_text(row.get(spec.title_col))[:300] if spec.title_col else None,
             "body": body,
             "submission_count": count,
         }
 
-    chunks_by_hash: dict[str, dict[str, Any]] = {}
+    chunks_by_scope: dict[tuple[str | None, str | None, str], dict[str, Any]] = {}
     for meta in unique_bodies.values():
         pieces = chunk_text(meta["body"], max_chars=max_chars, overlap_chars=overlap_chars)
+        seen_in_parent: set[str] = set()
         for chunk_idx, piece in enumerate(pieces):
             chash = body_sha256(piece)
-            prev = chunks_by_hash.get(chash)
+            if chash in seen_in_parent:
+                continue
+            seen_in_parent.add(chash)
+            scope_key = (meta["agency_code"], meta["docket_id"], chash)
+            prev = chunks_by_scope.get(scope_key)
             if prev is not None:
                 prev["submission_count"] += meta["submission_count"]
                 continue
-            chunks_by_hash[chash] = {
-                "chunk_id": f"{corpus}:{chash[:24]}",
+            id_digest = hashlib.sha256(
+                f"{corpus}|{meta['agency_code'] or ''}|{meta['docket_id'] or ''}|{chash}".encode("utf-8")
+            ).hexdigest()[:24]
+            chunks_by_scope[scope_key] = {
+                "chunk_id": f"{corpus}:{id_digest}",
                 "chunk_hash": chash,
                 "corpus": corpus,
                 "parent_id": meta["parent_id"],
@@ -370,7 +401,7 @@ def build_deduped_chunks(
                 "submission_count": meta["submission_count"],
             }
 
-    return list(chunks_by_hash.values())
+    return list(chunks_by_scope.values())
 
 
 def _l2_normalize(vec: Sequence[float]) -> list[float]:
@@ -433,6 +464,7 @@ def _make_workers_ai_encoder(
         raise RuntimeError("Refusing untrusted Workers AI endpoint")
 
     neurons_spent = {"total": 0}
+    client = httpx.Client(timeout=60.0)
 
     def encode_batch(texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -444,15 +476,37 @@ def _make_workers_ai_encoder(
                 f"Stopping Workers AI batch: projected {neurons_spent['total'] + est_neurons} neurons "
                 f"exceeds --max-neurons cap ({max_neurons})"
             )
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(
-                url,
-                json={"text": texts},
-                headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        data = payload.get("result", payload).get("data")
+        last_exc: Exception | None = None
+        payload: Any = None
+        for attempt in range(5):
+            try:
+                resp = client.post(
+                    url,
+                    json={"text": texts},
+                    headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+                )
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:
+                    retry_after = resp.headers.get("retry-after")
+                    wait = (
+                        float(retry_after) if retry_after and retry_after.replace(".", "", 1).isdigit() else 2**attempt
+                    )
+                    time.sleep(min(wait, 30.0))
+                    continue
+                resp.raise_for_status()
+                payload = resp.json()
+                break
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < 4:
+                    time.sleep(float(2**attempt))
+                    continue
+                raise
+        if payload is None:
+            raise RuntimeError(f"Workers AI request failed after retries: {last_exc}")
+
+        result_obj = payload.get("result") if isinstance(payload, dict) else None
+        container = result_obj if isinstance(result_obj, dict) else (payload if isinstance(payload, dict) else {})
+        data = container.get("data")
         if not isinstance(data, list) or len(data) != len(texts):
             raise RuntimeError(
                 f"Workers AI returned {len(data) if isinstance(data, list) else 'invalid'} vectors for {len(texts)} texts"
@@ -506,19 +560,91 @@ def _chunks_arrow_schema(dims: int) -> pa.Schema:
     )
 
 
-def write_chunks_parquet(chunks: Sequence[dict[str, Any]], output_path: Path, *, dims: int = EMBEDDING_DIMS) -> Path:
-    """Write embedded chunks as Zstd Parquet with fixed-size ``float32[dims]`` embeddings."""
-    schema = _chunks_arrow_schema(dims)
-    columns: dict[str, list[Any]] = {field.name: [] for field in schema}
-    for row in chunks:
-        for field in schema:
-            columns[field.name].append(row.get(field.name))
+def _pack_f32(vec: Sequence[float]) -> bytes:
+    return array("f", vec).tobytes()
 
-    arrays = [pa.array(columns[field.name], type=field.type) for field in schema]
-    table = pa.table(arrays, schema=schema)
+
+def _unpack_f32(raw: bytes) -> list[float]:
+    arr = array("f")
+    arr.frombytes(raw)
+    return arr.tolist()
+
+
+def _spec_columns(spec: CorpusEmbedSpec, available: set[str]) -> list[str]:
+    wanted = [spec.id_col, *spec.body_cols]
+    for opt in (spec.title_col, spec.agency_col, spec.docket_col, spec.date_col, spec.count_col):
+        if opt:
+            wanted.append(opt)
+    # Preserve order while deduplicating and filtering to columns present in the file
+    seen: set[str] = set()
+    result: list[str] = []
+    for col in wanted:
+        if col in available and col not in seen:
+            seen.add(col)
+            result.append(col)
+    return result
+
+
+def _iter_source_rows(
+    input_path: Path, spec: CorpusEmbedSpec, sample: int | None
+) -> tuple[int, Iterable[dict[str, Any]]]:
+    """Stream source rows with column projection to avoid materializing 27M Python dicts."""
+    pf = pq.ParquetFile(input_path)
+    cols = _spec_columns(spec, set(pf.schema_arrow.names))
+    if sample is not None and sample < pf.metadata.num_rows:
+        df = pl.read_parquet(input_path, columns=cols).sample(n=sample, seed=42)
+        return len(df), df.iter_rows(named=True)
+
+    total_rows = pf.metadata.num_rows
+
+    def _gen() -> Iterable[dict[str, Any]]:
+        for batch in pf.iter_batches(batch_size=50_000, columns=cols):
+            names = batch.schema.names
+            col_lists = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
+            for idx in range(batch.num_rows):
+                yield {names[c]: col_lists[c][idx] for c in range(len(names))}
+
+    return total_rows, _gen()
+
+
+def _load_prior_vectors(prior_path: Path | None, dims: int) -> dict[str, bytes]:
+    """Load prior ``chunk_hash -> packed float32 bytes`` streaming by batch (~1.5 KiB/vec)."""
+    prior: dict[str, bytes] = {}
+    if prior_path is None or not prior_path.exists():
+        return prior
+    pf = pq.ParquetFile(prior_path)
+    names = set(pf.schema_arrow.names)
+    if "chunk_hash" not in names or "embedding" not in names:
+        return prior
+    for batch in pf.iter_batches(batch_size=50_000, columns=["chunk_hash", "embedding"]):
+        hashes = batch.column(0).to_pylist()
+        vecs = batch.column(1).to_pylist()
+        for chash, vec in zip(hashes, vecs):
+            if chash and vec is not None and len(vec) == dims:
+                prior[chash] = _pack_f32(vec)
+    return prior
+
+
+def write_chunks_parquet(
+    chunks: Sequence[dict[str, Any]],
+    output_path: Path,
+    *,
+    dims: int = EMBEDDING_DIMS,
+    row_group_size: int = 50_000,
+) -> Path:
+    """Write embedded chunks as Zstd Parquet in streaming row groups (``float32[dims]``)."""
+    schema = _chunks_arrow_schema(dims)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    pq.write_table(table, tmp_path, compression="zstd", row_group_size=50_000)
+    with pq.ParquetWriter(tmp_path, schema, compression="zstd") as writer:
+        for start in range(0, len(chunks), row_group_size):
+            slice_rows = chunks[start : start + row_group_size]
+            columns: dict[str, list[Any]] = {field.name: [] for field in schema}
+            for row in slice_rows:
+                for field in schema:
+                    columns[field.name].append(row.get(field.name))
+            arrays = [pa.array(columns[field.name], type=field.type) for field in schema]
+            writer.write_table(pa.table(arrays, schema=schema))
     tmp_path.replace(output_path)
     return output_path
 
@@ -536,43 +662,59 @@ def embed_parquet(
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
 ) -> dict[str, int]:
-    """Read source Parquet, deduplicate & chunk bodies, incrementally embed new chunks, write Parquet."""
-    df = pl.read_parquet(input_path)
-    if sample and sample < len(df):
-        df = df.sample(n=sample, seed=42)
+    """Stream source Parquet, deduplicate & chunk bodies, reuse vectors globally by ``chunk_hash``, write Parquet."""
+    spec = CORPUS_SPECS[data_type]
+    source_rows, row_iter = _iter_source_rows(input_path, spec, sample)
+    chunks = build_deduped_chunks(row_iter, data_type, max_chars=max_chars, overlap_chars=overlap_chars)
 
-    chunks = build_deduped_chunks(df.to_dicts(), data_type, max_chars=max_chars, overlap_chars=overlap_chars)
+    # Global vector cache by chunk_hash (packed float32 bytes): reuses both prior
+    # runs AND identical chunks shared across different dockets/agencies so each
+    # unique text is encoded at most once.
+    vec_by_hash = _load_prior_vectors(prior_path, dims)
 
-    prior_by_hash: dict[str, dict[str, Any]] = {}
-    if prior_path is not None and prior_path.exists():
-        prior_table = pq.read_table(prior_path)
-        for prior_row in prior_table.to_pylist():
-            chash = prior_row.get("chunk_hash")
-            if chash and prior_row.get("embedding") is not None:
-                prior_by_hash[chash] = prior_row
-
-    to_encode: list[dict[str, Any]] = []
+    unique_to_encode: dict[str, str] = {}
     reused = 0
     for chunk in chunks:
-        prior = prior_by_hash.get(chunk["chunk_hash"])
-        if prior is not None and len(prior["embedding"]) == dims:
-            chunk["embedding"] = prior["embedding"]
+        chash = chunk["chunk_hash"]
+        if chash in vec_by_hash:
             reused += 1
-        else:
-            to_encode.append(chunk)
+        elif chash not in unique_to_encode:
+            unique_to_encode[chash] = chunk["chunk_text"]
 
-    for i in tqdm(range(0, len(to_encode), batch_size), desc=f"Embedding {data_type}"):
-        batch = to_encode[i : i + batch_size]
-        vecs = encode_batch([item["chunk_text"] for item in batch])
-        for item, vec in zip(batch, vecs):
-            item["embedding"] = vec
+    encode_items = list(unique_to_encode.items())
+    for i in tqdm(range(0, len(encode_items), batch_size), desc=f"Embedding {data_type}"):
+        batch = encode_items[i : i + batch_size]
+        vecs = encode_batch([text for _, text in batch])
+        if len(vecs) != len(batch):
+            raise RuntimeError(f"Encoder returned {len(vecs)} vectors for batch of {len(batch)} chunks")
+        for (chash, _), vec in zip(batch, vecs):
+            if len(vec) != dims:
+                raise RuntimeError(f"Encoder returned {len(vec)}d vector, expected {dims}d")
+            vec_by_hash[chash] = _pack_f32(vec)
 
-    write_chunks_parquet(chunks, output_path, dims=dims)
+    schema = _chunks_arrow_schema(dims)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    row_group_size = 50_000
+    with pq.ParquetWriter(tmp_path, schema, compression="zstd") as writer:
+        for start in range(0, len(chunks), row_group_size):
+            slice_rows = chunks[start : start + row_group_size]
+            columns: dict[str, list[Any]] = {field.name: [] for field in schema}
+            for row in slice_rows:
+                for field in schema:
+                    if field.name == "embedding":
+                        columns["embedding"].append(_unpack_f32(vec_by_hash[row["chunk_hash"]]))
+                    else:
+                        columns[field.name].append(row.get(field.name))
+            arrays = [pa.array(columns[field.name], type=field.type) for field in schema]
+            writer.write_table(pa.table(arrays, schema=schema))
+    tmp_path.replace(output_path)
+
     return {
-        "source_rows": len(df),
+        "source_rows": source_rows,
         "total_chunks": len(chunks),
         "reused_chunks": reused,
-        "newly_embedded": len(to_encode),
+        "newly_embedded": len(encode_items),
     }
 
 

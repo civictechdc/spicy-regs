@@ -1,15 +1,22 @@
-// Worker entrypoint fronting the Spicy Regs MCP v2 container (Cloudflare Containers)
-// and providing the internal Cloudflare Workers AI query-embedding endpoint.
+// Worker entrypoint fronting the Spicy Regs MCP v2 containers (Cloudflare Containers)
+// and providing the authenticated, globally-budgeted Workers AI query-embedding endpoint.
 //
 // Routing:
-//   - /v2/mcp (and /v2/mcp/*), /, /icon.png -> co-located FastMCP + SereneDB container
-//   - POST /_internal/embed -> shared-secret protected Workers AI (@cf/baai/bge-small-en-v1.5)
-//     with 512-char cap and 24h edge Cache API caching (0 AI calls on repeat queries).
-import { Container, getContainer } from "@cloudflare/containers";
+//   - /v2/mcp (and /v2/mcp/*), /, /icon.png -> load-balanced FastMCP + SereneDB containers
+//   - POST /v2/_internal/embed -> shared-secret protected Workers AI (@cf/baai/bge-small-en-v1.5)
+//     with 512-char cap, 24h edge Cache API caching, and a global SQLite Durable Object
+//     UTC daily neuron budget shared across all replicas and idle sleeps.
+import { Container, getRandom } from "@cloudflare/containers";
+import { DurableObject } from "cloudflare:workers";
 
 const EMBED_MODEL = "@cf/baai/bge-small-en-v1.5" as const;
+const EMBED_DIMS = 384;
 const MAX_EMBED_CHARS = 512;
 const EMBED_CACHE_TTL_SECONDS = 86400;
+const DEFAULT_DAILY_NEURON_BUDGET = 9000;
+const NEURONS_PER_MILLION_TOKENS = 1841;
+const DEFAULT_CONTAINER_INSTANCES = 4;
+const MAX_CONTAINER_INSTANCES = 10;
 
 interface WorkerSecretsEnv extends Env {
   R2_ENDPOINT?: string;
@@ -21,6 +28,53 @@ interface WorkerSecretsEnv extends Env {
   SPICY_REGS_DAILY_NEURON_BUDGET?: string;
   SPICY_REGS_EMBED_URL?: string;
   EMBED_INTERNAL_SECRET?: string;
+  MCP_CONTAINER_INSTANCES?: string;
+}
+
+export class EmbedBudget extends DurableObject<WorkerSecretsEnv> {
+  private initialized = false;
+
+  private ensureSchema(): void {
+    if (this.initialized) return;
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS daily_usage (utc_day TEXT PRIMARY KEY, used INTEGER NOT NULL)",
+    );
+    this.initialized = true;
+  }
+
+  private todayUtc(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  consume(neurons: number, limit: number): { allowed: boolean; used: number; limit: number } {
+    this.ensureSchema();
+    const day = this.todayUtc();
+    const rows = this.ctx.storage.sql
+      .exec<{ used: number }>("SELECT used FROM daily_usage WHERE utc_day = ?", day)
+      .toArray();
+    const current = rows.length > 0 ? Number(rows[0].used) : 0;
+    if (current + neurons > limit) {
+      return { allowed: false, used: current, limit };
+    }
+    const next = current + neurons;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO daily_usage (utc_day, used) VALUES (?, ?) " +
+        "ON CONFLICT(utc_day) DO UPDATE SET used = excluded.used",
+      day,
+      next,
+    );
+    return { allowed: true, used: next, limit };
+  }
+
+  refund(neurons: number): void {
+    this.ensureSchema();
+    const day = this.todayUtc();
+    this.ctx.storage.sql.exec(
+      "UPDATE daily_usage SET used = MAX(0, used - ?) WHERE utc_day = ?",
+      neurons,
+      day,
+    );
+  }
 }
 
 export class McpContainer extends Container<WorkerSecretsEnv> {
@@ -34,7 +88,7 @@ export class McpContainer extends Container<WorkerSecretsEnv> {
     const vars: Record<string, string> = {
       SPICY_REGS_MCP_PATH: "/v2/mcp",
       SPICY_REGS_SQL_BACKEND: env.SPICY_REGS_SQL_BACKEND || "serenedb",
-      SPICY_REGS_DAILY_NEURON_BUDGET: env.SPICY_REGS_DAILY_NEURON_BUDGET || "9000",
+      SPICY_REGS_DAILY_NEURON_BUDGET: env.SPICY_REGS_DAILY_NEURON_BUDGET || String(DEFAULT_DAILY_NEURON_BUDGET),
       SPICY_REGS_STATEMENT_TIMEOUT: "60s",
       SPICY_REGS_MEMORY_LIMIT: "6GB",
       SPICY_REGS_TEMP_DIR: "/tmp",
@@ -59,34 +113,40 @@ export class McpContainer extends Container<WorkerSecretsEnv> {
   }
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.byteLength !== bb.byteLength) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < ab.byteLength; i++) {
-    diff |= ab[i] ^ bb[i];
-  }
-  return diff === 0;
+async function sha256Bytes(text: string): Promise<Uint8Array> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return new Uint8Array(buf);
 }
 
 async function sha256Hex(text: string): Promise<string> {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(buf))
+  const bytes = await sha256Bytes(text);
+  return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
 }
 
-async function handleInternalEmbed(request: Request, env: WorkerSecretsEnv): Promise<Response> {
+async function timingSafeTokenEqual(provided: string, expected: string): Promise<boolean> {
+  // Hash both values to fixed 32-byte digests first so secret length cannot leak.
+  const [a, b] = await Promise.all([sha256Bytes(provided), sha256Bytes(expected)]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+function estimateQueryNeurons(text: string): number {
+  const estTokens = Math.max(16, Math.ceil(text.length / 4));
+  return Math.max(1, Math.ceil((estTokens * NEURONS_PER_MILLION_TOKENS) / 1_000_000));
+}
+
+async function handleInternalEmbed(
+  request: Request,
+  env: WorkerSecretsEnv,
+  ctx: ExecutionContext,
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
   const expected = env.EMBED_INTERNAL_SECRET;
   const provided = request.headers.get("X-Embed-Token") || "";
-  if (!expected || !timingSafeEqual(provided, expected)) {
+  if (!expected || !(await timingSafeTokenEqual(provided, expected))) {
     return new Response(JSON.stringify({ error: "Unauthorized" }), {
       status: 401,
       headers: { "Content-Type": "application/json" },
@@ -108,7 +168,7 @@ async function handleInternalEmbed(request: Request, env: WorkerSecretsEnv): Pro
       ? (body as { text: unknown[] }).text
       : null;
   if (!texts || texts.length !== 1 || typeof texts[0] !== "string") {
-    return new Response(JSON.stringify({ error: "Expected {\"text\": [\"<single query>\"]}" }), {
+    return new Response(JSON.stringify({ error: 'Expected {"text": ["<single query>"]}' }), {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
@@ -122,8 +182,11 @@ async function handleInternalEmbed(request: Request, env: WorkerSecretsEnv): Pro
     });
   }
 
-  const cacheKeyHash = await sha256Hex(normalized.toLowerCase());
-  const cacheUrl = new URL(`https://embed-cache.internal/${cacheKeyHash}`);
+  // Include model name in cache key and key against the active zone origin so
+  // Cloudflare caches.default works on the custom domain (mcp.spicy-regs.dev).
+  const reqUrl = new URL(request.url);
+  const cacheKeyHash = await sha256Hex(`${EMBED_MODEL}\0${normalized.toLowerCase()}`);
+  const cacheUrl = new URL(`/v2/_internal/embed-cache/${cacheKeyHash}`, reqUrl.origin);
   const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
   const cache = caches.default;
   const cached = await cache.match(cacheKey);
@@ -134,8 +197,46 @@ async function handleInternalEmbed(request: Request, env: WorkerSecretsEnv): Pro
     });
   }
 
-  const aiResult = await env.AI.run(EMBED_MODEL, { text: [normalized] });
-  const payload = JSON.stringify(aiResult);
+  const rawLimit = Number(env.SPICY_REGS_DAILY_NEURON_BUDGET || DEFAULT_DAILY_NEURON_BUDGET);
+  const dailyLimit = Number.isFinite(rawLimit) && rawLimit >= 0 ? Math.floor(rawLimit) : DEFAULT_DAILY_NEURON_BUDGET;
+  const neurons = estimateQueryNeurons(normalized);
+  const budgetStub = env.EMBED_BUDGET.get(env.EMBED_BUDGET.idFromName("global"));
+  const budgetRes = await budgetStub.consume(neurons, dailyLimit);
+  if (!budgetRes.allowed) {
+    return new Response(
+      JSON.stringify({
+        error: "daily_neuron_budget_exceeded",
+        used: budgetRes.used,
+        limit: budgetRes.limit,
+      }),
+      { status: 429, headers: { "Content-Type": "application/json" } },
+    );
+  }
+
+  let aiResult: unknown;
+  try {
+    aiResult = await env.AI.run(EMBED_MODEL, { text: [normalized] });
+  } catch {
+    ctx.waitUntil(budgetStub.refund(neurons));
+    return new Response(JSON.stringify({ error: "embedding_provider_error" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const data =
+    typeof aiResult === "object" && aiResult !== null && Array.isArray((aiResult as { data?: unknown }).data)
+      ? (aiResult as { data: unknown[] }).data
+      : null;
+  if (!data || !Array.isArray(data[0]) || data[0].length !== EMBED_DIMS) {
+    ctx.waitUntil(budgetStub.refund(neurons));
+    return new Response(JSON.stringify({ error: "invalid_embedding_response" }), {
+      status: 502,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const payload = JSON.stringify({ data: [data[0]] });
   const response = new Response(payload, {
     status: 200,
     headers: {
@@ -144,15 +245,16 @@ async function handleInternalEmbed(request: Request, env: WorkerSecretsEnv): Pro
       "X-Embed-Cache": "MISS",
     },
   });
-  await cache.put(cacheKey, response.clone());
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
   return response;
 }
 
 export default {
-  async fetch(request: Request, env: WorkerSecretsEnv): Promise<Response> {
-    const { pathname } = new URL(request.url);
-    if (pathname === "/_internal/embed") {
-      return handleInternalEmbed(request, env);
+  async fetch(request: Request, env: WorkerSecretsEnv, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+    if (pathname === "/v2/_internal/embed") {
+      return handleInternalEmbed(request, env, ctx);
     }
     if (
       pathname === "/v2/mcp" ||
@@ -160,7 +262,18 @@ export default {
       pathname === "/" ||
       pathname === "/icon.png"
     ) {
-      return getContainer(env.MCP_CONTAINER).fetch(request);
+      // Normalize trailing slash on /v2/mcp/ so POST requests never suffer a 307 redirect.
+      const forwarded =
+        pathname === "/v2/mcp/"
+          ? new Request(new URL("/v2/mcp" + url.search, url.origin).toString(), request)
+          : request;
+      const rawInstances = Number(env.MCP_CONTAINER_INSTANCES || DEFAULT_CONTAINER_INSTANCES);
+      const instances =
+        Number.isFinite(rawInstances) && rawInstances >= 1
+          ? Math.min(MAX_CONTAINER_INSTANCES, Math.floor(rawInstances))
+          : DEFAULT_CONTAINER_INSTANCES;
+      const container = await getRandom(env.MCP_CONTAINER, instances);
+      return container.fetch(forwarded);
     }
     return new Response("Not found", { status: 404 });
   },

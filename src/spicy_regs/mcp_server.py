@@ -948,7 +948,7 @@ def _register_tools(mcp: FastMCP) -> None:
             "base_url": R2_BASE_URL,
             "tables": list(TABLES),
         }
-        if serenedb.is_configured():
+        if _use_serenedb():
             payload["search_corpora"] = sorted(serenedb.SEARCH_CORPORA)
         return payload
 
@@ -1003,7 +1003,7 @@ def _register_tools(mcp: FastMCP) -> None:
                 return {"error": f"query_sql is read-only; refusing {disallowed} statement"}
             client = serenedb.get_client()
             with _query_timeout(client):
-                res = client.execute_query(sql, max_rows=max_rows)
+                res = client.execute_query(sql, max_rows=max_rows, wrap_limit=True)
                 columns = [desc[0] for desc in res.description] if res.description else []
                 rows = res.fetchall()
             result_rows = [{col: _jsonify(val) for col, val in zip(columns, row)} for row in rows]
@@ -1084,7 +1084,7 @@ def _register_tools(mcp: FastMCP) -> None:
         with _query_timeout(cursor):
             return _get_rule_text(cursor, document, section, offset, max_chars, publication_date=publication_date)
 
-    if serenedb.is_configured():
+    if _use_serenedb():
 
         @mcp.tool()
         @_observed("action")
@@ -1200,7 +1200,7 @@ def _register_tools(mcp: FastMCP) -> None:
 
 
 def build_server() -> FastMCP:
-    instructions = INSTRUCTIONS_SERENEDB if serenedb.is_configured() else INSTRUCTIONS
+    instructions = INSTRUCTIONS_SERENEDB if _use_serenedb() else INSTRUCTIONS
     mcp = FastMCP("spicy-regs", instructions=instructions, icons=ICONS)
     _register_tools(mcp)
     return mcp
@@ -1255,7 +1255,7 @@ def _register_landing_page(mcp: FastMCP) -> None:
 
 
 def build_app(mcp_path: str | None = None):
-    instructions = INSTRUCTIONS_SERENEDB if serenedb.is_configured() else INSTRUCTIONS
+    instructions = INSTRUCTIONS_SERENEDB if _use_serenedb() else INSTRUCTIONS
     mcp = FastMCP(
         "spicy-regs",
         instructions=instructions,

@@ -141,3 +141,82 @@ def test_verify_encoder_parity_checks_cosine_threshold():
     )
     assert bad["passed"] is False
     assert bad["min_cosine"] == pytest.approx(0.0)
+
+
+def test_build_deduped_chunks_preserves_cross_docket_attribution_and_reuses_vectors(tmp_path):
+    in_path = tmp_path / "comments.parquet"
+    out_path = tmp_path / "comments_chunks_embeddings.parquet"
+    pl.DataFrame(
+        {
+            "comment_id": ["EPA-1", "EPA-2", "FDA-1"],
+            "docket_id": ["EPA-2026-0001", "EPA-2026-0001", "FDA-2026-0009"],
+            "agency_code": ["EPA", "EPA", "FDA"],
+            "posted_date": ["2026-06-01", "2026-06-02", "2026-06-03"],
+            "title": ["Comment A", "Comment B", "Comment C"],
+            "comment": [
+                "Identical boilerplate comment text.",
+                "Identical boilerplate comment text.",
+                "Identical boilerplate comment text.",
+            ],
+            "text_content": [None, None, None],
+        }
+    ).write_parquet(in_path)
+
+    encoded: list[str] = []
+
+    def fake_encode(texts: list[str]) -> list[list[float]]:
+        encoded.extend(texts)
+        return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+    stats = embed.embed_parquet(in_path, out_path, "comments", fake_encode, dims=4, batch_size=8)
+    # Two attributed chunks (one per docket/agency) but the encoder was called only ONCE!
+    assert stats["total_chunks"] == 2
+    assert stats["newly_embedded"] == 1
+    assert len(encoded) == 1
+
+    table = pq.read_table(out_path).to_pylist()
+    by_agency = {row["agency_code"]: row for row in table}
+    assert by_agency["EPA"]["docket_id"] == "EPA-2026-0001"
+    assert by_agency["EPA"]["submission_count"] == 2
+    assert by_agency["FDA"]["docket_id"] == "FDA-2026-0009"
+    assert by_agency["FDA"]["submission_count"] == 1
+    assert by_agency["EPA"]["chunk_id"] != by_agency["FDA"]["chunk_id"]
+
+
+def test_fcc_docket_json_normalization_and_large_overlap_progress():
+    chunks = embed.build_deduped_chunks(
+        [
+            {
+                "id_submission": "12345",
+                "proceeding_names_json": '["17-108", "23-100"]',
+                "date_received": "2026-05-01T12:00:00Z",
+                "text_data": "Support open internet broadband rules.",
+            }
+        ],
+        "fcc_filings",
+    )
+    assert len(chunks) == 1
+    assert chunks[0]["agency_code"] == "FCC"
+    assert chunks[0]["docket_id"] == "17-108"
+
+    # Large overlap (>= max_chars // 2) must still advance cleanly without O(N) blowup
+    long_text = "word " * 400
+    pieces = embed.chunk_text(long_text, max_chars=200, overlap_chars=180)
+    assert len(pieces) < 40
+
+
+def test_embed_parquet_raises_on_truncated_encoder_response(tmp_path):
+    in_path = tmp_path / "dockets.parquet"
+    out_path = tmp_path / "out.parquet"
+    pl.DataFrame(
+        {
+            "docket_id": ["D-1", "D-2"],
+            "agency_code": ["EPA", "FDA"],
+            "title": ["Rule One", "Rule Two"],
+            "abstract": ["Abstract one", "Abstract two"],
+            "modify_date": ["2026-01-01", "2026-01-02"],
+        }
+    ).write_parquet(in_path)
+
+    with pytest.raises(RuntimeError, match="returned 1 vectors for batch of 2"):
+        embed.embed_parquet(in_path, out_path, "dockets", lambda _: [[1.0, 0.0, 0.0, 0.0]], dims=4, batch_size=2)

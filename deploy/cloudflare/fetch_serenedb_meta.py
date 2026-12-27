@@ -3,8 +3,9 @@
 
 Fetches ``serenedb/latest.json`` and the immutable ``meta.tar.zst`` (~5–50 KiB)
 from the private ``R2_SERENEDB_BUCKET`` using stdlib AWS SigV4 + ``httpx``,
-verifies the SHA-256 checksum, and extracts into ``SERENEDB_DATA_DIR`` so
-``serened --require_existing`` boots in <1s without pulling boto3 into the image.
+verifies manifest fields, download size cap, and SHA-256 checksum, then safely
+extracts via ``zstd -dc`` + ``tarfile(..., filter="data")`` into a staging
+directory before atomically populating ``SERENEDB_DATA_DIR``.
 """
 
 from __future__ import annotations
@@ -13,8 +14,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -22,10 +27,35 @@ from urllib.parse import quote, urlparse
 import httpx
 
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+MAX_META_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB ceiling (typical meta.tar.zst is 5-50 KiB)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _sign(key: bytes, msg: str) -> bytes:
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _normalize_endpoint(endpoint: str) -> tuple[str, str]:
+    parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+    scheme = (parsed.scheme or "https").lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("R2 endpoint must not embed credentials")
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError(f"Invalid R2 endpoint: {endpoint!r}")
+    if scheme == "http" and hostname not in _LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing plaintext HTTP R2 endpoint for non-loopback host {hostname!r}")
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Invalid R2 endpoint scheme: {scheme!r}")
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    if ":" in hostname and not hostname.startswith("["):
+        host_fmt = f"[{hostname}]"
+    else:
+        host_fmt = hostname
+    canonical_host = f"{host_fmt}:{port}" if (port is not None and port != default_port) else host_fmt
+    return scheme, canonical_host
 
 
 def sign_s3_get(
@@ -39,11 +69,7 @@ def sign_s3_get(
     now: datetime | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Build a path-style SigV4-signed URL and headers for an S3/R2 GET request."""
-    parsed = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
-    host = parsed.netloc
-    scheme = parsed.scheme or "https"
-    if scheme not in ("https", "http") or not host:
-        raise ValueError(f"Invalid R2 endpoint: {endpoint!r}")
+    scheme, host = _normalize_endpoint(endpoint)
 
     clean_key = key.lstrip("/")
     encoded_path = "/" + quote(bucket, safe="-_.~") + "/" + quote(clean_key, safe="/-_.~")
@@ -78,18 +104,78 @@ def sign_s3_get(
     return f"{scheme}://{host}{encoded_path}", headers
 
 
-def _r2_get_bytes(endpoint: str, bucket: str, key: str, access_key: str, secret_key: str) -> bytes:
-    url, headers = sign_s3_get(
-        endpoint=endpoint,
-        bucket=bucket,
-        key=key,
-        access_key_id=access_key,
-        secret_access_key=secret_key,
+def _r2_get_bytes(
+    endpoint: str,
+    bucket: str,
+    key: str,
+    access_key: str,
+    secret_key: str,
+    *,
+    max_bytes: int = MAX_META_ARCHIVE_BYTES,
+    retries: int = 4,
+) -> bytes:
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        url, headers = sign_s3_get(
+            endpoint=endpoint,
+            bucket=bucket,
+            key=key,
+            access_key_id=access_key,
+            secret_access_key=secret_key,
+        )
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                with client.stream("GET", url, headers=headers) as resp:
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
+                        time.sleep(min(2.0**attempt, 8.0))
+                        continue
+                    resp.raise_for_status()
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise RuntimeError(f"Object {key!r} exceeds maximum allowed size ({max_bytes} bytes)")
+                    return bytes(buf)
+        except (httpx.TransportError, httpx.TimeoutException) as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(min(2.0**attempt, 8.0))
+                continue
+            raise
+    raise RuntimeError(f"Failed to fetch {key!r} after {retries} attempts: {last_exc}")
+
+
+def _validate_meta_key(meta_key: str) -> str:
+    if (
+        not meta_key.startswith("serenedb/")
+        or not meta_key.endswith(".tar.zst")
+        or "\\" in meta_key
+        or ".." in meta_key.split("/")
+    ):
+        raise RuntimeError(f"Unsafe manifest meta_key: {meta_key!r}")
+    return meta_key
+
+
+def _safe_extract_tar_zst(archive_path: Path, staging_dir: Path) -> None:
+    """Decompress zstd archive and extract safely using Python's ``filter='data'``."""
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        ["zstd", "-dc", str(archive_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    with httpx.Client(timeout=30.0) as client:
-        resp = client.get(url, headers=headers)
-        resp.raise_for_status()
-        return resp.content
+    assert proc.stdout is not None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+            tar.extractall(path=staging_dir, filter="data")
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"zstd decompression failed (rc={rc}): {stderr.strip()}")
 
 
 def bootstrap_data_dir(
@@ -101,27 +187,50 @@ def bootstrap_data_dir(
     secret_key: str,
     manifest_key: str = "serenedb/latest.json",
 ) -> dict[str, object]:
-    """Fetch latest.json + meta.tar.zst, verify SHA-256, and extract into ``data_dir``."""
-    raw_manifest = _r2_get_bytes(endpoint, bucket, manifest_key, access_key, secret_key)
+    """Fetch latest.json + meta.tar.zst, verify SHA-256, and atomically populate ``data_dir``."""
+    raw_manifest = _r2_get_bytes(endpoint, bucket, manifest_key, access_key, secret_key, max_bytes=1024 * 1024)
     manifest = json.loads(raw_manifest.decode("utf-8"))
-    if manifest.get("format") != "spicy-regs-serenedb-index/1":
-        raise RuntimeError(f"Unsupported manifest format: {manifest.get('format')!r}")
+    if not isinstance(manifest, dict) or manifest.get("format") != "spicy-regs-serenedb-index/1":
+        raise RuntimeError(
+            f"Unsupported manifest format: {manifest.get('format') if isinstance(manifest, dict) else None!r}"
+        )
 
-    meta_key = str(manifest["meta_key"])
-    expected_sha = str(manifest["meta_sha256"]).lower()
+    meta_key = _validate_meta_key(str(manifest.get("meta_key", "")))
+    expected_sha = str(manifest.get("meta_sha256", "")).lower()
+    if not _SHA256_RE.fullmatch(expected_sha):
+        raise RuntimeError(f"Invalid manifest meta_sha256: {expected_sha!r}")
+
     archive_bytes = _r2_get_bytes(endpoint, bucket, meta_key, access_key, secret_key)
     actual_sha = hashlib.sha256(archive_bytes).hexdigest()
     if actual_sha != expected_sha:
         raise RuntimeError(f"SHA-256 mismatch for {meta_key}: expected {expected_sha}, got {actual_sha}")
 
-    data_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = data_dir.parent / "serenedb_meta.tar.zst"
+    data_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = data_dir.parent / f".{data_dir.name}.staging-{os.getpid()}"
+    archive_path = data_dir.parent / f".{data_dir.name}.meta-{os.getpid()}.tar.zst"
+    shutil.rmtree(staging_dir, ignore_errors=True)
     archive_path.write_bytes(archive_bytes)
     try:
-        subprocess.run(
-            ["tar", "--zstd", "-xf", str(archive_path), "-C", str(data_dir)],
-            check=True,
-        )
+        _safe_extract_tar_zst(archive_path, staging_dir)
+        if not ((staging_dir / "global").exists() or (staging_dir / "PG_VERSION").exists()):
+            raise RuntimeError("Extracted SereneDB metadata archive is missing expected catalog files")
+        (staging_dir / ".ready").write_text(f"{manifest.get('version', '')}\n", encoding="utf-8")
+
+        # Populate existing mountpoint atomically or replace empty dir cleanly
+        if data_dir.exists():
+            for child in list(data_dir.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            for child in list(staging_dir.iterdir()):
+                shutil.move(str(child), str(data_dir / child.name))
+            staging_dir.rmdir()
+        else:
+            staging_dir.replace(data_dir)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
     finally:
         archive_path.unlink(missing_ok=True)
     return manifest
@@ -129,7 +238,7 @@ def bootstrap_data_dir(
 
 def main() -> int:
     data_dir = Path(os.environ.get("SERENEDB_DATA_DIR", "/var/lib/serenedb"))
-    if (data_dir / "global").exists() or (data_dir / "wal").exists():
+    if (data_dir / ".ready").exists() or ((data_dir / "PG_VERSION").exists() and (data_dir / "global").exists()):
         print(f"fetch_serenedb_meta: {data_dir} already initialized; skipping fetch", flush=True)
         return 0
 

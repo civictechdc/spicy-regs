@@ -4,18 +4,20 @@
 # stays completely untouched during parallel /v2/mcp validation and cutover.
 #
 # Architecture:
+#   - Runs strictly as non-root user `serenedb` (UID 999).
 #   - On cold start (<1s), start-v2.sh fetches serenedb/latest.json + meta.tar.zst
 #     (~5-50 KiB) from private R2 using read-only credentials (zero boto3),
-#     extracts to /var/lib/serenedb, and starts serened strictly on 127.0.0.1:7890
-#     with --require_existing.
+#     verifies SHA-256, extracts atomically with tarfile(filter="data"), and starts
+#     serened strictly on 127.0.0.1:7890 with --require_existing.
 #   - FastMCP (uvicorn on $PORT=8080) queries serened over localhost using the
 #     hardened spicy_mcp_ro role while index segments stay in R2 (lazy 128 KiB
-#     block cache via sdb_external_file_cache).
+#     block cache bounded by --max_temp_directory_size).
 FROM serenedb/serenedb:26.12.1
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    HOME=/tmp \
     PATH="/opt/venv/bin:${PATH}"
 
 USER root
@@ -46,7 +48,10 @@ RUN /opt/venv/bin/pip install --no-deps .
 COPY deploy/cloudflare/fetch_serenedb_meta.py /app/fetch_serenedb_meta.py
 COPY deploy/cloudflare/start-v2.sh /app/start-v2.sh
 RUN chmod +x /app/start-v2.sh /app/fetch_serenedb_meta.py \
-    && mkdir -p /var/lib/serenedb
+    && mkdir -p /var/lib/serenedb \
+    && chown -R serenedb:serenedb /var/lib/serenedb /app
+
+USER serenedb
 
 ENV PORT=8080 \
     SERENEDB_DATA_DIR=/var/lib/serenedb \

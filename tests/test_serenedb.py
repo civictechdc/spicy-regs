@@ -45,9 +45,13 @@ class _FakeConn:
     def __init__(self, cursor: _FakeCursor) -> None:
         self._cursor = cursor
         self.closed = False
+        self.rollbacks = 0
 
     def cursor(self) -> _FakeCursor:
         return self._cursor
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
 
     def close(self) -> None:
         self.closed = True
@@ -111,6 +115,8 @@ def test_resolve_sql_backend_rejects_serenedb_without_dsn(monkeypatch):
         "EXPLAIN SELECT count(*) FROM dockets",
         "/* leading /* nested */ comment */ SELECT 'SET statement_timeout=0; DROP TABLE x'",
         "SELECT $$DROP TABLE comments; SET statement_timeout = '0'$$ AS literal_text",
+        "SELECT E'escaped \\' quote; SET statement_timeout = 0' AS esc_text",
+        "SELECT $é$safe non-ascii dollar quote; DROP TABLE x$é$ AS u_text",
         "SELECT 1 -- SET statement_timeout = 0",
     ],
 )
@@ -125,6 +131,17 @@ def test_first_disallowed_statement_allows_read_queries(sql):
         ("RESET ALL", "RESET"),
         ("SELECT 1; SET statement_timeout = '0'", "SET"),
         ("SELECT 1; DROP TABLE comments", "DROP"),
+        ("SELECT 1; SELECT 2", "MULTIPLE_STATEMENTS"),
+        ("SELECT E'\\''; SET statement_timeout = 0; SELECT 1", "SET"),
+        ("SELECT $é$ ' $é$; SET statement_timeout = 0", "SET"),
+        ("SELECT set_config('statement_timeout', '0', false)", "SET_CONFIG"),
+        ("SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)", "SET_CONFIG"),
+        ("SELECT \"set_config\"('statement_timeout', '0', false)", "SET_CONFIG"),
+        ("SELECT pg_terminate_backend(12345)", "PG_TERMINATE_BACKEND"),
+        ("SELECT lo_import('/etc/passwd')", "LO_IMPORT"),
+        ("SELECT 'unclosed string", "UNCLOSED_LITERAL"),
+        ("SELECT /* unclosed comment", "UNCLOSED_LITERAL"),
+        ("SELECT $tag$ unclosed dollar", "UNCLOSED_LITERAL"),
         ("COPY (SELECT 1) TO '/tmp/x.csv'", "COPY"),
         ("CREATE TEMP TABLE t AS SELECT 1", "CREATE"),
         ("INSERT INTO dockets VALUES ('x')", "INSERT"),
@@ -140,9 +157,44 @@ def test_first_disallowed_statement_blocks_writes_and_set(sql, expected):
 
 
 def test_adapt_placeholders_converts_qmark_and_escapes_percent_outside_literals():
-    sql = "SELECT * FROM documents WHERE docket_id = ? AND title ILIKE '%water?%' AND fr_doc_num = ?"
+    sql = "SELECT * FROM documents WHERE docket_id = ? AND title ILIKE '%water?%' AND note = E'\\'?' AND tag = $é$?$é$ AND fr_doc_num = ?"
     adapted = serenedb.adapt_placeholders(sql)
-    assert adapted == "SELECT * FROM documents WHERE docket_id = %s AND title ILIKE '%%water?%%' AND fr_doc_num = %s"
+    assert (
+        adapted
+        == "SELECT * FROM documents WHERE docket_id = %s AND title ILIKE '%%water?%%' AND note = E'\\'?' AND tag = $é$?$é$ AND fr_doc_num = %s"
+    )
+
+
+def test_wrap_bounded_query_bounds_row_queries_and_leaves_metadata_unwrapped():
+    assert serenedb.wrap_bounded_query("SELECT * FROM comments;", 25) == (
+        "SELECT * FROM (\nSELECT * FROM comments\n) AS _mcp_bounded LIMIT 25"
+    )
+    assert serenedb.wrap_bounded_query("FROM dockets -- comment", 10) == (
+        "SELECT * FROM (\nFROM dockets -- comment\n) AS _mcp_bounded LIMIT 10"
+    )
+    assert serenedb.wrap_bounded_query("WITH c AS (SELECT 1) SELECT * FROM c;", 5).endswith(") AS _mcp_bounded LIMIT 5")
+    assert serenedb.wrap_bounded_query("DESCRIBE dockets", 25) == "DESCRIBE dockets"
+    assert serenedb.wrap_bounded_query("EXPLAIN SELECT 1", 25) == "EXPLAIN SELECT 1"
+    assert serenedb.wrap_bounded_query("SHOW TABLES", 25) == "SHOW TABLES"
+
+
+def test_client_enforces_tx_guard_and_skips_percent_escape_without_params():
+    cur = _FakeCursor([([], []), ([], []), (["v"], [("%literal%",)])])
+    conn = _FakeConn(cur)
+    client = serenedb.SereneDBClient(
+        "postgresql://ro@127.0.0.1:7890/postgres",
+        statement_timeout_ms=5000,
+        connect_fn=lambda _: conn,
+        enforce_tx_guard=True,
+    )
+    res = client.execute("SELECT '%literal%' AS v")
+    assert res.fetchall() == [("%literal%",)]
+    assert [sql for sql, _ in cur.executed] == [
+        "BEGIN TRANSACTION READ ONLY",
+        "SET LOCAL statement_timeout = '5000ms'",
+        "SELECT '%literal%' AS v",
+    ]
+    assert conn.rollbacks == 1
 
 
 # --- QueryEmbedder: 4-layer bot protection -----------------------------------
@@ -271,6 +323,89 @@ def test_semantic_search_degrades_to_bm25_when_workers_ai_errors():
 
     assert result["semantic_fallback"] == "bm25_encoder_unavailable"
     assert result["result_count"] == 1
+    # Failed encoder must NOT consume daily neuron budget
+    assert embedder.budget.snapshot()["used"] == 0
+
+
+def test_workers_ai_null_result_and_429_budget_error(monkeypatch):
+    monkeypatch.setenv("SPICY_REGS_EMBED_URL", "https://mcp.spicy-regs.dev/v2/_internal/embed")
+    monkeypatch.setenv("SPICY_REGS_EMBED_SECRET", "tok")
+    req = httpx.Request("POST", "https://mcp.spicy-regs.dev/v2/_internal/embed")
+
+    class _FakeHttp:
+        def __init__(self, resp: httpx.Response) -> None:
+            self._resp = resp
+
+        def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+            return self._resp
+
+    monkeypatch.setattr(
+        serenedb,
+        "_get_embed_http_client",
+        lambda: _FakeHttp(httpx.Response(200, json={"result": None, "success": False}, request=req)),
+    )
+    with pytest.raises(serenedb.EmbeddingUnavailableError):
+        serenedb._call_workers_ai_embed("PFAS")
+
+    monkeypatch.setattr(
+        serenedb,
+        "_get_embed_http_client",
+        lambda: _FakeHttp(httpx.Response(429, json={"error": "daily_neuron_budget_exceeded"}, request=req)),
+    )
+    with pytest.raises(serenedb.EmbeddingBudgetExceeded):
+        serenedb._call_workers_ai_embed("PFAS")
+
+
+def test_search_corpus_filter_scoping_and_crb_docket_and_fcc_until():
+    # Single corpus with unsupported filter raises ValueError instead of returning unfiltered rows
+    with pytest.raises(ValueError, match="does not support filtering by agency_code"):
+        serenedb.build_fts_query(serenedb.SEARCH_CORPORA["federal_register"], "PFAS", agency_code="EPA")
+    with pytest.raises(ValueError, match="does not support filtering by since_date"):
+        serenedb.build_fts_query(serenedb.SEARCH_CORPORA["fdic_comments"], "capital", since_date="2025-01-01")
+
+    # CRB dockets with spaces & parens are accepted, and FCC until_date appends T23:59:59Z
+    crb_sql, crb_params = serenedb.build_fts_query(
+        serenedb.SEARCH_CORPORA["crb_filings"], "webcasting", docket_id="25-CRB-0013-PR (2028-2032)"
+    )
+    assert '"docket_number" = %s' in crb_sql
+    assert "25-CRB-0013-PR (2028-2032)" in crb_params
+
+    _, fcc_params = serenedb.build_fts_query(
+        serenedb.SEARCH_CORPORA["fcc_filings"], "broadband", until_date="2026-06-01"
+    )
+    assert "2026-06-01T23:59:59Z" in fcc_params
+
+    # Fan-out with agency_code="EPA" skips federal_register and non-EPA fixed-agency corpora
+    cur = _FakeCursor([(["id", "bm25_score"], []) for _ in range(4)])
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    res = serenedb.search_corpus(client, "PFAS", corpus="all", agency_code="EPA", limit=10)
+    queried_indexes = [sql.split("FROM ")[1].split(" ")[0] for sql, _ in cur.executed]
+    assert set(queried_indexes) == {"idx_comments", "idx_dockets", "idx_documents", "idx_state_comments"}
+    assert "federal_register" in res["skipped_corpora"]
+
+    # limit > 100 is rejected even on corpus="all"
+    with pytest.raises(ValueError, match="limit must be between 1 and 100"):
+        serenedb.search_corpus(client, "PFAS", corpus="all", limit=200)
+
+
+def test_semantic_search_degrades_cleanly_when_vector_index_missing(monkeypatch):
+    cur = _FakeCursor(
+        [
+            (
+                ["docket_id", "agency_code", "title", "docket_type", "modify_date", "rin", "bm25_score"],
+                [("EPA-2025-0001", "EPA", "PFAS Rule", "Rulemaking", "2026-01-01", "2040-AF15", 3.5)],
+            )
+        ]
+    )
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    monkeypatch.setattr(client, "has_vector_index", lambda **_: False)
+    calls: list[str] = []
+    embedder = serenedb.QueryEmbedder(lambda q: calls.append(q) or _unit_vec(), daily_neuron_budget=100)
+
+    res = serenedb.semantic_search(client, embedder, "PFAS", corpus="dockets", mode="hybrid", limit=5)
+    assert res["semantic_fallback"] == "bm25_vector_index_not_built"
+    assert calls == []  # zero Workers AI neurons burned when index is absent
+    assert res["result_count"] == 1
 
 
 # --- Declarative bootstrap SQL renderer -------------------------------------
@@ -310,20 +445,40 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert 'GRANT SELECT ON public."vec_chunks" TO spicy_mcp_ro' in joined
 
 
-def test_render_bootstrap_sql_supports_separate_private_tablespace_bucket():
+def test_render_bootstrap_sql_supports_separate_private_tablespace_bucket_and_ephemeral_rw_secret():
     stmts = serenedb.render_bootstrap_sql(
         tables=("dockets",),
         r2_bucket="spicy-regs",
         tablespace_bucket="spicy-regs-serenedb",
         r2_endpoint_host="acct.r2.cloudflarestorage.com",
-        r2_access_key_id="kid",
-        r2_secret_access_key="sec",
+        r2_access_key_id="ro-kid",
+        r2_secret_access_key="ro-sec",
+        rw_access_key_id="rw-kid",
+        rw_secret_access_key="rw-sec",
         tablespace_prefix="serenedb/v2026-12-27",
+        ro_password="strong-ro-password",
         corpora=("dockets",),
     )
     joined = "\n".join(stmts)
+    assert stmts[0].startswith("CREATE SECRET r2_build_s3 (")
+    assert "DROP SECRET r2_build_s3" in joined
+    assert "CREATE PERSISTENT SECRET r2_s3_secret (" in joined
+    assert "KEY_ID 'ro-kid'" in joined
     assert "CREATE TABLESPACE r2_idx LOCATION 's3://spicy-regs-serenedb/serenedb/v2026-12-27'" in joined
     assert "read_parquet('s3://spicy-regs/dockets.parquet')" in joined
+    assert "ALTER ROLE postgres NOLOGIN" in joined
+    assert stmts[-1] == "CHECKPOINT"
+
+    with pytest.raises(ValueError, match="ro_password must be non-empty"):
+        serenedb.render_bootstrap_sql(
+            tables=("dockets",),
+            r2_bucket="spicy-regs",
+            r2_endpoint_host="acct.r2.cloudflarestorage.com",
+            r2_access_key_id="ro-kid",
+            r2_secret_access_key="ro-sec",
+            ro_password="",
+            corpora=("dockets",),
+        )
 
 
 def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
@@ -342,7 +497,7 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
 
     url, headers = mod.sign_s3_get(
-        endpoint="https://acct.r2.cloudflarestorage.com",
+        endpoint="https://ACCT.R2.CloudflareStorage.com:443",
         bucket="spicy-regs-serenedb",
         key="serenedb/latest.json",
         access_key_id="AKID",
@@ -350,7 +505,25 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
         now=datetime(2026, 12, 27, 0, 0, 0, tzinfo=timezone.utc),
     )
     assert url == "https://acct.r2.cloudflarestorage.com/spicy-regs-serenedb/serenedb/latest.json"
+    assert headers["Host"] == "acct.r2.cloudflarestorage.com"
     assert headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKID/20261227/auto/s3/aws4_request")
+
+    with pytest.raises(ValueError, match="plaintext HTTP"):
+        mod.sign_s3_get(
+            endpoint="http://acct.r2.cloudflarestorage.com",
+            bucket="b",
+            key="k",
+            access_key_id="AK",
+            secret_access_key="SK",
+        )
+    with pytest.raises(ValueError, match="credentials"):
+        mod.sign_s3_get(
+            endpoint="https://user:pass@acct.r2.cloudflarestorage.com",
+            bucket="b",
+            key="k",
+            access_key_id="AK",
+            secret_access_key="SK",
+        )
 
     # Build a real tiny .tar.zst and verify bootstrap_data_dir checks SHA-256 and extracts cleanly
     src = tmp_path / "src_meta"
@@ -367,7 +540,7 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
         "meta_bytes": len(tar_bytes),
     }
 
-    def fake_get(endpoint, bucket, key, ak, sk):
+    def fake_get(endpoint, bucket, key, ak, sk, **kwargs):
         if key == "serenedb/latest.json":
             return json.dumps(manifest).encode()
         return tar_bytes
@@ -383,12 +556,25 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
     )
     assert restored["version"] == "v1"
     assert (dest / "global" / "marker.txt").read_text() == "ok"
+    assert (dest / ".ready").exists()
+
+    # Unsafe meta_key traversal must fail closed
+    bad_manifest = dict(manifest, meta_key="serenedb/../evil.tar.zst")
+    monkeypatch.setattr(mod, "_r2_get_bytes", lambda ep, b, k, ak, sk, **kw: json.dumps(bad_manifest).encode())
+    with pytest.raises(RuntimeError, match="Unsafe manifest meta_key"):
+        mod.bootstrap_data_dir(
+            data_dir=tmp_path / "bad_key",
+            endpoint="https://acct.r2.cloudflarestorage.com",
+            bucket="spicy-regs-serenedb",
+            access_key="AKID",
+            secret_key="SECRET",
+        )
 
     # Tampered bytes must fail closed on SHA-256 mismatch
     monkeypatch.setattr(
         mod,
         "_r2_get_bytes",
-        lambda ep, b, k, ak, sk: json.dumps(manifest).encode() if k.endswith(".json") else b"tampered",
+        lambda ep, b, k, ak, sk, **kw: json.dumps(manifest).encode() if k.endswith(".json") else b"tampered",
     )
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         mod.bootstrap_data_dir(
@@ -400,7 +586,7 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
         )
 
 
-def test_build_serenedb_index_refuses_public_bucket(monkeypatch):
+def test_build_serenedb_index_security_guards(tmp_path, monkeypatch):
     import importlib.util
     from pathlib import Path
 
@@ -414,5 +600,49 @@ def test_build_serenedb_index_refuses_public_bucket(monkeypatch):
 
     monkeypatch.setenv("R2_BUCKET_NAME", "spicy-regs")
     monkeypatch.setenv("R2_SERENEDB_BUCKET", "spicy-regs")
-    rc = mod.main(["--admin-dsn", "postgresql://postgres:pw@127.0.0.1:7890/postgres"])
-    assert rc == 2
+    assert mod.main(["--admin-dsn", "postgresql://postgres:pw@127.0.0.1:7890/postgres"]) == 2
+
+    # Rejects unsafe --version even under --archive-only
+    monkeypatch.setenv("R2_SERENEDB_BUCKET", "spicy-regs-serenedb")
+    assert mod.main(["--archive-only", "--version", "../escape", "--data-dir", str(tmp_path)]) == 2
+
+    # Rejects missing R2_RO_* credentials on real build
+    monkeypatch.delenv("R2_RO_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("R2_RO_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setenv("SERENEDB_RO_PASSWORD", "strong-pw")
+    assert mod.main(["--admin-dsn", "postgresql://postgres:pw@127.0.0.1:7890/postgres", "--skip-upload"]) == 2
+
+    # Pre-archive binary scan aborts if forbidden RW secret bytes appear on disk
+    leaked_dir = tmp_path / "wal_leak"
+    leaked_dir.mkdir()
+    (leaked_dir / "000000").write_bytes(b"prefix RW_SUPER_SECRET_KEY suffix")
+    with pytest.raises(RuntimeError, match="forbidden secret R2_SECRET_ACCESS_KEY"):
+        mod.verify_no_leaked_secrets(leaked_dir, [("R2_SECRET_ACCESS_KEY", "RW_SUPER_SECRET_KEY")])
+
+    # _safe_statement_label never leaks any secret value
+    stmts = serenedb.render_bootstrap_sql(
+        tables=("dockets",),
+        r2_bucket="spicy-regs",
+        tablespace_bucket="spicy-regs-serenedb",
+        r2_endpoint_host="acct.r2.cloudflarestorage.com",
+        r2_access_key_id="RO_KEY_SECRET_123",
+        r2_secret_access_key="RO_VAL_SECRET_456",
+        rw_access_key_id="RW_KEY_SECRET_789",
+        rw_secret_access_key="RW_VAL_SECRET_000",
+        basin_uri="https://catalog.example/acct/b",
+        basin_warehouse="acct_b",
+        basin_token="BASIN_TOK_SECRET_XYZ",
+        ro_password="MY_RO_PASSWORD_999",
+        corpora=("dockets",),
+    )
+    for stmt in stmts:
+        label = mod._safe_statement_label(stmt)
+        for secret in (
+            "RO_KEY_SECRET_123",
+            "RO_VAL_SECRET_456",
+            "RW_KEY_SECRET_789",
+            "RW_VAL_SECRET_000",
+            "BASIN_TOK_SECRET_XYZ",
+            "MY_RO_PASSWORD_999",
+        ):
+            assert secret not in label

@@ -24,6 +24,9 @@ on:
       - '.github/workflows/deploy-mcp-v2.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-mcp-v2
   cancel-in-progress: false
@@ -44,11 +47,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
 
-      - name: Install dependencies
-        run: uv sync --locked
+      - name: Install dependencies (with serenedb extra)
+        run: uv sync --locked --extra serenedb
 
       - name: Run MCP & SereneDB unit tests
-        run: uv run pytest tests/test_mcp_server.py tests/test_serenedb.py
+        run: uv run --extra serenedb pytest tests/test_mcp_server.py tests/test_serenedb.py
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
