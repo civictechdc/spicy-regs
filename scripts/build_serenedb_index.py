@@ -44,6 +44,7 @@ from spicy_regs.serenedb import (
     DEFAULT_RO_ROLE,
     SEARCH_CORPORA,
     render_bootstrap_sql,
+    render_bootstrap_sql_dry_run,
 )
 from spicy_regs.sources import r2
 
@@ -429,27 +430,19 @@ def main(argv: list[str] | None = None) -> int:
     basin_namespace = os.environ.get("R2_CATALOG_NAMESPACE") or "default"
 
     if args.dry_run:
-        has_basin_token = bool(
-            os.environ.get("R2_RO_CATALOG_TOKEN", "").strip() or os.environ.get("R2_CATALOG_TOKEN", "").strip()
-        )
-        dry_run_statements = render_bootstrap_sql(
+        has_basin_cfg = bool(basin_uri and basin_warehouse)
+        dry_run_statements = render_bootstrap_sql_dry_run(
             tables=TABLES,
             r2_bucket=data_bucket,
             r2_endpoint_host=endpoint,
-            r2_access_key_id="<REDACTED_RO>",
-            r2_secret_access_key="<REDACTED_RO>",
-            rw_access_key_id="<REDACTED_RW>",
-            rw_secret_access_key="<REDACTED_RW>",
             tablespace_bucket=index_bucket,
             tablespace_prefix=tablespace_prefix,
             basin_uri=basin_uri,
             basin_warehouse=basin_warehouse,
-            basin_token="<REDACTED>" if has_basin_token else None,
+            include_basin=has_basin_cfg,
             basin_namespace=basin_namespace,
             embeddings_glob=args.embeddings_glob,
             ro_role=args.ro_role,
-            ro_password="<REDACTED>",
-            allow_empty_ro_password=args.allow_empty_ro_password,
             lock_superuser=True,
             ro_statement_timeout=args.ro_timeout,
             corpora=corpora,

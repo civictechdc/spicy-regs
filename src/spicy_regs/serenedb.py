@@ -1688,6 +1688,214 @@ def _validate_identifier(name: str, label: str) -> str:
     return name
 
 
+def _build_bootstrap_ddl(
+    *,
+    tables: Sequence[str],
+    r2_bucket: str,
+    r2_endpoint_host: str,
+    r2_id_lit: str,
+    r2_val_lit: str,
+    rw_id_lit: str | None = None,
+    rw_val_lit: str | None = None,
+    tablespace_bucket: str | None = None,
+    tablespace_prefix: str | None = None,
+    basin_uri: str | None = None,
+    basin_warehouse: str | None = None,
+    basin_auth_lit: str | None = None,
+    basin_namespace: str = "default",
+    embeddings_glob: str | None = None,
+    ro_role: str = DEFAULT_RO_ROLE,
+    ro_auth_lit: str | None = None,
+    lock_superuser: bool = True,
+    ro_statement_timeout: str = "60s",
+    corpora: Sequence[str] | None = None,
+    include_vector_index: bool = False,
+) -> list[str]:
+    _validate_identifier(ro_role, "ro_role")
+    _validate_identifier(basin_namespace, "basin_namespace")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", r2_bucket):
+        raise ValueError(f"Unsafe r2_bucket: {r2_bucket!r}")
+    idx_bucket = tablespace_bucket or r2_bucket
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", idx_bucket):
+        raise ValueError(f"Unsafe tablespace_bucket: {idx_bucket!r}")
+
+    use_ephemeral_rw = bool(rw_id_lit and rw_val_lit)
+    stmts: list[str] = []
+    if use_ephemeral_rw:
+        stmts.append(
+            "CREATE SECRET r2_build_s3 ("
+            f"TYPE s3, KEY_ID {rw_id_lit}, "
+            f"SECRET {rw_val_lit}, "
+            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
+            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
+        )
+    else:
+        stmts.append(
+            "CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret ("
+            f"TYPE s3, KEY_ID {r2_id_lit}, "
+            f"SECRET {r2_val_lit}, "
+            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
+            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
+        )
+
+    stmts.append(
+        "CREATE TEXT SEARCH DICTIONARY english_pos AS "
+        "split_text(case := 'lower') | normalize_tokens('en_US.UTF-8', accent := false) | stem_words('en') "
+        "WITH (frequency, position)"
+    )
+
+    ts_clause = ""
+    if tablespace_prefix:
+        clean_prefix = tablespace_prefix.strip("/")
+        if not clean_prefix or ".." in clean_prefix:
+            raise ValueError(f"Unsafe tablespace_prefix: {tablespace_prefix!r}")
+        stmts.append(f"CREATE TABLESPACE r2_idx LOCATION {_sql_quote(f's3://{idx_bucket}/{clean_prefix}')}")
+        ts_clause = " TABLESPACE r2_idx"
+
+    use_basin = bool(basin_uri and basin_warehouse and basin_auth_lit)
+    if use_basin:
+        stmts.append(
+            "CREATE SERVER r2_basin FOREIGN DATA WRAPPER iceberg_fdw OPTIONS ("
+            f"warehouse {_sql_quote(basin_warehouse or '')}, "
+            f"uri {_sql_quote(basin_uri or '')}, "
+            "authorization_type 'oauth2', "
+            f"token {basin_auth_lit})"
+        )
+
+    for table in tables:
+        _validate_identifier(table, "table")
+        if table == "comments" and use_basin:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f'SELECT * FROM r2_basin."{basin_namespace}"."comments" '
+                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY comment_id ORDER BY modify_date DESC NULLS LAST) = 1"
+            )
+        elif table == "dockets" and use_basin:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS SELECT * FROM r2_basin."{basin_namespace}"."dockets"'
+            )
+        elif table == "comments":
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/comments/agency/agency_code=*/part-0.parquet')}, hive_partitioning=false)"
+            )
+        else:
+            stmts.append(
+                f'CREATE OR REPLACE VIEW public."{table}" AS '
+                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/{table}.parquet')})"
+            )
+
+    selected_corpora = list(corpora) if corpora is not None else list(SEARCH_CORPORA)
+    for name in selected_corpora:
+        if name not in SEARCH_CORPORA:
+            raise ValueError(f"Unknown search corpus: {name!r}")
+        spec = SEARCH_CORPORA[name]
+        idx_cols = [*spec.exact_cols, *(f'"{c}" english_pos' for c in spec.text_cols)]
+        formatted_idx_cols = [f'"{c}"' if " " not in c else c for c in idx_cols]
+        include_cols = ", ".join(f'"{c}"' for c in spec.include_cols)
+        stmts.append(
+            f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
+            f"USING inverted ({', '.join(formatted_idx_cols)}) "
+            f"INCLUDE ({include_cols}){ts_clause}"
+        )
+
+    if include_vector_index and embeddings_glob:
+        stmts.append(
+            f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
+            "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
+            "posted_date, title, chunk_text, snippet, submission_count, "
+            f"CAST(embedding AS FLOAT[{EMBEDDING_DIMS}]) AS embedding "
+            f"FROM read_parquet({_sql_quote(embeddings_glob)}, union_by_name=true)"
+        )
+        stmts.append(
+            f'CREATE INDEX {VECTOR_CHUNKS_INDEX} ON public."{VECTOR_CHUNKS_VIEW}" '
+            "USING inverted ("
+            "chunk_id, corpus, parent_id, agency_code, docket_id, posted_date, "
+            "title english_pos, chunk_text english_pos, "
+            "embedding ivf (metric = 'cosine', quant = 'sq8')"
+            ") INCLUDE ("
+            "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
+            "posted_date, title, snippet, submission_count"
+            f"){ts_clause}"
+        )
+
+    if use_ephemeral_rw:
+        stmts.extend(
+            [
+                "DROP SECRET r2_build_s3",
+                (
+                    "CREATE PERSISTENT SECRET r2_s3_secret ("
+                    f"TYPE s3, KEY_ID {r2_id_lit}, "
+                    f"SECRET {r2_val_lit}, "
+                    f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
+                    "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
+                ),
+            ]
+        )
+
+    role_clause = f"LOGIN PASSWORD {ro_auth_lit}" if ro_auth_lit else "LOGIN"
+    stmts.extend(
+        [
+            f"CREATE ROLE {ro_role} {role_clause}",
+            f"ALTER ROLE {ro_role} SET default_transaction_read_only = on",
+            f"ALTER ROLE {ro_role} SET statement_timeout = {_sql_quote(ro_statement_timeout)}",
+            "REVOKE TEMP ON DATABASE postgres FROM PUBLIC",
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC",
+            f"GRANT USAGE ON SCHEMA public TO {ro_role}",
+            *[f'GRANT SELECT ON public."{t}" TO {ro_role}' for t in tables],
+        ]
+    )
+    if include_vector_index and embeddings_glob:
+        stmts.append(f'GRANT SELECT ON public."{VECTOR_CHUNKS_VIEW}" TO {ro_role}')
+    if lock_superuser:
+        stmts.append("ALTER ROLE postgres NOLOGIN")
+    stmts.append("CHECKPOINT")
+    return stmts
+
+
+def render_bootstrap_sql_dry_run(
+    *,
+    tables: Sequence[str],
+    r2_bucket: str,
+    r2_endpoint_host: str,
+    tablespace_bucket: str | None = None,
+    tablespace_prefix: str | None = None,
+    basin_uri: str | None = None,
+    basin_warehouse: str | None = None,
+    include_basin: bool = False,
+    basin_namespace: str = "default",
+    embeddings_glob: str | None = None,
+    ro_role: str = DEFAULT_RO_ROLE,
+    lock_superuser: bool = True,
+    ro_statement_timeout: str = "60s",
+    corpora: Sequence[str] | None = None,
+    include_vector_index: bool = False,
+) -> list[str]:
+    """Render bootstrap DDL using only static redacted placeholders (safe to print)."""
+    return _build_bootstrap_ddl(
+        tables=tables,
+        r2_bucket=r2_bucket,
+        r2_endpoint_host=r2_endpoint_host,
+        r2_id_lit="'<REDACTED_RO>'",
+        r2_val_lit="'<REDACTED_RO>'",
+        rw_id_lit="'<REDACTED_RW>'",
+        rw_val_lit="'<REDACTED_RW>'",
+        tablespace_bucket=tablespace_bucket,
+        tablespace_prefix=tablespace_prefix,
+        basin_uri=basin_uri,
+        basin_warehouse=basin_warehouse,
+        basin_auth_lit="'<REDACTED>'" if include_basin else None,
+        basin_namespace=basin_namespace,
+        embeddings_glob=embeddings_glob,
+        ro_role=ro_role,
+        ro_auth_lit="'<REDACTED>'",
+        lock_superuser=lock_superuser,
+        ro_statement_timeout=ro_statement_timeout,
+        corpora=corpora,
+        include_vector_index=include_vector_index,
+    )
+
+
 def render_bootstrap_sql(
     *,
     tables: Sequence[str],
@@ -1727,146 +1935,27 @@ def render_bootstrap_sql(
     - Hardened ``spicy_mcp_ro`` with ``REVOKE TEMP ON DATABASE postgres FROM PUBLIC``,
       optional ``ALTER ROLE postgres NOLOGIN``, and trailing ``CHECKPOINT``
     """
-    _validate_identifier(ro_role, "ro_role")
-    _validate_identifier(basin_namespace, "basin_namespace")
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", r2_bucket):
-        raise ValueError(f"Unsafe r2_bucket: {r2_bucket!r}")
-    idx_bucket = tablespace_bucket or r2_bucket
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", idx_bucket):
-        raise ValueError(f"Unsafe tablespace_bucket: {idx_bucket!r}")
     if not ro_password and not allow_empty_ro_password:
         raise ValueError("ro_password must be non-empty (set allow_empty_ro_password=True only for local dev)")
-
-    use_ephemeral_rw = bool(rw_access_key_id and rw_secret_access_key)
-    stmts: list[str] = []
-    if use_ephemeral_rw:
-        stmts.append(
-            "CREATE SECRET r2_build_s3 ("
-            f"TYPE s3, KEY_ID {_sql_quote(rw_access_key_id or '')}, "
-            f"SECRET {_sql_quote(rw_secret_access_key or '')}, "
-            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
-            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
-        )
-    else:
-        stmts.append(
-            "CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret ("
-            f"TYPE s3, KEY_ID {_sql_quote(r2_access_key_id)}, "
-            f"SECRET {_sql_quote(r2_secret_access_key)}, "
-            f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
-            "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
-        )
-
-    stmts.append(
-        "CREATE TEXT SEARCH DICTIONARY english_pos AS "
-        "split_text(case := 'lower') | normalize_tokens('en_US.UTF-8', accent := false) | stem_words('en') "
-        "WITH (frequency, position)"
+    return _build_bootstrap_ddl(
+        tables=tables,
+        r2_bucket=r2_bucket,
+        r2_endpoint_host=r2_endpoint_host,
+        r2_id_lit=_sql_quote(r2_access_key_id),
+        r2_val_lit=_sql_quote(r2_secret_access_key),
+        rw_id_lit=_sql_quote(rw_access_key_id) if (rw_access_key_id and rw_secret_access_key) else None,
+        rw_val_lit=_sql_quote(rw_secret_access_key) if (rw_access_key_id and rw_secret_access_key) else None,
+        tablespace_bucket=tablespace_bucket,
+        tablespace_prefix=tablespace_prefix,
+        basin_uri=basin_uri,
+        basin_warehouse=basin_warehouse,
+        basin_auth_lit=_sql_quote(basin_token) if basin_token else None,
+        basin_namespace=basin_namespace,
+        embeddings_glob=embeddings_glob,
+        ro_role=ro_role,
+        ro_auth_lit=_sql_quote(ro_password) if ro_password else None,
+        lock_superuser=lock_superuser,
+        ro_statement_timeout=ro_statement_timeout,
+        corpora=corpora,
+        include_vector_index=include_vector_index,
     )
-
-    ts_clause = ""
-    if tablespace_prefix:
-        clean_prefix = tablespace_prefix.strip("/")
-        if not clean_prefix or ".." in clean_prefix:
-            raise ValueError(f"Unsafe tablespace_prefix: {tablespace_prefix!r}")
-        stmts.append(f"CREATE TABLESPACE r2_idx LOCATION {_sql_quote(f's3://{idx_bucket}/{clean_prefix}')}")
-        ts_clause = " TABLESPACE r2_idx"
-
-    use_basin = bool(basin_uri and basin_warehouse and basin_token)
-    if use_basin:
-        stmts.append(
-            "CREATE SERVER r2_basin FOREIGN DATA WRAPPER iceberg_fdw OPTIONS ("
-            f"warehouse {_sql_quote(basin_warehouse or '')}, "
-            f"uri {_sql_quote(basin_uri or '')}, "
-            "authorization_type 'oauth2', "
-            f"token {_sql_quote(basin_token or '')})"
-        )
-
-    for table in tables:
-        _validate_identifier(table, "table")
-        if table == "comments" and use_basin:
-            stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS '
-                f'SELECT * FROM r2_basin."{basin_namespace}"."comments" '
-                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY comment_id ORDER BY modify_date DESC NULLS LAST) = 1"
-            )
-        elif table == "dockets" and use_basin:
-            stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS SELECT * FROM r2_basin."{basin_namespace}"."dockets"'
-            )
-        elif table == "comments":
-            stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS '
-                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/comments/agency/agency_code=*/part-0.parquet')}, hive_partitioning=false)"
-            )
-        else:
-            stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS '
-                f"SELECT * FROM read_parquet({_sql_quote(f's3://{r2_bucket}/{table}.parquet')})"
-            )
-
-    selected_corpora = list(corpora) if corpora is not None else list(SEARCH_CORPORA)
-    for name in selected_corpora:
-        if name not in SEARCH_CORPORA:
-            raise ValueError(f"Unknown search corpus: {name!r}")
-        spec = SEARCH_CORPORA[name]
-        idx_cols = [*spec.exact_cols, *(f'"{c}" english_pos' for c in spec.text_cols)]
-        # Quote bare exact column names uniformly while keeping dictionary annotations valid
-        formatted_idx_cols = [f'"{c}"' if " " not in c else c for c in idx_cols]
-        include_cols = ", ".join(f'"{c}"' for c in spec.include_cols)
-        stmts.append(
-            f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
-            f"USING inverted ({', '.join(formatted_idx_cols)}) "
-            f"INCLUDE ({include_cols}){ts_clause}"
-        )
-
-    if include_vector_index and embeddings_glob:
-        stmts.append(
-            f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
-            "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
-            "posted_date, title, chunk_text, snippet, submission_count, "
-            f"CAST(embedding AS FLOAT[{EMBEDDING_DIMS}]) AS embedding "
-            f"FROM read_parquet({_sql_quote(embeddings_glob)}, union_by_name=true)"
-        )
-        stmts.append(
-            f'CREATE INDEX {VECTOR_CHUNKS_INDEX} ON public."{VECTOR_CHUNKS_VIEW}" '
-            "USING inverted ("
-            "chunk_id, corpus, parent_id, agency_code, docket_id, posted_date, "
-            "title english_pos, chunk_text english_pos, "
-            "embedding ivf (metric = 'cosine', quant = 'sq8')"
-            ") INCLUDE ("
-            "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
-            "posted_date, title, snippet, submission_count"
-            f"){ts_clause}"
-        )
-
-    if use_ephemeral_rw:
-        stmts.extend(
-            [
-                "DROP SECRET r2_build_s3",
-                (
-                    "CREATE PERSISTENT SECRET r2_s3_secret ("
-                    f"TYPE s3, KEY_ID {_sql_quote(r2_access_key_id)}, "
-                    f"SECRET {_sql_quote(r2_secret_access_key)}, "
-                    f"ENDPOINT {_sql_quote(r2_endpoint_host)}, "
-                    "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
-                ),
-            ]
-        )
-
-    role_clause = f"LOGIN PASSWORD {_sql_quote(ro_password)}" if ro_password else "LOGIN"
-    stmts.extend(
-        [
-            f"CREATE ROLE {ro_role} {role_clause}",
-            f"ALTER ROLE {ro_role} SET default_transaction_read_only = on",
-            f"ALTER ROLE {ro_role} SET statement_timeout = {_sql_quote(ro_statement_timeout)}",
-            "REVOKE TEMP ON DATABASE postgres FROM PUBLIC",
-            "REVOKE ALL ON SCHEMA public FROM PUBLIC",
-            f"GRANT USAGE ON SCHEMA public TO {ro_role}",
-            *[f'GRANT SELECT ON public."{t}" TO {ro_role}' for t in tables],
-        ]
-    )
-    if include_vector_index and embeddings_glob:
-        stmts.append(f'GRANT SELECT ON public."{VECTOR_CHUNKS_VIEW}" TO {ro_role}')
-    if lock_superuser:
-        stmts.append("ALTER ROLE postgres NOLOGIN")
-    stmts.append("CHECKPOINT")
-    return stmts
