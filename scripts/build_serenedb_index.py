@@ -424,8 +424,43 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     endpoint = _endpoint_host(os.environ.get("R2_ENDPOINT", "example.r2.cloudflarestorage.com"))
-    rw_access_key = os.environ.get("R2_ACCESS_KEY_ID", "<R2_ACCESS_KEY_ID>" if args.dry_run else "").strip()
-    rw_secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "<R2_SECRET_ACCESS_KEY>" if args.dry_run else "").strip()
+    basin_uri = os.environ.get("R2_CATALOG_URI") or None
+    basin_warehouse = os.environ.get("R2_CATALOG_WAREHOUSE") or None
+    basin_namespace = os.environ.get("R2_CATALOG_NAMESPACE") or "default"
+
+    if args.dry_run:
+        has_basin_token = bool(
+            os.environ.get("R2_RO_CATALOG_TOKEN", "").strip() or os.environ.get("R2_CATALOG_TOKEN", "").strip()
+        )
+        dry_run_statements = render_bootstrap_sql(
+            tables=TABLES,
+            r2_bucket=data_bucket,
+            r2_endpoint_host=endpoint,
+            r2_access_key_id="<REDACTED_RO>",
+            r2_secret_access_key="<REDACTED_RO>",
+            rw_access_key_id="<REDACTED_RW>",
+            rw_secret_access_key="<REDACTED_RW>",
+            tablespace_bucket=index_bucket,
+            tablespace_prefix=tablespace_prefix,
+            basin_uri=basin_uri,
+            basin_warehouse=basin_warehouse,
+            basin_token="<REDACTED>" if has_basin_token else None,
+            basin_namespace=basin_namespace,
+            embeddings_glob=args.embeddings_glob,
+            ro_role=args.ro_role,
+            ro_password="<REDACTED>",
+            allow_empty_ro_password=args.allow_empty_ro_password,
+            lock_superuser=True,
+            ro_statement_timeout=args.ro_timeout,
+            corpora=corpora,
+            include_vector_index=include_vectors,
+        )
+        for stmt in dry_run_statements:
+            print(stmt + ";\n")
+        return 0
+
+    rw_access_key = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+    rw_secret_key = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
     ro_access_key = os.environ.get("R2_RO_ACCESS_KEY_ID", "").strip()
     ro_secret_key = os.environ.get("R2_RO_SECRET_ACCESS_KEY", "").strip()
     ro_password = (
@@ -433,14 +468,14 @@ def main(argv: list[str] | None = None) -> int:
     ).strip()
 
     has_ro_r2 = bool(ro_access_key and ro_secret_key)
-    if not args.dry_run and not has_ro_r2 and not args.allow_rw_secret:
+    if not has_ro_r2 and not args.allow_rw_secret:
         logger.error(
             "R2_RO_ACCESS_KEY_ID and R2_RO_SECRET_ACCESS_KEY are required so read-write R2 credentials are never "
             "persisted into meta.tar.zst (pass --allow-rw-secret only for local dev)."
         )
         return 2
 
-    if not args.dry_run and not ro_password and not args.allow_empty_ro_password:
+    if not ro_password and not args.allow_empty_ro_password:
         logger.error(
             "SERENEDB_RO_PASSWORD (or --ro-password) must be non-empty (pass --allow-empty-ro-password only for local dev)."
         )
@@ -449,44 +484,11 @@ def main(argv: list[str] | None = None) -> int:
     ro_catalog_token = os.environ.get("R2_RO_CATALOG_TOKEN", "").strip()
     rw_catalog_token = os.environ.get("R2_CATALOG_TOKEN", "").strip()
     basin_token = ro_catalog_token or rw_catalog_token or None
-    if basin_token and not ro_catalog_token and not args.dry_run:
+    if basin_token and not ro_catalog_token:
         logger.warning(
             "Using R2_CATALOG_TOKEN for r2_basin because R2_RO_CATALOG_TOKEN is unset; "
             "configure a dedicated read-only R2_RO_CATALOG_TOKEN for production builds."
         )
-
-    statements = render_bootstrap_sql(
-        tables=TABLES,
-        r2_bucket=data_bucket,
-        r2_endpoint_host=endpoint,
-        r2_access_key_id="<REDACTED_RO>" if args.dry_run else (ro_access_key if has_ro_r2 else rw_access_key),
-        r2_secret_access_key="<REDACTED_RO>" if args.dry_run else (ro_secret_key if has_ro_r2 else rw_secret_key),
-        rw_access_key_id=("<REDACTED_RW>" if args.dry_run else rw_access_key) if (has_ro_r2 or args.dry_run) else None,
-        rw_secret_access_key=("<REDACTED_RW>" if args.dry_run else rw_secret_key)
-        if (has_ro_r2 or args.dry_run)
-        else None,
-        tablespace_bucket=index_bucket,
-        tablespace_prefix=tablespace_prefix,
-        basin_uri=os.environ.get("R2_CATALOG_URI") or None,
-        basin_warehouse=os.environ.get("R2_CATALOG_WAREHOUSE") or None,
-        basin_token="<REDACTED>" if (args.dry_run and basin_token) else basin_token,
-        basin_namespace=os.environ.get("R2_CATALOG_NAMESPACE") or "default",
-        embeddings_glob=args.embeddings_glob,
-        ro_role=args.ro_role,
-        ro_password="<REDACTED>"
-        if (args.dry_run and ro_password)
-        else (ro_password or ("<REDACTED>" if args.dry_run else "")),
-        allow_empty_ro_password=args.allow_empty_ro_password,
-        lock_superuser=True,
-        ro_statement_timeout=args.ro_timeout,
-        corpora=corpora,
-        include_vector_index=include_vectors,
-    )
-
-    if args.dry_run:
-        for stmt in statements:
-            print(stmt + ";\n")
-        return 0
 
     if not args.admin_dsn:
         logger.error("--admin-dsn or SERENEDB_ADMIN_DSN is required unless --dry-run is set")
@@ -494,6 +496,30 @@ def main(argv: list[str] | None = None) -> int:
     if not (rw_access_key and rw_secret_key):
         logger.error("R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be set")
         return 2
+
+    statements = render_bootstrap_sql(
+        tables=TABLES,
+        r2_bucket=data_bucket,
+        r2_endpoint_host=endpoint,
+        r2_access_key_id=ro_access_key if has_ro_r2 else rw_access_key,
+        r2_secret_access_key=ro_secret_key if has_ro_r2 else rw_secret_key,
+        rw_access_key_id=rw_access_key if has_ro_r2 else None,
+        rw_secret_access_key=rw_secret_key if has_ro_r2 else None,
+        tablespace_bucket=index_bucket,
+        tablespace_prefix=tablespace_prefix,
+        basin_uri=basin_uri,
+        basin_warehouse=basin_warehouse,
+        basin_token=basin_token,
+        basin_namespace=basin_namespace,
+        embeddings_glob=args.embeddings_glob,
+        ro_role=args.ro_role,
+        ro_password=ro_password,
+        allow_empty_ro_password=args.allow_empty_ro_password,
+        lock_superuser=True,
+        ro_statement_timeout=args.ro_timeout,
+        corpora=corpora,
+        include_vector_index=include_vectors,
+    )
 
     _execute_statements(args.admin_dsn, statements)
 
