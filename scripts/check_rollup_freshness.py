@@ -88,6 +88,20 @@ EXTERNAL_DATE_CHECKS = (
     # pages within 4 days and a silent parser stall surfaces within 45 days.
     DateCheck("fdic_rulemakings", "publication_date", 45),
     DateCheck("fdic_rulemakings", "fetched_at", 4),
+    # PCAOB and FEC go quiet for too long to watch an agency date: since 2020,
+    # PCAOB's latest_release_date has gone 611 days without advancing and FEC's
+    # last_updated 330. Watch fetched_at instead. Every nightly crawl rewrites it
+    # for all FEC rulemakings and for each PCAOB docket whose status is not final,
+    # so it stalls if the workflow stops or the source page no longer parses.
+    # If every PCAOB docket ever becomes final and over a year old, this check
+    # would page on a healthy crawl.
+    DateCheck("pcaob_rulemakings", "fetched_at", 4),
+    DateCheck("fec_rulemakings", "fetched_at", 4),
+    # CRB re-reads both case indexes nightly, which rewrites fetched_at. Filings
+    # arrive most weeks (max gap since 2020 is 26 days), so filing_date also
+    # catches a case-page stall that the index refresh would hide.
+    DateCheck("crb_proceedings", "fetched_at", 4),
+    DateCheck("crb_filings", "filing_date", 45),
 )
 
 DATE_CHECKS = BASE_TABLE_CHECKS + EXTERNAL_DATE_CHECKS
@@ -127,18 +141,10 @@ SKIPPED = {
     # their parent *_rulemakings tables are watched in EXTERNAL_DATE_CHECKS.
     "sec_comments": "bursty public comments; parent sec_rulemakings table is watched",
     "fdic_comments": "bursty public comments; parent fdic_rulemakings table is watched",
-    # PCAOB rulemaking dockets and public comment letters. Promote
-    # pcaob_rulemakings to a DateCheck on latest_release_date once first publish lands.
-    "pcaob_rulemakings": "not yet published to R2; first backfill pending",
-    "pcaob_comments": "not yet published to R2; first backfill pending",
-    # FEC rulemakings and rulemaking documents/comments (OpenFEC). Promote
-    # fec_rulemakings to a DateCheck on last_updated once first publish lands.
-    "fec_rulemakings": "not yet published to R2; first backfill pending",
-    "fec_rulemaking_documents": "not yet published to R2; first backfill pending",
-    # Copyright Royalty Board (eCRB) proceedings and filings. Promote
-    # crb_proceedings to a DateCheck on latest_filing_date once first publish lands.
-    "crb_proceedings": "not yet published to R2; first backfill pending",
-    "crb_filings": "not yet published to R2; first backfill pending",
+    # PCAOB comments and FEC documents are as bursty as their parent tables,
+    # which are watched in EXTERNAL_DATE_CHECKS.
+    "pcaob_comments": "bursty public comments; parent pcaob_rulemakings table is watched",
+    "fec_rulemaking_documents": "bursty documents; parent fec_rulemakings table is watched",
 }
 
 

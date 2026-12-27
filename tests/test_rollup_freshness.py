@@ -56,6 +56,33 @@ def test_current_dockets_watermark_passes():
     assert evaluate_date_rows(rows, date(2026, 8, 26)) == []
 
 
+def test_quiet_agencies_are_watched_by_crawl_time_not_agency_dates():
+    """PCAOB and FEC can go a year without acting, so agency dates would page falsely."""
+    from scripts.check_rollup_freshness import DATE_CHECKS, SKIPPED
+
+    columns = {t: {c.column for c in DATE_CHECKS if c.table == t} for t in ("pcaob_rulemakings", "fec_rulemakings")}
+    assert columns == {"pcaob_rulemakings": {"fetched_at"}, "fec_rulemakings": {"fetched_at"}}
+    assert not {c.table for c in DATE_CHECKS} & set(SKIPPED)
+
+
+def test_stalled_agency_crawls_fail_after_four_days():
+    tables = ("pcaob_rulemakings", "fec_rulemakings", "crb_proceedings")
+    rows = [(t, "fetched_at", "2026-12-26T22:30:00Z", 100) for t in tables]
+    assert evaluate_date_rows(rows, date(2026, 12, 30)) == []
+    failures = evaluate_date_rows(rows, date(2026, 12, 31))
+    assert [f.split()[0] for f in failures] == list(tables)
+
+
+def test_crb_filing_stall_fails_even_when_the_index_refresh_is_current():
+    rows = [
+        ("crb_proceedings", "fetched_at", "2027-02-10T08:50:00Z", 506),
+        ("crb_filings", "filing_date", "2026-12-23", 21_740),
+    ]
+    failures = evaluate_date_rows(rows, date(2027, 2, 10))
+    assert len(failures) == 1
+    assert "crb_filings" in failures[0]
+
+
 def _baseline(counts):
     return {"comments_coverage": {"agencies": dict(counts), "as_of": "2026-09-05"}}
 
