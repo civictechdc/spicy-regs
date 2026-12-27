@@ -1,23 +1,34 @@
 {
-  // Cloudflare Containers deploy for the MCP server. BETA (Containers is in beta
-  // as of 2026) — verify field names against the installed wrangler on first
-  // deploy. standard-4 = 4 vCPU / 12 GiB RAM / 20 GB real disk: the disk is why
-  // this is a better heavy-analytics fit than Cloud Run's RAM-backed /tmp, since
-  // DuckDB can spill big aggregations to it (SPICY_REGS_TEMP_DIR=/tmp).
+  // Cloudflare Containers deploy for Spicy Regs MCP v2 (/v2/mcp):
+  // co-located SereneDB 26.12.1 (R2-tablespace read-only replica on 127.0.0.1:7890)
+  // + FastMCP (:8080) + Cloudflare Workers AI (@cf/baai/bge-small-en-v1.5).
+  //
+  // Index segments live in private R2 (`spicy-regs-serenedb`), so each replica
+  // downloads only ~50 KiB of catalog metadata on cold boot (<1s) and lazily
+  // caches hot 128 KiB blocks on local disk — allowing horizontal scaling and
+  // sleep-on-idle (sleepAfter: 15m).
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "spicy-regs-mcp",
   "main": "worker/index.ts",
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
+  "ai": {
+    "binding": "AI"
+  },
+  // Parallel blue/green route during /v2/mcp validation (keeps Cloud Run /mcp live):
+  // Uncomment once the Worker is smoke-tested on *.workers.dev:
+  // "routes": [
+  //   { "pattern": "mcp.spicy-regs.dev/v2/*", "zone_name": "spicy-regs.dev" }
+  // ],
   "containers": [
     {
       "class_name": "McpContainer",
-      "image": "./Dockerfile",
-      // Build context is the repo root: the Dockerfile COPYs pyproject.toml + src/
-      // from there (and uses the repo-root .dockerignore). Path is relative to
-      // this wrangler config file.
+      "image": "./Dockerfile.v2",
       "image_build_context": "../../",
-      "instance_type": "standard-4",
+      // standard-3 = 2 vCPU / 8 GiB RAM / 16 GB local cache disk (Phase 0 Gate 6
+      // measured ~150-200 MiB idle RAM per stateless RO replica). Bump to
+      // standard-4 or custom instance_type if load testing shows cache pressure.
+      "instance_type": "standard-3",
       "max_instances": 10
     }
   ],

@@ -76,3 +76,76 @@ resource "cloudflare_ruleset" "r2_cache" {
     }
   }]
 }
+
+# Private R2 bucket for SereneDB R2-tablespace segments and meta.tar.zst.
+# MUST stay private (no custom domain, no CORS) because meta.tar.zst holds
+# SereneDB's local catalog state (with read-only R2 secret).
+resource "cloudflare_r2_bucket" "serenedb" {
+  account_id = var.cloudflare_account_id
+  name       = var.serenedb_bucket_name
+  location   = var.bucket_location
+}
+
+# R2 lifecycle hygiene for SereneDB S3 tablespaces:
+#   1. Abort incomplete multipart uploads after 1 day (prevents billed orphans).
+#   2. Expire old immutable index generations under serenedb/v* after 14 days
+#      (serenedb/latest.json sits outside serenedb/v* and never expires).
+# Note: Cloudflare Terraform provider v5 `max_age` is in SECONDS, not days.
+resource "cloudflare_r2_bucket_lifecycle" "serenedb" {
+  account_id  = var.cloudflare_account_id
+  bucket_name = cloudflare_r2_bucket.serenedb.name
+
+  rules = [
+    {
+      id      = "abort-incomplete-serenedb-multipart-uploads"
+      enabled = true
+      conditions = {
+        prefix = ""
+      }
+      abort_multipart_uploads_transition = {
+        condition = {
+          type    = "Age"
+          max_age = 86400
+        }
+      }
+    },
+    {
+      id      = "expire-old-serenedb-index-versions"
+      enabled = true
+      conditions = {
+        prefix = "serenedb/v"
+      }
+      delete_objects_transition = {
+        condition = {
+          type    = "Age"
+          max_age = 1209600
+        }
+      }
+    },
+  ]
+}
+
+# Edge WAF rate limiting on public unauthenticated MCP endpoints (/v2/mcp and /mcp)
+# to throttle bot floods before requests reach Workers AI or containers.
+# Uses Free-plan-compatible predicates (no regex `matches`), ip.src tracking,
+# and 10s period/mitigation window.
+resource "cloudflare_ruleset" "mcp_ratelimit" {
+  zone_id = var.cloudflare_zone_id
+  name    = "default"
+  kind    = "zone"
+  phase   = "http_ratelimit"
+
+  rules = [{
+    ref         = "ratelimit_mcp_per_ip"
+    description = "Throttle per-IP request floods on public MCP v1/v2 endpoints"
+    expression  = "(http.host eq \"${var.mcp_custom_domain}\" and (starts_with(http.request.uri.path, \"/v2/mcp\") or starts_with(http.request.uri.path, \"/mcp\")))"
+    action      = "block"
+    enabled     = true
+    ratelimit = {
+      characteristics     = ["ip.src"]
+      period              = 10
+      requests_per_period = var.mcp_ratelimit_requests_per_10s
+      mitigation_timeout  = 10
+    }
+  }]
+}

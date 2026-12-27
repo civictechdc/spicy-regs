@@ -15,6 +15,7 @@ on:
     branches: [main]
     paths:
       - 'src/spicy_regs/mcp_server.py'
+      - 'src/spicy_regs/serenedb.py'
       - 'src/spicy_regs/_icon.py'
       - 'pyproject.toml'
       - 'deploy/cloudflare/Dockerfile'

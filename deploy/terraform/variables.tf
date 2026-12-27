@@ -36,3 +36,21 @@ variable "cors_allowed_origins" {
   ]
   description = "Origins allowed to read the corpus from a browser (DuckDB-WASM in spicy-regs-ui)."
 }
+
+variable "serenedb_bucket_name" {
+  type        = string
+  default     = "spicy-regs-serenedb"
+  description = "Private R2 bucket for SereneDB R2-tablespace index segments and meta.tar.zst (never expose via custom domain)."
+}
+
+variable "mcp_custom_domain" {
+  type        = string
+  default     = "mcp.spicy-regs.dev"
+  description = "Hostname serving the public Spicy Regs MCP endpoint (protected by WAF rate limiting)."
+}
+
+variable "mcp_ratelimit_requests_per_10s" {
+  type        = number
+  default     = 30
+  description = "Max requests per 10-second window per source IP on MCP routes (Cloudflare Free plan requires 10s period)."
+}
