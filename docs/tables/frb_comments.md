@@ -2,7 +2,7 @@
 
 # `frb_comments`
 
-One row per public comment on a Federal Reserve Board proposal, ingested incrementally from `https://www.federalreserve.gov/apps/proposals` by `build_frb_proposals`. Keyed by `comment_id`; joins to `frb_proposals` on `proposal_id`. The site lists names and posted dates for the 10 newest comments of a proposal only. For the rest, `commenter`, `organization` and `comment_date` come from labelled fields that the Board prints on the comment PDF or from the PDF's filename, and are null when neither has them; they are never inferred from the letter itself. One proposal (`R-1884`, reputation risk) holds about 73% of all comments, so exclude it or group by proposal when you compare volumes.
+One row per public comment on a Federal Reserve Board proposal, ingested incrementally from `https://www.federalreserve.gov/apps/proposals` by `build_frb_proposals`. Keyed by `comment_id`; joins to `frb_proposals` on `proposal_id`. The site lists names and posted dates for the 10 newest comments of a proposal only. For the rest, `commenter`, `organization` and `comment_date` come from labelled fields at the top of the comment PDF or from the PDF's filename, and are null when neither has them; they are never inferred from the letter itself. One proposal (`R-1884`, reputation risk) holds about 73% of all comments, so exclude it or group by proposal when you compare volumes.
 
 - **Parquet file:** `frb_comments.parquet`
 - **Queryable via MCP `query_sql`:** Yes
