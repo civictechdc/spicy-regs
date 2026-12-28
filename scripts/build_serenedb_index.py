@@ -92,6 +92,8 @@ def _safe_statement_label(stmt: str) -> str:
         return "CREATE OR REPLACE VIEW"
     if stmt.startswith("CREATE INDEX "):
         return "CREATE INDEX"
+    if stmt.startswith("ALTER INDEX "):
+        return "ALTER INDEX (disable compaction)"
     if stmt.startswith("VACUUM "):
         return "VACUUM (COMPACT_INDEX)"
     if stmt.startswith("CREATE ROLE "):
@@ -260,16 +262,80 @@ def _publish_metadata(
     return manifest
 
 
-def _execute_statements(admin_dsn: str, statements: list[str]) -> None:
+def _list_tablespace_idx_keys(client: Any, index_bucket: str, tablespace_prefix: str) -> frozenset[str]:
+    prefix = f"{tablespace_prefix.strip('/')}/segments/"
+    keys: set[str] = set()
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=index_bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj.get("Key", "")
+            if key.endswith(".idx"):
+                keys.add(key)
+    return frozenset(keys)
+
+
+def _wait_for_compaction_quiescence(
+    index_bucket: str,
+    tablespace_prefix: str,
+    *,
+    quiet_seconds: float = 15.0,
+    poll_seconds: float = 5.0,
+    max_wait_seconds: float = 300.0,
+) -> None:
+    """Wait until tiered background compaction stops modifying R2 segments before freezing indexes."""
+    client = r2.get_r2_client()
+    started = time.monotonic()
+    last_keys = _list_tablespace_idx_keys(client, index_bucket, tablespace_prefix)
+    stable_since = started
+    logger.info("Waiting for tiered compaction quiescence ({} .idx segments currently in tablespace)...", len(last_keys))
+    while (time.monotonic() - started) < max_wait_seconds:
+        time.sleep(poll_seconds)
+        current_keys = _list_tablespace_idx_keys(client, index_bucket, tablespace_prefix)
+        now = time.monotonic()
+        if current_keys != last_keys:
+            logger.info("  compaction active: {} -> {} .idx segments", len(last_keys), len(current_keys))
+            last_keys = current_keys
+            stable_since = now
+            continue
+        if (now - stable_since) >= quiet_seconds:
+            logger.info(
+                "Tiered compaction settled at {} .idx segments after {:.1f}s",
+                len(current_keys),
+                now - started,
+            )
+            return
+    logger.warning(
+        "Tiered compaction quiescence wait hit {:.0f}s cap ({} .idx segments); freezing compaction_interval = 0",
+        max_wait_seconds,
+        len(last_keys),
+    )
+
+
+def _execute_statements(
+    admin_dsn: str,
+    statements: list[str],
+    *,
+    index_bucket: str | None = None,
+    tablespace_prefix: str | None = None,
+) -> None:
     try:
         psycopg_mod: Any = importlib.import_module("psycopg")
     except ImportError as exc:
         raise RuntimeError("Install serenedb extra first: `uv sync --extra serenedb`") from exc
 
     total = len(statements)
+    waited_for_compaction = False
     with psycopg_mod.connect(admin_dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             for idx, stmt in enumerate(statements, start=1):
+                if (
+                    not waited_for_compaction
+                    and stmt.startswith("ALTER INDEX ")
+                    and index_bucket
+                    and tablespace_prefix
+                ):
+                    waited_for_compaction = True
+                    _wait_for_compaction_quiescence(index_bucket, tablespace_prefix)
                 started = time.monotonic()
                 label = _safe_statement_label(stmt)
                 logger.info("[{}/{}] {}", idx, total, label)
@@ -535,7 +601,12 @@ def main(argv: list[str] | None = None) -> int:
         include_vector_index=include_vectors,
     )
 
-    _execute_statements(args.admin_dsn, statements)
+    _execute_statements(
+        args.admin_dsn,
+        statements,
+        index_bucket=index_bucket,
+        tablespace_prefix=tablespace_prefix,
+    )
 
     if args.data_dir is not None:
         archive, sha256, size_bytes = _archive_metadata(

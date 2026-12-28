@@ -1785,6 +1785,15 @@ def _build_bootstrap_ddl(
             )
 
     selected_corpora = list(corpora) if corpora is not None else list(SEARCH_CORPORA)
+    tiered_compaction_with = (
+        " WITH ("
+        "compaction_interval = 500, "
+        "compaction_max_segments = 16, "
+        "compaction_max_segments_bytes = 2147483648, "
+        "segment_memory_max = 1073741824"
+        ")"
+    )
+    tiered_indexes: list[str] = []
     for name in selected_corpora:
         if name not in SEARCH_CORPORA:
             raise ValueError(f"Unknown search corpus: {name!r}")
@@ -1792,18 +1801,27 @@ def _build_bootstrap_ddl(
         idx_cols = [*spec.exact_cols, *(f'"{c}" english_pos' for c in spec.text_cols)]
         formatted_idx_cols = [f'"{c}"' if " " not in c else c for c in idx_cols]
         include_cols = ", ".join(f'"{c}"' for c in spec.include_cols)
-        stmts.append(
-            f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
-            f"USING inverted ({', '.join(formatted_idx_cols)}) "
-            f"INCLUDE ({include_cols}){ts_clause}"
-        )
-        # Compact build-time segments on demand while keeping compaction_interval = 0
-        # so stateless RO replicas open ~1-16 consolidated R2 segments instead of hundreds.
-        # Each SereneDB segment's term dictionary caps total term frequency at uint32_t::max
-        # (~4.29B tokens), so large corpora stay well below that ceiling with growth headroom.
-        target_segments = {"comments": 16, "documents": 4, "federal_register": 2}.get(name, 1)
-        stmts.append(f"SET sdb_compact_target_segments = {target_segments}")
-        stmts.append(f"VACUUM (COMPACT_INDEX) {spec.index_name}")
+        if name == "comments":
+            # SereneDB 26.12.1 VACUUM (COMPACT_INDEX) always merges into 1 segment,
+            # which overflows each segment's uint32_t::max (~4.29B) term-frequency
+            # cap on 27M+ comments (~5.2B tokens). Use tiered 2 GiB-capped compaction
+            # during build (~5-10 consolidated segments) and disable it via ALTER INDEX
+            # after compaction settles so RO replicas never emit 403 R2 writes.
+            stmts.append(
+                f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
+                f"USING inverted ({', '.join(formatted_idx_cols)}) "
+                f"INCLUDE ({include_cols}){tiered_compaction_with}{ts_clause}"
+            )
+            tiered_indexes.append(spec.index_name)
+        else:
+            stmts.append(
+                f'CREATE INDEX {spec.index_name} ON public."{spec.name}" '
+                f"USING inverted ({', '.join(formatted_idx_cols)}) "
+                f"INCLUDE ({include_cols}){ts_clause}"
+            )
+            # Compact smaller corpora into 1 single R2 segment while background
+            # compaction stays disabled (compaction_interval = 0).
+            stmts.append(f"VACUUM (COMPACT_INDEX) {spec.index_name}")
 
     if include_vector_index and embeddings_glob:
         stmts.append(
@@ -1822,10 +1840,14 @@ def _build_bootstrap_ddl(
             ") INCLUDE ("
             "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
             "posted_date, title, snippet, submission_count"
-            f"){ts_clause}"
+            f"){tiered_compaction_with}{ts_clause}"
         )
-        stmts.append("SET sdb_compact_target_segments = 16")
-        stmts.append(f"VACUUM (COMPACT_INDEX) {VECTOR_CHUNKS_INDEX}")
+        tiered_indexes.append(VECTOR_CHUNKS_INDEX)
+
+    # Disable background compaction on tiered indexes after all corpora finish
+    # building so stateless RO serving replicas never issue 403 R2 writes.
+    for idx_name in tiered_indexes:
+        stmts.append(f"ALTER INDEX {idx_name} SET (compaction_interval = 0)")
 
     if use_ephemeral_rw:
         stmts.extend(
