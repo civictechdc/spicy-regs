@@ -266,3 +266,11 @@ def test_sec_and_fdic_rulemakings_freshness_evaluation():
     assert any("sec_rulemakings" in f for f in failures)
     assert any("fdic_rulemakings (publication_date)" in f for f in failures)
     assert any("fdic_rulemakings (fetched_at)" in f for f in failures)
+
+
+def test_federal_register_rides_out_a_christmas_closure():
+    # No editions 2026-12-24 (closure), 12-25 (holiday) or the weekend after.
+    rows = [("federal_register", "publication_date", "2026-12-23", 810_778)]
+    assert evaluate_date_rows(rows, date(2026, 12, 27)) == []
+    failures = evaluate_date_rows(rows, date(2026, 12, 28))
+    assert failures == ["federal_register (publication_date) is 5d old (budget 4d)"]
