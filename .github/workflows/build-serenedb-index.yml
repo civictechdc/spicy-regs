@@ -206,13 +206,14 @@ jobs:
           tar --zstd -xf "$RUNNER_TEMP/meta.tar.zst" -C "$RUNNER_TEMP/smoke-data"
           chmod -R a+rwX "$RUNNER_TEMP/smoke-data"
           docker run -d --name serenedb-smoke \
+            --entrypoint "" \
             -p 127.0.0.1:7891:7890 \
             -v "$RUNNER_TEMP/smoke-data:/var/lib/serenedb" \
             serenedb/serenedb:26.12.1 \
-            serened /var/lib/serenedb --listen=postgres://0.0.0.0:7890 --require_existing
+            serened --server_directory=/var/lib/serenedb --listen=postgres://0.0.0.0:7890 --require_existing
 
-          uv run --extra serenedb python - <<'PY'
-          import os, sys, time
+          uv run --extra serenedb python - <<'PY' || { docker logs serenedb-smoke || true; exit 1; }
+          import os, time
           from urllib.parse import quote
           import psycopg
 
@@ -221,17 +222,20 @@ jobs:
           admin_pw = quote(os.environ["BUILDER_ADMIN_PW"], safe="")
           admin_dsn = f"postgresql://postgres:{admin_pw}@127.0.0.1:7891/postgres"
 
-          deadline = time.monotonic() + 20.0
+          deadline = time.monotonic() + 25.0
+          last_err = ""
           while time.monotonic() < deadline:
               try:
-                  with psycopg.connect(ro_dsn, autocommit=False) as conn:
+                  with psycopg.connect(ro_dsn, autocommit=False, connect_timeout=3) as conn:
                       assert conn.execute("SELECT 1").fetchone() == (1,)
                       assert conn.execute("SHOW transaction_read_only").fetchone() == ("on",)
+                      conn.rollback()
                       break
-              except Exception:
+              except Exception as exc:
+                  last_err = f"{type(exc).__name__}: {exc}"
                   time.sleep(0.5)
           else:
-              raise SystemExit("RO smoke test timed out connecting as spicy_mcp_ro")
+              raise SystemExit(f"RO smoke test timed out connecting as spicy_mcp_ro ({last_err})")
 
           # Verify locked superuser cannot log in
           try:

@@ -108,19 +108,21 @@ def _safe_statement_label(stmt: str) -> str:
 
 
 def verify_no_leaked_secrets(data_dir: Path, forbidden_values: list[tuple[str, str]]) -> None:
-    """Abort if any forbidden secret byte sequence appears in ``data_dir``."""
+    """Abort if any forbidden secret byte sequence appears in catalog files under ``data_dir``."""
     needles = [(name, val.encode("utf-8")) for name, val in forbidden_values if val and len(val) >= 6]
     if not needles:
         return
     for path in sorted(data_dir.rglob("*")):
         if not path.is_file():
             continue
+        rel = path.relative_to(data_dir)
+        # Skip ephemeral temp/ spill & R2 block cache files (excluded from meta.tar.zst)
+        if rel.parts and rel.parts[0] == "temp":
+            continue
         blob = path.read_bytes()
         for name, needle in needles:
             if needle in blob:
-                raise RuntimeError(
-                    f"Refusing to archive {data_dir}: forbidden secret {name} bytes found in {path.relative_to(data_dir)}"
-                )
+                raise RuntimeError(f"Refusing to archive {data_dir}: forbidden secret {name} bytes found in {rel}")
 
 
 def _archive_metadata(
@@ -129,11 +131,26 @@ def _archive_metadata(
     *,
     forbidden_secrets: list[tuple[str, str]] | None = None,
 ) -> tuple[Path, str, int]:
-    """Verify no RW secrets on disk, then create a zstd-compressed metadata tarball."""
+    """Verify no RW secrets on disk, then create a zstd-compressed metadata tarball.
+
+    Excludes ``temp/*`` (ephemeral query spill and evicted R2 block cache files,
+    which grow to gigabytes during full 30M-row index builds) so ``meta.tar.zst``
+    stays ~5-50 KiB for <1s cold container boot.
+    """
     if forbidden_secrets:
         verify_no_leaked_secrets(data_dir, forbidden_secrets)
     out_archive.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["tar", "--zstd", "-cf", str(out_archive), "-C", str(data_dir), "."]
+    cmd = [
+        "tar",
+        "--zstd",
+        "--exclude=./temp/*",
+        "--exclude=temp/*",
+        "-cf",
+        str(out_archive),
+        "-C",
+        str(data_dir),
+        ".",
+    ]
     subprocess.run(cmd, check=True)
     digest = hashlib.sha256(out_archive.read_bytes()).hexdigest()
     return out_archive, digest, out_archive.stat().st_size
