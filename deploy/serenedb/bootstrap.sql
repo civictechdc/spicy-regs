@@ -59,15 +59,18 @@ CREATE OR REPLACE VIEW public."dockets" AS
 CREATE OR REPLACE VIEW public."documents" AS
     SELECT * FROM read_parquet('s3://${R2_BUCKET_NAME}/documents.parquet');
 
--- Covering FTS inverted index example (all 11 text corpora created by render_bootstrap_sql)
+-- Covering FTS inverted index example (all 11 text corpora created by render_bootstrap_sql).
+-- Huge corpora (comments, vec_chunks) use 2 GiB-capped tiered compaction during build
+-- (staying safely under SereneDB's uint32_t::max ~4.29B per-segment term-freq limit)
+-- followed by ALTER INDEX ... SET (compaction_interval = 0) before CHECKPOINT;
+-- smaller corpora use compaction_interval = 0 + VACUUM (COMPACT_INDEX) into 1 segment.
 CREATE INDEX idx_comments ON public."comments" USING inverted (
     "comment_id", "docket_id", "agency_code", "posted_date",
     "organization" english_pos, "title" english_pos,
     "comment" english_pos, "text_content" english_pos
 ) INCLUDE ("comment_id", "docket_id", "agency_code", "organization", "title", "posted_date")
+WITH (compaction_interval = 500, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 1073741824)
 TABLESPACE r2_idx;
-SET sdb_compact_target_segments = 16;
-VACUUM (COMPACT_INDEX) idx_comments;
 
 -- Multi-chunk deduplicated 384d vector + lexical index
 CREATE OR REPLACE VIEW public."vec_chunks" AS
@@ -83,9 +86,12 @@ CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
 ) INCLUDE (
     chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
     posted_date, title, snippet, submission_count
-) TABLESPACE r2_idx;
-SET sdb_compact_target_segments = 16;
-VACUUM (COMPACT_INDEX) idx_vec_chunks;
+) WITH (compaction_interval = 500, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 1073741824)
+TABLESPACE r2_idx;
+
+-- Freeze background compaction on tiered indexes after compaction settles
+ALTER INDEX idx_comments SET (compaction_interval = 0);
+ALTER INDEX idx_vec_chunks SET (compaction_interval = 0);
 
 -- Drop ephemeral RW build secret and persist ONLY read-only R2 credentials
 DROP SECRET r2_build_s3;
