@@ -1738,6 +1738,7 @@ def _build_bootstrap_ddl(
             "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
         )
 
+    stmts.append("SET compaction_interval = 0")
     stmts.append(
         "CREATE TEXT SEARCH DICTIONARY english_pos AS "
         "split_text(case := 'lower') | normalize_tokens('en_US.UTF-8', accent := false) | stem_words('en') "
