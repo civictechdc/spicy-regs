@@ -1798,8 +1798,10 @@ def _build_bootstrap_ddl(
             f"INCLUDE ({include_cols}){ts_clause}"
         )
         # Compact build-time segments on demand while keeping compaction_interval = 0
-        # so stateless RO replicas open ~1-4 consolidated R2 segments instead of hundreds.
-        target_segments = 4 if name == "comments" else 1
+        # so stateless RO replicas open ~1-16 consolidated R2 segments instead of hundreds.
+        # Each SereneDB segment's term dictionary caps total term frequency at uint32_t::max
+        # (~4.29B tokens), so large corpora stay well below that ceiling with growth headroom.
+        target_segments = {"comments": 16, "documents": 4, "federal_register": 2}.get(name, 1)
         stmts.append(f"SET sdb_compact_target_segments = {target_segments}")
         stmts.append(f"VACUUM (COMPACT_INDEX) {spec.index_name}")
 
@@ -1822,7 +1824,7 @@ def _build_bootstrap_ddl(
             "posted_date, title, snippet, submission_count"
             f"){ts_clause}"
         )
-        stmts.append("SET sdb_compact_target_segments = 4")
+        stmts.append("SET sdb_compact_target_segments = 16")
         stmts.append(f"VACUUM (COMPACT_INDEX) {VECTOR_CHUNKS_INDEX}")
 
     if use_ephemeral_rw:

@@ -441,8 +441,8 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "INCLUDE (" in joined
     assert "TABLESPACE r2_idx" in joined
     assert "SET sdb_compact_target_segments = 1\nVACUUM (COMPACT_INDEX) idx_dockets" in joined
-    assert "SET sdb_compact_target_segments = 4\nVACUUM (COMPACT_INDEX) idx_comments" in joined
-    assert "SET sdb_compact_target_segments = 4\nVACUUM (COMPACT_INDEX) idx_vec_chunks" in joined
+    assert "SET sdb_compact_target_segments = 16\nVACUUM (COMPACT_INDEX) idx_comments" in joined
+    assert "SET sdb_compact_target_segments = 16\nVACUUM (COMPACT_INDEX) idx_vec_chunks" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
     assert "embedding ivf (metric = 'cosine', quant = 'sq8')" in joined
     assert "REVOKE TEMP ON DATABASE postgres FROM PUBLIC" in joined
