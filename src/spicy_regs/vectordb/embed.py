@@ -431,7 +431,8 @@ def _load_local_encoder(model_name: str, device: str) -> tuple[Callable[[list[st
             "Local GPU/CPU embedding requires `pip install 'spicy-regs[embed]'` (sentence-transformers + torch)"
         ) from exc
     model = SentenceTransformer(model_name, device=device)
-    dims = int(model.get_sentence_embedding_dimension() or EMBEDDING_DIMS)
+    dim_fn = getattr(model, "get_embedding_dimension", model.get_sentence_embedding_dimension)
+    dims = int(dim_fn() or EMBEDDING_DIMS)
 
     def encode_batch(texts: list[str]) -> list[list[float]]:
         arr = model.encode(
@@ -482,7 +483,7 @@ def _make_workers_ai_encoder(
             try:
                 resp = client.post(
                     url,
-                    json={"text": texts},
+                    json={"text": texts, "pooling": "cls"},
                     headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
                 )
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 4:

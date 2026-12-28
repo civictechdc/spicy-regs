@@ -40,5 +40,8 @@
       { "name": "EMBED_BUDGET", "class_name": "EmbedBudget" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["McpContainer", "EmbedBudget"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["McpContainer"] },
+    { "tag": "v2", "new_sqlite_classes": ["EmbedBudget"] }
+  ]
 }

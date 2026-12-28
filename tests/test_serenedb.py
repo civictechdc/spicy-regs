@@ -597,6 +597,7 @@ def test_build_serenedb_index_security_guards(tmp_path, monkeypatch):
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "load_dotenv", lambda *a, **kw: False)
 
     monkeypatch.setenv("R2_BUCKET_NAME", "spicy-regs")
     monkeypatch.setenv("R2_SERENEDB_BUCKET", "spicy-regs")
