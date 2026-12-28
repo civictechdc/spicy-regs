@@ -287,7 +287,9 @@ def _wait_for_compaction_quiescence(
     started = time.monotonic()
     last_keys = _list_tablespace_idx_keys(client, index_bucket, tablespace_prefix)
     stable_since = started
-    logger.info("Waiting for tiered compaction quiescence ({} .idx segments currently in tablespace)...", len(last_keys))
+    logger.info(
+        "Waiting for tiered compaction quiescence ({} .idx segments currently in tablespace)...", len(last_keys)
+    )
     while (time.monotonic() - started) < max_wait_seconds:
         time.sleep(poll_seconds)
         current_keys = _list_tablespace_idx_keys(client, index_bucket, tablespace_prefix)
@@ -328,12 +330,7 @@ def _execute_statements(
     with psycopg_mod.connect(admin_dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             for idx, stmt in enumerate(statements, start=1):
-                if (
-                    not waited_for_compaction
-                    and stmt.startswith("ALTER INDEX ")
-                    and index_bucket
-                    and tablespace_prefix
-                ):
+                if not waited_for_compaction and stmt.startswith("ALTER INDEX ") and index_bucket and tablespace_prefix:
                     waited_for_compaction = True
                     _wait_for_compaction_quiescence(index_bucket, tablespace_prefix)
                 started = time.monotonic()
