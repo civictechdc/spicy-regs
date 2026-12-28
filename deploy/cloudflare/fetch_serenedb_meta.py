@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -205,34 +206,31 @@ def bootstrap_data_dir(
     if actual_sha != expected_sha:
         raise RuntimeError(f"SHA-256 mismatch for {meta_key}: expected {expected_sha}, got {actual_sha}")
 
-    data_dir.parent.mkdir(parents=True, exist_ok=True)
-    staging_dir = data_dir.parent / f".{data_dir.name}.staging-{os.getpid()}"
-    archive_path = data_dir.parent / f".{data_dir.name}.meta-{os.getpid()}.tar.zst"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = data_dir / f".staging-{os.getpid()}"
     shutil.rmtree(staging_dir, ignore_errors=True)
-    archive_path.write_bytes(archive_bytes)
-    try:
-        _safe_extract_tar_zst(archive_path, staging_dir)
-        if not ((staging_dir / "global").exists() or (staging_dir / "PG_VERSION").exists()):
-            raise RuntimeError("Extracted SereneDB metadata archive is missing expected catalog files")
-        (staging_dir / ".ready").write_text(f"{manifest.get('version', '')}\n", encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="serenedb-meta-") as tmp_dir:
+        archive_path = Path(tmp_dir) / "meta.tar.zst"
+        archive_path.write_bytes(archive_bytes)
+        try:
+            _safe_extract_tar_zst(archive_path, staging_dir)
+            if not ((staging_dir / "global").exists() or (staging_dir / "PG_VERSION").exists()):
+                raise RuntimeError("Extracted SereneDB metadata archive is missing expected catalog files")
 
-        # Populate existing mountpoint atomically or replace empty dir cleanly
-        if data_dir.exists():
             for child in list(data_dir.iterdir()):
+                if child == staging_dir:
+                    continue
                 if child.is_dir() and not child.is_symlink():
                     shutil.rmtree(child)
                 else:
                     child.unlink()
             for child in list(staging_dir.iterdir()):
-                shutil.move(str(child), str(data_dir / child.name))
+                child.rename(data_dir / child.name)
             staging_dir.rmdir()
-        else:
-            staging_dir.replace(data_dir)
-    except Exception:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    finally:
-        archive_path.unlink(missing_ok=True)
+            (data_dir / ".ready").write_text(f"{manifest.get('version', '')}\n", encoding="utf-8")
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
     return manifest
 
 

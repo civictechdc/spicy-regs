@@ -440,6 +440,9 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "QUALIFY ROW_NUMBER" not in joined  # SereneDB 26.12.1 rejects CREATE INDEX over window-function views
     assert "INCLUDE (" in joined
     assert "TABLESPACE r2_idx" in joined
+    assert "SET sdb_compact_target_segments = 1\nVACUUM (COMPACT_INDEX) idx_dockets" in joined
+    assert "SET sdb_compact_target_segments = 4\nVACUUM (COMPACT_INDEX) idx_comments" in joined
+    assert "SET sdb_compact_target_segments = 4\nVACUUM (COMPACT_INDEX) idx_vec_chunks" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
     assert "embedding ivf (metric = 'cosine', quant = 'sq8')" in joined
     assert "REVOKE TEMP ON DATABASE postgres FROM PUBLIC" in joined
@@ -559,6 +562,25 @@ def test_fetch_serenedb_meta_sigv4_and_sha_check(tmp_path, monkeypatch):
     assert restored["version"] == "v1"
     assert (dest / "global" / "marker.txt").read_text() == "ok"
     assert (dest / ".ready").exists()
+
+    # Non-root container scenario: data_dir is writable, parent directory is read-only (e.g. /var/lib)
+    ro_parent = tmp_path / "ro_parent"
+    ro_data = ro_parent / "serenedb"
+    ro_data.mkdir(parents=True)
+    ro_parent.chmod(0o555)
+    try:
+        restored_ro = mod.bootstrap_data_dir(
+            data_dir=ro_data,
+            endpoint="https://acct.r2.cloudflarestorage.com",
+            bucket="spicy-regs-serenedb",
+            access_key="AKID",
+            secret_key="SECRET",
+        )
+        assert restored_ro["version"] == "v1"
+        assert (ro_data / "global" / "marker.txt").read_text() == "ok"
+        assert (ro_data / ".ready").exists()
+    finally:
+        ro_parent.chmod(0o755)
 
     # Unsafe meta_key traversal must fail closed
     bad_manifest = dict(manifest, meta_key="serenedb/../evil.tar.zst")

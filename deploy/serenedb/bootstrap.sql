@@ -66,6 +66,8 @@ CREATE INDEX idx_comments ON public."comments" USING inverted (
     "comment" english_pos, "text_content" english_pos
 ) INCLUDE ("comment_id", "docket_id", "agency_code", "organization", "title", "posted_date")
 TABLESPACE r2_idx;
+SET sdb_compact_target_segments = 4;
+VACUUM (COMPACT_INDEX) idx_comments;
 
 -- Multi-chunk deduplicated 384d vector + lexical index
 CREATE OR REPLACE VIEW public."vec_chunks" AS
@@ -82,6 +84,8 @@ CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
     chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
     posted_date, title, snippet, submission_count
 ) TABLESPACE r2_idx;
+SET sdb_compact_target_segments = 4;
+VACUUM (COMPACT_INDEX) idx_vec_chunks;
 
 -- Drop ephemeral RW build secret and persist ONLY read-only R2 credentials
 DROP SECRET r2_build_s3;

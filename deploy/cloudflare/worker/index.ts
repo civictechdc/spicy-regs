@@ -6,7 +6,7 @@
 //   - POST /v2/_internal/embed -> shared-secret protected Workers AI (@cf/baai/bge-small-en-v1.5)
 //     with 512-char cap, 24h edge Cache API caching, and a global SQLite Durable Object
 //     UTC daily neuron budget shared across all replicas and idle sleeps.
-import { Container, getRandom } from "@cloudflare/containers";
+import { Container, getRandom, type StopParams } from "@cloudflare/containers";
 import { DurableObject } from "cloudflare:workers";
 
 const EMBED_MODEL = "@cf/baai/bge-small-en-v1.5" as const;
@@ -15,7 +15,7 @@ const MAX_EMBED_CHARS = 512;
 const EMBED_CACHE_TTL_SECONDS = 86400;
 const DEFAULT_DAILY_NEURON_BUDGET = 9000;
 const NEURONS_PER_MILLION_TOKENS = 1841;
-const DEFAULT_CONTAINER_INSTANCES = 4;
+const DEFAULT_CONTAINER_INSTANCES = 2;
 const MAX_CONTAINER_INSTANCES = 10;
 
 interface WorkerSecretsEnv extends Env {
@@ -110,6 +110,19 @@ export class McpContainer extends Container<WorkerSecretsEnv> {
       }
     }
     this.envVars = vars;
+  }
+
+  override onStart(): void {
+    console.log("McpContainer started");
+  }
+
+  override onStop(params: StopParams): void {
+    console.error("McpContainer stopped", JSON.stringify(params));
+  }
+
+  override onError(error: unknown): never {
+    console.error("McpContainer error", error instanceof Error ? error.message : String(error));
+    throw error;
   }
 }
 

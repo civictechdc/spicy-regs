@@ -92,6 +92,8 @@ def _safe_statement_label(stmt: str) -> str:
         return "CREATE OR REPLACE VIEW"
     if stmt.startswith("CREATE INDEX "):
         return "CREATE INDEX"
+    if stmt.startswith("VACUUM "):
+        return "VACUUM (COMPACT_INDEX)"
     if stmt.startswith("CREATE ROLE "):
         return "CREATE ROLE"
     if stmt.startswith("ALTER ROLE "):
