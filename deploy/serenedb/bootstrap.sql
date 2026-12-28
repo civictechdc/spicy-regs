@@ -43,10 +43,11 @@ CREATE SERVER r2_basin FOREIGN DATA WRAPPER iceberg_fdw OPTIONS (
     token '${R2_RO_CATALOG_TOKEN}'
 );
 
--- Core curated views (all 42 tables in spicy_regs.mcp_server.TABLES are created by bootstrap)
+-- Core curated views (all tables in spicy_regs.mcp_server.TABLES are created by bootstrap)
+-- Iceberg MERGE INTO MOR deletes already deduplicate comments; avoid QUALIFY
+-- window functions in indexed views (SereneDB 26.12.1 rejects CREATE INDEX over them).
 CREATE OR REPLACE VIEW public."comments" AS
-    SELECT * FROM r2_basin."default"."comments"
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY comment_id ORDER BY modify_date DESC NULLS LAST) = 1;
+    SELECT * FROM r2_basin."default"."comments";
 
 CREATE OR REPLACE VIEW public."dockets" AS
     SELECT * FROM r2_basin."default"."dockets";
