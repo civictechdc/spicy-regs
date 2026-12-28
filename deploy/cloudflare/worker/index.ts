@@ -182,10 +182,10 @@ async function handleInternalEmbed(
     });
   }
 
-  // Include model name in cache key and key against the active zone origin so
+  // Include model + pooling mode in cache key and key against the active zone origin so
   // Cloudflare caches.default works on the custom domain (mcp.spicy-regs.dev).
   const reqUrl = new URL(request.url);
-  const cacheKeyHash = await sha256Hex(`${EMBED_MODEL}\0${normalized.toLowerCase()}`);
+  const cacheKeyHash = await sha256Hex(`${EMBED_MODEL}:cls\0${normalized.toLowerCase()}`);
   const cacheUrl = new URL(`/v2/_internal/embed-cache/${cacheKeyHash}`, reqUrl.origin);
   const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
   const cache = caches.default;
@@ -215,7 +215,9 @@ async function handleInternalEmbed(
 
   let aiResult: unknown;
   try {
-    aiResult = await env.AI.run(EMBED_MODEL, { text: [normalized] });
+    // Explicit pooling: "cls" is required for exact (0.999999 cosine) parity with
+    // HuggingFace BAAI/bge-small-en-v1.5; Workers AI defaults to mean pooling (~0.934).
+    aiResult = await env.AI.run(EMBED_MODEL, { text: [normalized], pooling: "cls" });
   } catch {
     ctx.waitUntil(budgetStub.refund(neurons));
     return new Response(JSON.stringify({ error: "embedding_provider_error" }), {

@@ -851,7 +851,7 @@ def _call_workers_ai_embed(query: str) -> list[float]:
         shared_secret = os.environ.get("SPICY_REGS_EMBED_SECRET", "").strip()
         if shared_secret:
             headers["X-Embed-Token"] = shared_secret
-        resp = client.post(target, json={"text": [query]}, headers=headers, timeout=10.0)
+        resp = client.post(target, json={"text": [query], "pooling": "cls"}, headers=headers, timeout=10.0)
         if resp.status_code == 429:
             try:
                 err_body = resp.json()
@@ -878,7 +878,7 @@ def _call_workers_ai_embed(query: str) -> list[float]:
         )
         resp = client.post(
             url,
-            json={"text": [query]},
+            json={"text": [query], "pooling": "cls"},
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             timeout=15.0,
         )
