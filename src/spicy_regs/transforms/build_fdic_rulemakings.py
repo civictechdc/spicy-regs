@@ -32,7 +32,7 @@ from spicy_regs.sources.fdic_rulemakings import (
     StoredPublication,
     make_comment_page_id,
 )
-from spicy_regs.transforms.pdf_text import extract_pdf_text
+from spicy_regs.transforms.pdf_text import extract_pdf_text, scrub_surrogates
 
 RULEMAKINGS_OUTPUT = "fdic_rulemakings.parquet"
 COMMENTS_OUTPUT = "fdic_comments.parquet"
@@ -183,7 +183,8 @@ def _shape_comment(doc: dict[str, Any], fetched_at: str) -> dict[str, Any]:
         "submission_count": int(doc.get("submission_count") or 1),
         "document_url": doc.get("document_url"),
         "document_format": doc.get("document_format"),
-        "text_content": doc.get("text_content"),
+        # Scrub here too: a lone surrogate from any extractor fails the whole write.
+        "text_content": scrub_surrogates(text) if (text := doc.get("text_content")) else text,
         "text_extraction_status": doc.get("text_extraction_status"),
         "fetched_at": fetched_at,
     }
