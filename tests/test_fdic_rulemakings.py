@@ -1092,3 +1092,25 @@ def test_fdic_client_skips_malformed_drupal_typo_urls():
         assert called == []
     finally:
         client.close()
+
+
+def test_shape_comment_scrubs_lone_surrogates_so_the_parquet_write_succeeds() -> None:
+    import pyarrow as pa
+
+    from spicy_regs.transforms.build_fdic_rulemakings import COMMENT_SCHEMA, _shape_comment
+
+    row = _shape_comment(
+        {
+            "comment_id": "c1",
+            "comment_page_id": "p1",
+            "publication_id": "pub1",
+            "comment_type": "comment",
+            "text_content": "text from a bad ToUnicode map \udc8f\ud835 here",
+            "text_extraction_status": "ok",
+        },
+        "2026-12-28T00:00:00Z",
+    )
+    assert row["text_content"] == "text from a bad ToUnicode map \ufffd\ufffd here"
+    # Before the scrub, this raised UnicodeEncodeError ("surrogates not allowed").
+    table = pa.Table.from_pylist([row], schema=COMMENT_SCHEMA)
+    assert table.num_rows == 1

@@ -71,3 +71,30 @@ def test_extracts_real_regulations_gov_pdfs(filename: str, needle: str) -> None:
     assert result.status is PdfTextStatus.OK
     assert result.page_count >= 1
     assert needle in result.text
+
+
+def test_scrub_surrogates_replaces_lone_surrogates() -> None:
+    from spicy_regs.transforms.pdf_text import scrub_surrogates
+
+    text = "before \ud83d after \udc00 end"
+    cleaned = scrub_surrogates(text)
+    assert cleaned == "before \ufffd after \ufffd end"
+    cleaned.encode("utf-8")  # must not raise
+
+
+def test_scrub_surrogates_joins_a_valid_pair_and_leaves_clean_text_alone() -> None:
+    from spicy_regs.transforms.pdf_text import scrub_surrogates
+
+    assert scrub_surrogates("smile \ud83d\ude00") == "smile \U0001f600"
+    clean = "plain text, café"
+    assert scrub_surrogates(clean) is clean
+
+
+def test_extracted_text_never_holds_lone_surrogates(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pypdf import PageObject
+
+    monkeypatch.setattr(PageObject, "extract_text", lambda self, *a, **k: "broken \udc8f map")
+    result = extract_pdf_text(make_pdf(["anything"]))
+    assert result.status is PdfTextStatus.OK
+    assert result.text == "broken \ufffd map"
+    result.text.encode("utf-8")

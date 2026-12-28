@@ -30,6 +30,20 @@ from pypdf.errors import PyPdfError
 PAGE_SEPARATOR = "\n\n"
 
 
+def scrub_surrogates(text: str) -> str:
+    """Return ``text`` with any lone UTF-16 surrogates replaced by U+FFFD.
+
+    pypdf can decode a PDF with a broken ToUnicode map into lone surrogate code
+    points (U+D800..U+DFFF). Python strings hold them, but they can't be
+    encoded as UTF-8, so pyarrow fails the whole Parquet write ("surrogates not
+    allowed"), as the FDIC rollup did on 2026-12-28. A valid high/low pair is
+    joined into its real character; anything left over becomes U+FFFD.
+    """
+    if not any("\ud800" <= ch <= "\udfff" for ch in text):
+        return text
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 class PdfTextStatus(str, Enum):
     """Outcome of an extraction attempt.
 
@@ -97,7 +111,7 @@ def extract_pdf_text(data: bytes) -> PdfTextResult:
     except (PyPdfError, OSError, ValueError) as exc:
         return PdfTextResult(PdfTextStatus.ERROR, "", 0, error=str(exc))
 
-    text = PAGE_SEPARATOR.join(p.strip() for p in parts).strip()
+    text = scrub_surrogates(PAGE_SEPARATOR.join(p.strip() for p in parts).strip())
     if not text:
         return PdfTextResult(PdfTextStatus.EMPTY, "", page_count)
     return PdfTextResult(PdfTextStatus.OK, text, page_count)
