@@ -621,6 +621,16 @@ def test_build_serenedb_index_security_guards(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="forbidden secret R2_SECRET_ACCESS_KEY"):
         mod.verify_no_leaked_secrets(leaked_dir, [("R2_SECRET_ACCESS_KEY", "RW_SUPER_SECRET_KEY")])
 
+    # _archive_metadata excludes temp/* spill/cache files so meta.tar.zst stays tiny
+    cat_dir = tmp_path / "cat_dir"
+    (cat_dir / "global").mkdir(parents=True)
+    (cat_dir / "temp").mkdir(parents=True)
+    (cat_dir / "global" / "pg_control").write_bytes(b"ctrl")
+    (cat_dir / "temp" / "huge_spill.bin").write_bytes(b"X" * (2 * 1024 * 1024))
+    archive, _, size_bytes = mod._archive_metadata(cat_dir, tmp_path / "out.tar.zst")
+    assert archive.exists()
+    assert size_bytes < 10_000
+
     # _safe_statement_label never leaks any secret value
     stmts = serenedb.render_bootstrap_sql(
         tables=("dockets",),
