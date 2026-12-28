@@ -45,7 +45,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The scheduled build needs live infrastructure that #290 left for Phase 3
+  # (the private R2 bucket, read-only R2 keys and the RO role password). Until
+  # those secrets exist, a scheduled run skips with a notice instead of failing
+  # every night (first scheduled run, 2026-12-28, failed on missing R2_RO_*).
+  # A manual dispatch still runs and fails loudly, so a misconfiguration shows.
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: Check that the SereneDB secrets are configured
+        id: check
+        env:
+          R2_RO_ACCESS_KEY_ID: ${{ secrets.R2_RO_ACCESS_KEY_ID }}
+          R2_RO_SECRET_ACCESS_KEY: ${{ secrets.R2_RO_SECRET_ACCESS_KEY }}
+          SERENEDB_RO_PASSWORD: ${{ secrets.SERENEDB_RO_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          missing=()
+          [ -n "$R2_RO_ACCESS_KEY_ID" ] || missing+=(R2_RO_ACCESS_KEY_ID)
+          [ -n "$R2_RO_SECRET_ACCESS_KEY" ] || missing+=(R2_RO_SECRET_ACCESS_KEY)
+          [ -n "$SERENEDB_RO_PASSWORD" ] || missing+=(SERENEDB_RO_PASSWORD)
+          if [ "${#missing[@]}" -eq 0 ] || [ "$EVENT_NAME" != "schedule" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping the scheduled SereneDB build: ${missing[*]} not configured yet (Phase 3 of #290)."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-index:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.ready == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
