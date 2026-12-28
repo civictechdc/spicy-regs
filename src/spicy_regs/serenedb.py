@@ -1764,15 +1764,13 @@ def _build_bootstrap_ddl(
 
     for table in tables:
         _validate_identifier(table, "table")
-        if table == "comments" and use_basin:
+        if table in ("comments", "dockets") and use_basin:
+            # Query Basin Iceberg tables directly without QUALIFY ROW_NUMBER():
+            # Iceberg MERGE INTO MOR positional deletes already enforce unique
+            # comment_id, and SereneDB 26.12.1 rejects CREATE INDEX on views
+            # containing window functions.
             stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS '
-                f'SELECT * FROM r2_basin."{basin_namespace}"."comments" '
-                f"QUALIFY ROW_NUMBER() OVER (PARTITION BY comment_id ORDER BY modify_date DESC NULLS LAST) = 1"
-            )
-        elif table == "dockets" and use_basin:
-            stmts.append(
-                f'CREATE OR REPLACE VIEW public."{table}" AS SELECT * FROM r2_basin."{basin_namespace}"."dockets"'
+                f'CREATE OR REPLACE VIEW public."{table}" AS SELECT * FROM r2_basin."{basin_namespace}"."{table}"'
             )
         elif table == "comments":
             stmts.append(

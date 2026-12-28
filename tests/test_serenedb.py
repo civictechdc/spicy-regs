@@ -436,6 +436,7 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "FOREIGN DATA WRAPPER iceberg_fdw" in joined
     assert "authorization_type 'oauth2'" in joined
     assert 'r2_basin."default"."comments"' in joined
+    assert "QUALIFY ROW_NUMBER" not in joined  # SereneDB 26.12.1 rejects CREATE INDEX over window-function views
     assert "INCLUDE (" in joined
     assert "TABLESPACE r2_idx" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
