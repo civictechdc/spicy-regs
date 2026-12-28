@@ -62,7 +62,11 @@ BASE_TABLE_CHECKS = (
 )
 
 EXTERNAL_DATE_CHECKS = (
-    DateCheck("federal_register", "publication_date", 3),
+    # The Federal Register publishes no edition on weekends, federal holidays or
+    # closures. A Thursday closure plus a Friday holiday leaves four days with no
+    # edition (2026-12-24 to 12-27: the 12-27 check paged on age 4 with the job
+    # healthy), so use the same 4-day budget as the base tables.
+    DateCheck("federal_register", "publication_date", 4),
     DateCheck("lobbying_filings", "dt_posted", 3),
     # Both metrics matter: update_date alone can stay green while recent
     # legislative actions are missing from an incompletely seeded congress.
