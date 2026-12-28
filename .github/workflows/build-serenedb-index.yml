@@ -228,7 +228,7 @@ jobs:
               try:
                   with psycopg.connect(ro_dsn, autocommit=False, connect_timeout=3) as conn:
                       assert conn.execute("SELECT 1").fetchone() == (1,)
-                      assert conn.execute("SHOW transaction_read_only").fetchone() == ("on",)
+                      assert conn.execute("SHOW default_transaction_read_only").fetchone() == ("on",)
                       conn.rollback()
                       break
               except Exception as exc:
@@ -236,6 +236,15 @@ jobs:
                   time.sleep(0.5)
           else:
               raise SystemExit(f"RO smoke test timed out connecting as spicy_mcp_ro ({last_err})")
+
+          # Verify spicy_mcp_ro cannot write
+          with psycopg.connect(ro_dsn, autocommit=False, connect_timeout=3) as conn:
+              try:
+                  conn.execute("CREATE TABLE _smoke_should_fail (x INT)")
+              except Exception:
+                  conn.rollback()
+              else:
+                  raise SystemExit("Smoke test failed: spicy_mcp_ro write unexpectedly succeeded")
 
           # Verify locked superuser cannot log in
           try:

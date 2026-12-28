@@ -28,6 +28,10 @@ CREATE SECRET r2_build_s3 (
     REGION 'auto'
 );
 
+-- Disable background compaction on immutable read-only R2-tablespace indexes
+-- so stateless serving replicas never issue 403 PUT/DELETE compaction calls.
+SET compaction_interval = 0;
+
 CREATE TEXT SEARCH DICTIONARY english_pos AS
     split_text(case := 'lower')
     | normalize_tokens('en_US.UTF-8', accent := false)

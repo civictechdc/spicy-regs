@@ -104,6 +104,8 @@ def _safe_statement_label(stmt: str) -> str:
         return "GRANT SELECT"
     if stmt == "CHECKPOINT":
         return "CHECKPOINT"
+    if stmt.startswith("SET "):
+        return "SET session parameter"
     return "DDL statement"
 
 
