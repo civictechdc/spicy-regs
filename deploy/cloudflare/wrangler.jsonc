@@ -21,12 +21,12 @@
     "binding": "AI"
   },
   // Parallel blue/green route during /v2/mcp validation (keeps Cloud Run /mcp live):
-  // Once smoke-tested on *.workers.dev, uncomment BOTH `routes` AND `"workers_dev": false`
-  // so traffic goes strictly through mcp.spicy-regs.dev (enforcing Cloudflare WAF rate limits).
-  // "workers_dev": false,
-  // "routes": [
-  //   { "pattern": "mcp.spicy-regs.dev/v2/*", "zone_name": "spicy-regs.dev" }
-  // ],
+  // workers_dev is disabled so all v2 traffic goes strictly through mcp.spicy-regs.dev,
+  // enforcing Cloudflare WAF rate limits (30 req/10s) and edge Cache API on /v2/_internal/embed.
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "mcp.spicy-regs.dev/v2/*", "zone_name": "spicy-regs.dev" }
+  ],
   "containers": [
     {
       "class_name": "McpContainer",

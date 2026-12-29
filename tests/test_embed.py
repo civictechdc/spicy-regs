@@ -220,3 +220,133 @@ def test_embed_parquet_raises_on_truncated_encoder_response(tmp_path):
 
     with pytest.raises(RuntimeError, match="returned 1 vectors for batch of 2"):
         embed.embed_parquet(in_path, out_path, "dockets", lambda _: [[1.0, 0.0, 0.0, 0.0]], dims=4, batch_size=2)
+
+
+def test_backfill_embeddings_discovery_resume_and_cleanup(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "backfill_embeddings",
+        Path(__file__).resolve().parent.parent / "scripts" / "backfill_embeddings.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
+
+    # Seed an in-memory fake R2 bucket with 1 flat corpus + 2 comment agency shards
+    dockets_src = tmp_path / "seed_dockets.parquet"
+    pl.DataFrame(
+        {
+            "docket_id": ["D-1"],
+            "agency_code": ["EPA"],
+            "title": ["Clean Water Rule"],
+            "abstract": ["PFAS drinking water standards."],
+            "modify_date": ["2026-06-01"],
+        }
+    ).write_parquet(dockets_src)
+    epa_src = tmp_path / "seed_epa.parquet"
+    pl.DataFrame(
+        {
+            "comment_id": ["EPA-1", "EPA-2"],
+            "docket_id": ["D-1", "D-1"],
+            "agency_code": ["EPA", "EPA"],
+            "posted_date": ["2026-06-02", "2026-06-03"],
+            "title": ["From A", "From B"],
+            "comment": ["Support strict limits.", "Support strict limits."],
+            "text_content": [None, None],
+        }
+    ).write_parquet(epa_src)
+    fda_src = tmp_path / "seed_fda.parquet"
+    pl.DataFrame(
+        {
+            "comment_id": ["FDA-1"],
+            "docket_id": ["FDA-2026-01"],
+            "agency_code": ["FDA"],
+            "posted_date": ["2026-06-04"],
+            "title": ["From C"],
+            "comment": ["Label allergens clearly."],
+            "text_content": [None],
+        }
+    ).write_parquet(fda_src)
+
+    store: dict[str, bytes] = {
+        "dockets.parquet": dockets_src.read_bytes(),
+        "comments/agency/agency_code=EPA/part-0.parquet": epa_src.read_bytes(),
+        "comments/agency/agency_code=FDA/part-0.parquet": fda_src.read_bytes(),
+        # Unsafe key should be ignored by _COMMENTS_SHARD_RE
+        "comments/agency/agency_code=../evil/part-0.parquet": b"ignored",
+    }
+
+    class _FakePaginator:
+        def paginate(self, *, Bucket, Prefix):
+            contents = [{"Key": k, "Size": len(v)} for k, v in sorted(store.items()) if k.startswith(Prefix)]
+            yield {"Contents": contents}
+
+    class _FakeS3:
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return _FakePaginator()
+
+        def head_object(self, *, Bucket, Key):
+            return {"ContentLength": len(store[Key])}
+
+        def download_file(self, bucket, key, filename):
+            Path(filename).write_bytes(store[key])
+
+        def upload_file(self, filename, bucket, key, ExtraArgs=None):
+            store[key] = Path(filename).read_bytes()
+
+    fake_s3 = _FakeS3()
+    jobs = mod.discover_jobs(fake_s3, bucket="spicy-regs", corpora=["comments", "dockets"])
+    # Flat corpora always come before comments shards, unsafe key excluded
+    assert [j.label for j in jobs] == ["dockets", "comments/FDA", "comments/EPA"] or [j.label for j in jobs] == [
+        "dockets",
+        "comments/EPA",
+        "comments/FDA",
+    ]
+    assert jobs[0].label == "dockets"
+    assert len(jobs) == 3
+
+    # Agency filter restricts comments cleanly
+    epa_only = mod.discover_jobs(fake_s3, bucket="spicy-regs", corpora=["comments"], agencies={"EPA"})
+    assert [j.dest_key for j in epa_only] == ["embeddings/chunks/comments/agency_code=EPA.parquet"]
+
+    # End-to-end main() run + resumable skip on 2nd run
+    monkeypatch.setattr(mod.r2, "get_r2_client", lambda: fake_s3)
+    encode_calls: list[int] = []
+
+    def fake_loader(model_name, device, dtype="auto"):
+        def _enc(texts):
+            encode_calls.append(len(texts))
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+        return _enc, 4
+
+    monkeypatch.setattr(mod, "load_local_encoder", fake_loader)
+    work_dir = tmp_path / "scratch"
+    rc1 = mod.main(
+        ["--corpora", "dockets", "comments", "--agencies", "EPA", "--device", "cpu", "--work-dir", str(work_dir)]
+    )
+    assert rc1 == 0
+    assert "embeddings/chunks/dockets/part-0.parquet" in store
+    assert "embeddings/chunks/comments/agency_code=EPA.parquet" in store
+    assert "embeddings/chunks/comments/agency_code=FDA.parquet" not in store
+    assert len(encode_calls) == 2
+
+    # Second identical run resumes cleanly and embeds zero new shards
+    rc2 = mod.main(
+        ["--corpora", "dockets", "comments", "--agencies", "EPA", "--device", "cpu", "--work-dir", str(work_dir)]
+    )
+    assert rc2 == 0
+    assert len(encode_calls) == 2
+
+    # Verify uploaded EPA shard has deduplicated 1 chunk with submission_count=2
+    epa_out = tmp_path / "verify_epa.parquet"
+    epa_out.write_bytes(store["embeddings/chunks/comments/agency_code=EPA.parquet"])
+    rows = pq.read_table(epa_out).to_pylist()
+    assert len(rows) == 1
+    assert rows[0]["submission_count"] == 2
+    assert rows[0]["agency_code"] == "EPA"

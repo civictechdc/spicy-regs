@@ -423,20 +423,54 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / (na * nb)
 
 
-def _load_local_encoder(model_name: str, device: str) -> tuple[Callable[[list[str]], list[list[float]]], int]:
+def _resolve_torch_dtype(device: str, dtype: str) -> Any:
+    """Resolve requested precision string (``auto|fp32|fp16|bf16``) to a ``torch.dtype``."""
+    import torch  # ty: ignore[unresolved-import]
+
+    norm = dtype.strip().lower()
+    if norm == "auto":
+        if device.startswith("cuda") and torch.cuda.is_available():
+            return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.float32
+    mapping = {
+        "fp32": torch.float32,
+        "float32": torch.float32,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+    }
+    if norm not in mapping:
+        raise ValueError(f"Unsupported dtype {dtype!r}; expected auto, fp32, fp16, or bf16")
+    return mapping[norm]
+
+
+def load_local_encoder(
+    model_name: str,
+    device: str,
+    *,
+    dtype: str = "auto",
+) -> tuple[Callable[[list[str]], list[list[float]]], int]:
     try:
         from sentence_transformers import SentenceTransformer  # ty: ignore[unresolved-import]
     except ImportError as exc:
         raise RuntimeError(
             "Local GPU/CPU embedding requires `pip install 'spicy-regs[embed]'` (sentence-transformers + torch)"
         ) from exc
-    model = SentenceTransformer(model_name, device=device)
+    torch_dtype = _resolve_torch_dtype(device, dtype)
+    model_kwargs: dict[str, Any] = {}
+    if str(torch_dtype) != "torch.float32":
+        model_kwargs["torch_dtype"] = torch_dtype
+    model = SentenceTransformer(model_name, device=device, model_kwargs=model_kwargs or None)
     dim_fn = getattr(model, "get_embedding_dimension", model.get_sentence_embedding_dimension)
     dims = int(dim_fn() or EMBEDDING_DIMS)
 
     def encode_batch(texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
         arr = model.encode(
             texts,
+            batch_size=len(texts),
             show_progress_bar=False,
             convert_to_numpy=True,
             normalize_embeddings=True,
@@ -446,6 +480,9 @@ def _load_local_encoder(model_name: str, device: str) -> tuple[Callable[[list[st
     return encode_batch, dims
 
 
+_load_local_encoder = load_local_encoder
+
+
 def _make_workers_ai_encoder(
     *,
     account_id: str | None = None,
@@ -453,7 +490,12 @@ def _make_workers_ai_encoder(
     max_neurons: int | None = None,
 ) -> tuple[Callable[[list[str]], list[list[float]]], int]:
     acct = (account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")).strip()
-    tok = (api_token or os.environ.get("CLOUDFLARE_AI_TOKEN", "") or os.environ.get("CLOUDFLARE_API_TOKEN", "")).strip()
+    tok = (
+        api_token
+        or os.environ.get("CLOUDFLARE_AI_TOKEN", "")
+        or os.environ.get("CLOUDFLARE_CONTAINERS_API_TOKEN", "")
+        or os.environ.get("CLOUDFLARE_API_TOKEN", "")
+    ).strip()
     if not (acct and tok):
         raise RuntimeError("Workers AI backend requires CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_AI_TOKEN")
     if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", acct):
@@ -593,17 +635,22 @@ def _iter_source_rows(
     pf = pq.ParquetFile(input_path)
     cols = _spec_columns(spec, set(pf.schema_arrow.names))
     if sample is not None and sample < pf.metadata.num_rows:
+        del pf
         df = pl.read_parquet(input_path, columns=cols).sample(n=sample, seed=42)
         return len(df), df.iter_rows(named=True)
 
     total_rows = pf.metadata.num_rows
 
     def _gen() -> Iterable[dict[str, Any]]:
-        for batch in pf.iter_batches(batch_size=50_000, columns=cols):
-            names = batch.schema.names
-            col_lists = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-            for idx in range(batch.num_rows):
-                yield {names[c]: col_lists[c][idx] for c in range(len(names))}
+        nonlocal pf
+        try:
+            for batch in pf.iter_batches(batch_size=50_000, columns=cols):
+                names = batch.schema.names
+                col_lists = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
+                for idx in range(batch.num_rows):
+                    yield {names[c]: col_lists[c][idx] for c in range(len(names))}
+        finally:
+            pf = None
 
     return total_rows, _gen()
 
@@ -667,6 +714,7 @@ def embed_parquet(
     spec = CORPUS_SPECS[data_type]
     source_rows, row_iter = _iter_source_rows(input_path, spec, sample)
     chunks = build_deduped_chunks(row_iter, data_type, max_chars=max_chars, overlap_chars=overlap_chars)
+    del row_iter
 
     # Global vector cache by chunk_hash (packed float32 bytes): reuses both prior
     # runs AND identical chunks shared across different dockets/agencies so each
@@ -738,6 +786,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--prior", type=Path, default=None, help="Prior embeddings Parquet for incremental reuse")
     parser.add_argument("--device", default="cuda", help="Torch device for local backend (cuda, cpu, mps)")
+    parser.add_argument(
+        "--dtype",
+        choices=["auto", "fp32", "fp16", "bf16"],
+        default="auto",
+        help="Model precision for local backend (auto picks bf16/fp16 on CUDA, fp32 on CPU/MPS)",
+    )
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--max-chars", type=int, default=DEFAULT_CHUNK_MAX_CHARS)
     parser.add_argument("--overlap-chars", type=int, default=DEFAULT_CHUNK_OVERLAP_CHARS)
@@ -758,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
             "SEC rulemaking on climate-related financial disclosures for public registrants.",
             "Copyright Royalty Board determination of webcasting statutory license rates.",
         ]
-        local_enc, _ = _load_local_encoder(EMBEDDING_MODEL_HF, args.device)
+        local_enc, _ = _load_local_encoder(EMBEDDING_MODEL_HF, args.device, dtype=args.dtype)
         cf_enc, _ = _make_workers_ai_encoder(max_neurons=100)
         report = verify_encoder_parity(samples, local_enc, cf_enc)
         print(
@@ -784,7 +838,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size = min(args.batch_size, WORKERS_AI_BATCH_SIZE)
     else:
         model_name = args.model or MODEL_PRESETS[args.preset]["name"]
-        encode_fn, dims = _load_local_encoder(model_name, args.device)
+        encode_fn, dims = _load_local_encoder(model_name, args.device, dtype=args.dtype)
         batch_size = args.batch_size
 
     stats = embed_parquet(
