@@ -730,6 +730,10 @@ def embed_parquet(
             unique_to_encode[chash] = chunk["chunk_text"]
 
     encode_items = list(unique_to_encode.items())
+    # Sort descending by text length so each GPU batch groups similar-length
+    # chunks (avoiding quadratic padding waste) and hits peak VRAM on batch 0
+    # without altering output Parquet row order.
+    encode_items.sort(key=lambda item: len(item[1]), reverse=True)
     for i in tqdm(range(0, len(encode_items), batch_size), desc=f"Embedding {data_type}"):
         batch = encode_items[i : i + batch_size]
         vecs = encode_batch([text for _, text in batch])
