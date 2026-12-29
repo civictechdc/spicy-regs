@@ -279,11 +279,11 @@ def test_backfill_embeddings_discovery_resume_and_cleanup(tmp_path, monkeypatch)
         }
     ).write_parquet(dockets_src)
     epa_src = tmp_path / "seed_epa.parquet"
+    # Omit agency_code column to mirror Hive-partitioned comments/agency/agency_code=*/part-0.parquet
     pl.DataFrame(
         {
             "comment_id": ["EPA-1", "EPA-2"],
             "docket_id": ["D-1", "D-1"],
-            "agency_code": ["EPA", "EPA"],
             "posted_date": ["2026-06-02", "2026-06-03"],
             "title": ["From A", "From B"],
             "comment": ["Support strict limits.", "Support strict limits."],
@@ -291,11 +291,11 @@ def test_backfill_embeddings_discovery_resume_and_cleanup(tmp_path, monkeypatch)
         }
     ).write_parquet(epa_src)
     fda_src = tmp_path / "seed_fda.parquet"
+    # Omit agency_code column to mirror Hive-partitioned comments/agency/agency_code=*/part-0.parquet
     pl.DataFrame(
         {
             "comment_id": ["FDA-1"],
             "docket_id": ["FDA-2026-01"],
-            "agency_code": ["FDA"],
             "posted_date": ["2026-06-04"],
             "title": ["From C"],
             "comment": ["Label allergens clearly."],
@@ -341,9 +341,10 @@ def test_backfill_embeddings_discovery_resume_and_cleanup(tmp_path, monkeypatch)
     assert jobs[0].label == "dockets"
     assert len(jobs) == 3
 
-    # Agency filter restricts comments cleanly
+    # Agency filter restricts comments cleanly and preserves Hive partition agency
     epa_only = mod.discover_jobs(fake_s3, bucket="spicy-regs", corpora=["comments"], agencies={"EPA"})
     assert [j.dest_key for j in epa_only] == ["embeddings/chunks/comments/agency_code=EPA.parquet"]
+    assert epa_only[0].agency == "EPA"
 
     # End-to-end main() run + resumable skip on 2nd run
     monkeypatch.setattr(mod.r2, "get_r2_client", lambda: fake_s3)

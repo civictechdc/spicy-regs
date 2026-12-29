@@ -36,6 +36,7 @@ NEURONS_PER_MILLION_TOKENS = 1841
 DEFAULT_EMBED_CACHE_SIZE = 2048
 DEFAULT_RRF_K = 60
 DEFAULT_RRF_CANDIDATES = 50
+DEFAULT_IVF_SEARCH_NPROBE = 2
 DEFAULT_RO_ROLE = "spicy_mcp_ro"
 VECTOR_CHUNKS_VIEW = "vec_chunks"
 VECTOR_CHUNKS_INDEX = "idx_vec_chunks"
@@ -1008,6 +1009,22 @@ def _parse_timeout_ms(raw: str | None, default_ms: int = 60_000) -> int:
     return max(100, value * 60_000)
 
 
+def _parse_ivf_nprobe(raw: str | None, default: int = DEFAULT_IVF_SEARCH_NPROBE) -> int:
+    """Parse ``SPICY_REGS_SERENEDB_IVF_NPROBE`` (``-1`` for engine auto, or ``1..128``)."""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        return default
+    if value == -1:
+        return -1
+    if 1 <= value <= 128:
+        return value
+    return default
+
+
 class SereneDBClient:
     """Read-only SereneDB client backed by psycopg (with hardened connection pool)."""
 
@@ -1016,6 +1033,7 @@ class SereneDBClient:
         dsn: str,
         *,
         statement_timeout_ms: int | None = None,
+        ivf_search_nprobe: int | None = None,
         pool_max_size: int | None = None,
         connect_fn: Callable[[str], Any] | None = None,
         enforce_tx_guard: bool | None = None,
@@ -1025,6 +1043,11 @@ class SereneDBClient:
             statement_timeout_ms
             if statement_timeout_ms is not None
             else _parse_timeout_ms(os.environ.get("SPICY_REGS_STATEMENT_TIMEOUT"), default_ms=60_000)
+        )
+        self.ivf_search_nprobe = (
+            ivf_search_nprobe
+            if ivf_search_nprobe is not None
+            else _parse_ivf_nprobe(os.environ.get("SPICY_REGS_SERENEDB_IVF_NPROBE"))
         )
         if pool_max_size is None:
             raw_pool = os.environ.get("SPICY_REGS_SERENEDB_POOL_MAX", "").strip()
@@ -1086,6 +1109,7 @@ class SereneDBClient:
         max_rows: int | None = None,
         adapt_qmark: bool = False,
         wrap_limit: bool = False,
+        ivf_nprobe: int | None = None,
     ) -> _QueryResult:
         # Only adapt `?` -> `%s` and escape `%` -> `%%` when parameters are actually bound;
         # otherwise psycopg sends raw SQL without percent-interpolation.
@@ -1095,10 +1119,10 @@ class SereneDBClient:
         pool = self._get_pool()
         if pool is not None:
             with pool.connection() as conn:
-                return self._run_on_conn(conn, query_sql, params, max_rows=max_rows)
+                return self._run_on_conn(conn, query_sql, params, max_rows=max_rows, ivf_nprobe=ivf_nprobe)
         conn = self._open_direct()
         try:
-            return self._run_on_conn(conn, query_sql, params, max_rows=max_rows)
+            return self._run_on_conn(conn, query_sql, params, max_rows=max_rows, ivf_nprobe=ivf_nprobe)
         finally:
             conn.close()
 
@@ -1109,6 +1133,7 @@ class SereneDBClient:
         params: Sequence[Any] | None,
         *,
         max_rows: int | None,
+        ivf_nprobe: int | None = None,
     ) -> _QueryResult:
         if not self._enforce_tx_guard:
             with conn.cursor() as cur:
@@ -1128,6 +1153,8 @@ class SereneDBClient:
                 cur.execute("BEGIN TRANSACTION READ ONLY")
                 if self.statement_timeout_ms:
                     cur.execute(f"SET LOCAL statement_timeout = '{int(self.statement_timeout_ms)}ms'")
+                if ivf_nprobe is not None and ivf_nprobe > 0:
+                    cur.execute(f"SET LOCAL sdb_ivf_search_nprobe = {int(ivf_nprobe)}")
                 if params:
                     cur.execute(sql, tuple(params))
                 else:
@@ -1654,7 +1681,8 @@ def semantic_search(
         limit=limit,
     )
     try:
-        res = client.execute_query(sql, params, max_rows=limit)
+        nprobe = client.ivf_search_nprobe if effective_mode in ("hybrid", "vector") else None
+        res = client.execute_query(sql, params, max_rows=limit, ivf_nprobe=nprobe)
     except Exception as exc:
         if _is_missing_vector_index_error(exc):
             logger.warning("Vector index unavailable (%s); degrading semantic_search to BM25", type(exc).__name__)
@@ -1848,10 +1876,14 @@ def _build_bootstrap_ddl(
         stmts.append("SET sdb_ivf_sample_factor = 0.05")
         stmts.append(
             f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
-            "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
-            "posted_date, title, chunk_text, snippet, submission_count, "
+            "SELECT chunk_id, corpus, parent_id, chunk_index, "
+            "COALESCE("
+            "NULLIF(agency_code, ''), "
+            r"NULLIF(regexp_extract(filename, 'agency_code=([^/]+)\.parquet$', 1), '')"
+            ") AS agency_code, "
+            "docket_id, posted_date, title, chunk_text, snippet, submission_count, "
             f"CAST(embedding AS FLOAT[{EMBEDDING_DIMS}]) AS embedding "
-            f"FROM read_parquet({_sql_quote(embeddings_glob)}, union_by_name=true)"
+            f"FROM read_parquet({_sql_quote(embeddings_glob)}, union_by_name=true, filename=true)"
         )
         stmts.append(
             f'CREATE INDEX {VECTOR_CHUNKS_INDEX} ON public."{VECTOR_CHUNKS_VIEW}" '
@@ -1887,6 +1919,7 @@ def _build_bootstrap_ddl(
             f"CREATE ROLE {ro_role} {role_clause}",
             f"ALTER ROLE {ro_role} SET default_transaction_read_only = on",
             f"ALTER ROLE {ro_role} SET statement_timeout = {_sql_quote(ro_statement_timeout)}",
+            f"ALTER ROLE {ro_role} SET sdb_ivf_search_nprobe = {DEFAULT_IVF_SEARCH_NPROBE}",
             "REVOKE TEMP ON DATABASE postgres FROM PUBLIC",
             "REVOKE ALL ON SCHEMA public FROM PUBLIC",
             f"GRANT USAGE ON SCHEMA public TO {ro_role}",

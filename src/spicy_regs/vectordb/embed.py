@@ -323,6 +323,7 @@ def build_deduped_chunks(
     *,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
+    default_agency: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deduplicate records by ``(agency_code, docket_id, body_sha256)`` and emit chunks.
 
@@ -350,7 +351,8 @@ def build_deduped_chunks(
         except (TypeError, ValueError):
             count = 1
 
-        agency_code = _normalize_agency_value(row.get(spec.agency_col) if spec.agency_col else None, corpus)
+        raw_agency = row.get(spec.agency_col) if spec.agency_col else None
+        agency_code = _normalize_agency_value(raw_agency if raw_agency not in (None, "") else default_agency, corpus)
         docket_id = _normalize_docket_value(row.get(spec.docket_col) if spec.docket_col else None, corpus)
         body_key = (agency_code, docket_id, bhash)
 
@@ -708,11 +710,18 @@ def embed_parquet(
     prior_path: Path | None = None,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     overlap_chars: int = DEFAULT_CHUNK_OVERLAP_CHARS,
+    default_agency: str | None = None,
 ) -> dict[str, int]:
     """Stream source Parquet, deduplicate & chunk bodies, reuse vectors globally by ``chunk_hash``, write Parquet."""
     spec = CORPUS_SPECS[data_type]
     source_rows, row_iter = _iter_source_rows(input_path, spec, sample)
-    chunks = build_deduped_chunks(row_iter, data_type, max_chars=max_chars, overlap_chars=overlap_chars)
+    chunks = build_deduped_chunks(
+        row_iter,
+        data_type,
+        max_chars=max_chars,
+        overlap_chars=overlap_chars,
+        default_agency=default_agency,
+    )
     del row_iter
 
     # Global vector cache by chunk_hash (packed float32 bytes): reuses both prior

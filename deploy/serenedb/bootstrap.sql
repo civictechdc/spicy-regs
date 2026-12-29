@@ -80,10 +80,14 @@ ALTER INDEX idx_comments SET (compaction_interval = 0);
 SET threads = 2;
 SET sdb_ivf_sample_factor = 0.05;
 CREATE OR REPLACE VIEW public."vec_chunks" AS
-    SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
-           posted_date, title, chunk_text, snippet, submission_count,
+    SELECT chunk_id, corpus, parent_id, chunk_index,
+           COALESCE(
+               NULLIF(agency_code, ''),
+               NULLIF(regexp_extract(filename, 'agency_code=([^/]+)\.parquet$', 1), '')
+           ) AS agency_code,
+           docket_id, posted_date, title, chunk_text, snippet, submission_count,
            CAST(embedding AS FLOAT[384]) AS embedding
-    FROM read_parquet('s3://${R2_BUCKET_NAME}/embeddings/chunks/**/*.parquet', union_by_name=true);
+    FROM read_parquet('s3://${R2_BUCKET_NAME}/embeddings/chunks/**/*.parquet', union_by_name=true, filename=true);
 
 CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
     chunk_id, corpus, parent_id, agency_code, docket_id, posted_date,
@@ -115,6 +119,7 @@ CREATE PERSISTENT SECRET r2_s3_secret (
 CREATE ROLE spicy_mcp_ro LOGIN PASSWORD '${SERENEDB_RO_PASSWORD}';
 ALTER ROLE spicy_mcp_ro SET default_transaction_read_only = on;
 ALTER ROLE spicy_mcp_ro SET statement_timeout = '60s';
+ALTER ROLE spicy_mcp_ro SET sdb_ivf_search_nprobe = 2;
 REVOKE TEMP ON DATABASE postgres FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO spicy_mcp_ro;

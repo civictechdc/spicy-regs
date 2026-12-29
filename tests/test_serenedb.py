@@ -451,8 +451,11 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 500)" in joined
     assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 0)" in joined
     assert stmts.index("ALTER INDEX idx_comments SET (compaction_interval = 0)") < stmts.index("SET threads = 2")
+    assert "union_by_name=true, filename=true" in joined
+    assert r"regexp_extract(filename, 'agency_code=([^/]+)\.parquet$', 1)" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
     assert "embedding ivf (metric = 'cosine', quant = 'sq8')" in joined
+    assert "ALTER ROLE spicy_mcp_ro SET sdb_ivf_search_nprobe = 2" in joined
     assert "REVOKE TEMP ON DATABASE postgres FROM PUBLIC" in joined
     assert 'GRANT SELECT ON public."comments" TO spicy_mcp_ro' in joined
     assert 'GRANT SELECT ON public."vec_chunks" TO spicy_mcp_ro' in joined
@@ -689,3 +692,98 @@ def test_build_serenedb_index_security_guards(tmp_path, monkeypatch):
             "MY_RO_PASSWORD_999",
         ):
             assert secret not in label
+
+
+def test_serenedb_client_ivf_nprobe_parsing_and_tx_guard(monkeypatch):
+    assert serenedb._parse_ivf_nprobe(None) == serenedb.DEFAULT_IVF_SEARCH_NPROBE
+    assert serenedb._parse_ivf_nprobe("") == serenedb.DEFAULT_IVF_SEARCH_NPROBE
+    assert serenedb._parse_ivf_nprobe("4") == 4
+    assert serenedb._parse_ivf_nprobe("-1") == -1
+    assert serenedb._parse_ivf_nprobe("0") == serenedb.DEFAULT_IVF_SEARCH_NPROBE
+    assert serenedb._parse_ivf_nprobe("999") == serenedb.DEFAULT_IVF_SEARCH_NPROBE
+    assert serenedb._parse_ivf_nprobe("bad") == serenedb.DEFAULT_IVF_SEARCH_NPROBE
+
+    monkeypatch.setenv("SPICY_REGS_SERENEDB_IVF_NPROBE", "3")
+    cur = _FakeCursor(
+        [
+            ([], []),  # BEGIN TRANSACTION READ ONLY
+            ([], []),  # SET LOCAL statement_timeout
+            ([], []),  # SET LOCAL sdb_ivf_search_nprobe
+            (
+                [
+                    "chunk_id",
+                    "corpus",
+                    "parent_id",
+                    "chunk_index",
+                    "agency_code",
+                    "docket_id",
+                    "posted_date",
+                    "title",
+                    "snippet",
+                    "submission_count",
+                    "rrf_score",
+                    "bm25_score",
+                    "cosine_distance",
+                ],
+                [
+                    (
+                        "dockets:abc",
+                        "dockets",
+                        "EPA-1",
+                        0,
+                        "EPA",
+                        "EPA-1",
+                        "2026-01-01",
+                        "PFAS Rule",
+                        "PFAS snippet",
+                        1,
+                        0.03,
+                        12.0,
+                        0.15,
+                    )
+                ],
+            ),
+        ]
+    )
+    client = serenedb.SereneDBClient(
+        "postgresql://ro@127.0.0.1:7890/postgres",
+        connect_fn=lambda _: _FakeConn(cur),
+        enforce_tx_guard=True,
+    )
+    assert client.ivf_search_nprobe == 3
+    embedder = serenedb.QueryEmbedder(lambda _: _unit_vec(), daily_neuron_budget=100)
+    res = serenedb.semantic_search(client, embedder, "forever chemicals", corpus="dockets", mode="hybrid", limit=5)
+    assert res["result_count"] == 1
+    executed_sql = [sql for sql, _ in cur.executed]
+    assert "SET LOCAL sdb_ivf_search_nprobe = 3" in executed_sql
+
+    # Pure FTS mode does NOT emit SET LOCAL sdb_ivf_search_nprobe
+    cur_fts = _FakeCursor(
+        [
+            ([], []),  # BEGIN
+            ([], []),  # SET LOCAL statement_timeout
+            (
+                [
+                    "chunk_id",
+                    "corpus",
+                    "parent_id",
+                    "chunk_index",
+                    "agency_code",
+                    "docket_id",
+                    "posted_date",
+                    "title",
+                    "snippet",
+                    "submission_count",
+                    "bm25_score",
+                ],
+                [],
+            ),
+        ]
+    )
+    client_fts = serenedb.SereneDBClient(
+        "postgresql://ro@127.0.0.1:7890/postgres",
+        connect_fn=lambda _: _FakeConn(cur_fts),
+        enforce_tx_guard=True,
+    )
+    serenedb.semantic_search(client_fts, embedder, "forever chemicals", corpus="dockets", mode="fts", limit=5)
+    assert all("sdb_ivf_search_nprobe" not in sql for sql, _ in cur_fts.executed)

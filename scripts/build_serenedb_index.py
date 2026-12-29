@@ -337,7 +337,8 @@ def _execute_statements(
                     and index_bucket
                     and tablespace_prefix
                 ):
-                    _wait_for_compaction_quiescence(index_bucket, tablespace_prefix)
+                    wait_cap = 1800.0 if "idx_vec_chunks" in stmt else 900.0
+                    _wait_for_compaction_quiescence(index_bucket, tablespace_prefix, max_wait_seconds=wait_cap)
                 started = time.monotonic()
                 label = _safe_statement_label(stmt)
                 logger.info("[{}/{}] {}", idx, total, label)
