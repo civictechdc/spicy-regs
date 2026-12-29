@@ -1,26 +1,10 @@
-name: Deploy MCP server
+name: Deploy MCP server (Legacy Cloud Run)
 
-# Builds the MCP container and deploys it to Cloud Run (mcp.spicy-regs.dev)
-# whenever code the server image contains changes on main. Runs the same
-# deploy/cloudrun/deploy.sh used for manual deploys, so the two can't drift;
-# the script's smoke check fails the job if the new revision is unhealthy.
-#
-# Auth is keyless (Workload Identity Federation): GitHub's OIDC token is
-# exchanged for the spicy-regs-deployer service account, scoped to this repo.
-# One-time GCP setup is documented in deploy/cloudrun/README.md. Needs repo
-# variables GCP_WORKLOAD_IDENTITY_PROVIDER and GCP_DEPLOY_SERVICE_ACCOUNT.
+# Retired from automatic push deploys after production cutover of
+# mcp.spicy-regs.dev to Cloudflare Containers (deploy-mcp-v2.yml).
+# Kept as manual workflow_dispatch only for rollback until GCP Cloud Run is deleted.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'src/spicy_regs/mcp_server.py'
-      - 'src/spicy_regs/serenedb.py'
-      - 'src/spicy_regs/_icon.py'
-      - 'pyproject.toml'
-      - 'deploy/cloudflare/Dockerfile'
-      - 'deploy/cloudrun/**'
-      - '.github/workflows/deploy-mcp.yml'
   workflow_dispatch:
 
 permissions:

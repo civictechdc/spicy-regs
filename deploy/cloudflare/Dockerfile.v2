@@ -55,7 +55,7 @@ USER serenedb
 
 ENV PORT=8080 \
     SERENEDB_DATA_DIR=/var/lib/serenedb \
-    SPICY_REGS_MCP_PATH=/v2/mcp \
+    SPICY_REGS_MCP_PATH=/mcp \
     SPICY_REGS_SQL_BACKEND=serenedb
 
 EXPOSE 8080

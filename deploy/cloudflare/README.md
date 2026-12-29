@@ -1,6 +1,6 @@
-# MCP v2 Server on Cloudflare Containers (SereneDB + FastMCP + Workers AI)
+# MCP Server on Cloudflare Containers (SereneDB + FastMCP + Workers AI)
 
-Runs **Spicy Regs MCP v2 (`/v2/mcp`)** 100% inside Cloudflare:
+Runs **Spicy Regs MCP (`https://mcp.spicy-regs.dev/mcp`, with `/v2/mcp` kept as an alias)** 100% inside Cloudflare:
 
 - **Co-located container (`Dockerfile.v2` + `start-v2.sh`):** runs `serened` (SereneDB 26.12.1) bound strictly to `127.0.0.1:7890` alongside canonical `spicy_regs.mcp_server:build_app` (`uvicorn` on `:8080`).
 - **R2 Tablespace storage:** 100% of full-text & multi-chunk IVF vector segments live in the **private** `spicy-regs-serenedb` R2 bucket. On cold start (`<1s`), `fetch_serenedb_meta.py` fetches `serenedb/latest.json` + `meta.tar.zst` (~5–50 KiB) using read-only R2 credentials, verifies SHA-256, and starts `serened --require_existing` with a lazy 128 KiB local block cache (`sdb_external_file_cache`).
@@ -13,7 +13,7 @@ Runs **Spicy Regs MCP v2 (`/v2/mcp`)** 100% inside Cloudflare:
 - `Dockerfile` — legacy v1 DuckDB-only image (still used by `deploy/cloudrun/deploy.sh` for `/mcp`).
 - `start-v2.sh` & `fetch_serenedb_meta.py` — `<1s` private-R2 metadata boot + loopback process supervisor.
 - `wrangler.jsonc` — Container (`standard-3`, `max_instances: 10`), Durable Object binding, and Workers `AI` binding.
-- `worker/index.ts` — load-balances `/v2/mcp`, `/`, `/icon.png` across containers via `getRandom(...)` and serves `/v2/_internal/embed` backed by `EmbedBudget`.
+- `worker/index.ts` — load-balances `/mcp`, `/v2/mcp` (alias → `/mcp`), `/`, `/icon.png` across containers via `getRandom(...)` and serves `/v2/_internal/embed` (`/_internal/embed`) backed by `EmbedBudget`.
 
 ## Secrets (One-Time Setup Before First Deploy)
 
