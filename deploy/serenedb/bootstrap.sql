@@ -28,10 +28,8 @@ CREATE SECRET r2_build_s3 (
     REGION 'auto'
 );
 
--- Session-only build memory optimizations (not persisted into the catalog)
--- plus default compaction_interval = 0 for smaller single-segment indexes.
-SET preserve_insertion_order = false;
-SET enable_external_file_cache = off;
+-- Disable background compaction by default for single-segment FTS indexes
+-- (keep enable_external_file_cache = on so Iceberg MOR scans can spill to temp/).
 SET compaction_interval = 0;
 
 CREATE TEXT SEARCH DICTIONARY english_pos AS
@@ -78,8 +76,9 @@ TABLESPACE r2_idx;
 ALTER INDEX idx_comments SET (compaction_interval = 0);
 
 -- Multi-chunk deduplicated 384d vector + lexical index (built with bounded
--- concurrency and deferred tiered compaction to stay within 16 GB runner RAM)
+-- concurrency, 250k-doc/128 MiB segment caps, and deferred tiered compaction)
 SET threads = 2;
+SET sdb_ivf_sample_factor = 0.05;
 CREATE OR REPLACE VIEW public."vec_chunks" AS
     SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
            posted_date, title, chunk_text, snippet, submission_count,
@@ -93,7 +92,7 @@ CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
 ) INCLUDE (
     chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
     posted_date, title, snippet, submission_count
-) WITH (compaction_interval = 0, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 268435456)
+) WITH (compaction_interval = 0, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 134217728, segment_docs_max = 250000)
 TABLESPACE r2_idx;
 
 -- Run tiered compaction after scan/build buffers free up, then freeze
