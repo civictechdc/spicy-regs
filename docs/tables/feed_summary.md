@@ -2,19 +2,19 @@
 
 # `feed_summary`
 
-A pre-computed rollup with one row per docket, joining docket metadata to comment counts and comment-period dates. Powers feed/timeline views without scanning the full comments dataset. Built by `build_feed_summary`, sorted by `modify_date` descending.
+A pre-computed rollup with one row per docket, joining docket metadata to comment counts and comment-period dates. Powers feed/timeline views without scanning the full comments dataset. Also covers the agencies that run their own dockets outside regulations.gov (SEC, FDIC, FRS, FCC, PCAOB, FEC, CRB), built from their own tables; those rows are not in `dockets`, `documents`, or `comments`. Built by `build_feed_summary`, sorted by `modify_date` descending.
 
 - **Parquet file:** `feed_summary.parquet`
 - **Queryable via MCP `query_sql`:** Yes
 
 | Column | Type | Description |
 | --- | --- | --- |
-| `docket_id` | `VARCHAR` | Docket identifier. One row per docket. |
+| `docket_id` | `VARCHAR` | Docket identifier. One row per docket. Agencies outside regulations.gov use `<agency_code>-<native id>`, such as `SEC-S7-2026-20`. |
 | `agency_code` | `VARCHAR` | Posting agency's short code. |
-| `title` | `VARCHAR` | Docket title (from `dockets`). |
-| `docket_type` | `VARCHAR` | Docket category (from `dockets`). |
-| `modify_date` | `VARCHAR` | Docket last-modified timestamp; the table is sorted by this descending. |
-| `abstract` | `VARCHAR` | Docket abstract (from `dockets`). Often null. |
-| `comment_count` | `BIGINT` | Total comments on the docket, summed from `comments_index`. 0 when none. |
+| `title` | `VARCHAR` | Docket title. |
+| `docket_type` | `VARCHAR` | `Rulemaking` or `Nonrulemaking`. |
+| `modify_date` | `VARCHAR` | Docket last-modified timestamp; the table is sorted by this descending. For agencies outside regulations.gov, the date of the latest known action. |
+| `abstract` | `VARCHAR` | Docket abstract. Often null. Cut to 1,000 characters for agencies outside regulations.gov. |
+| `comment_count` | `BIGINT` | Total comments on the docket. 0 when none. FCC counts only include filings in `fcc_filings`, which starts June 30, 2026. |
 | `comment_end_date` | `VARCHAR` | Latest comment-period end date across the docket's documents. Null when unknown. |
 | `date_created` | `VARCHAR` | Earliest document `posted_date` on the docket, used as a creation date. Null when unknown. |

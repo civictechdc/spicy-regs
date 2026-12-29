@@ -33,6 +33,8 @@ from pathlib import Path
 import duckdb
 from loguru import logger
 
+from spicy_regs.transforms.own_docket_agencies import create_own_docket_view
+
 INDEX_FILENAME = "docket_search.json.gz"
 
 # Strip HTML tags (the `<br/>` kind) but keep entity decoding so that
@@ -52,7 +54,11 @@ def _clean(text: str | None) -> str:
 
 
 def build_search_index(output_dir: Path) -> Path:
-    """Read dockets.parquet and emit docket_search.json.gz."""
+    """Read dockets.parquet and emit docket_search.json.gz.
+
+    Agencies that run their own dockets outside regulations.gov (SEC, FCC, ...)
+    are added from their own tables when those are present.
+    """
     dockets_path = output_dir / "dockets.parquet"
     if not dockets_path.exists():
         raise FileNotFoundError(f"{dockets_path} not found; run the ETL first")
@@ -60,8 +66,15 @@ def build_search_index(output_dir: Path) -> Path:
     out_path = output_dir / INDEX_FILENAME
 
     conn = duckdb.connect(":memory:")
+    own_dockets = ""
+    if create_own_docket_view(conn, output_dir):
+        own_dockets = """
+        UNION ALL
+        SELECT docket_id, agency_code, title, docket_type, modify_date, abstract FROM own_dockets
+        """
     rows = conn.execute(
         f"""
+        SELECT * FROM (
         SELECT
             docket_id,
             agency_code,
@@ -72,6 +85,8 @@ def build_search_index(output_dir: Path) -> Path:
         FROM read_parquet('{dockets_path}')
         WHERE docket_id IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (PARTITION BY docket_id ORDER BY modify_date DESC) = 1
+        {own_dockets}
+        )
         ORDER BY modify_date DESC NULLS LAST
         """
     ).fetchall()
