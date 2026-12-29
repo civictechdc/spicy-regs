@@ -63,6 +63,7 @@ class BackfillJob:
     source_key: str
     dest_key: str
     source_bytes: int
+    agency: str | None = None
 
 
 def discover_jobs(
@@ -98,6 +99,7 @@ def discover_jobs(
                             source_key=key,
                             dest_key=f"{clean_prefix}/comments/agency_code={agency}.parquet",
                             source_bytes=int(obj.get("Size", 0)),
+                            agency=agency,
                         )
                     )
         else:
@@ -336,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
                     batch_size=args.batch_size,
                     max_chars=args.max_chars,
                     overlap_chars=args.overlap_chars,
+                    default_agency=job.agency,
                 )
                 out_size = out_local.stat().st_size
                 if out_size <= 0:
