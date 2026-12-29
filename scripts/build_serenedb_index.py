@@ -93,7 +93,9 @@ def _safe_statement_label(stmt: str) -> str:
     if stmt.startswith("CREATE INDEX "):
         return "CREATE INDEX"
     if stmt.startswith("ALTER INDEX "):
-        return "ALTER INDEX (disable compaction)"
+        if "compaction_interval = 0" in stmt:
+            return "ALTER INDEX (disable compaction)"
+        return "ALTER INDEX (enable compaction)"
     if stmt.startswith("VACUUM "):
         return "VACUUM (COMPACT_INDEX)"
     if stmt.startswith("CREATE ROLE "):
@@ -278,9 +280,9 @@ def _wait_for_compaction_quiescence(
     index_bucket: str,
     tablespace_prefix: str,
     *,
-    quiet_seconds: float = 15.0,
+    quiet_seconds: float = 60.0,
     poll_seconds: float = 5.0,
-    max_wait_seconds: float = 300.0,
+    max_wait_seconds: float = 900.0,
 ) -> None:
     """Wait until tiered background compaction stops modifying R2 segments before freezing indexes."""
     client = r2.get_r2_client()
@@ -326,12 +328,15 @@ def _execute_statements(
         raise RuntimeError("Install serenedb extra first: `uv sync --extra serenedb`") from exc
 
     total = len(statements)
-    waited_for_compaction = False
     with psycopg_mod.connect(admin_dsn, autocommit=True) as conn:
         with conn.cursor() as cur:
             for idx, stmt in enumerate(statements, start=1):
-                if not waited_for_compaction and stmt.startswith("ALTER INDEX ") and index_bucket and tablespace_prefix:
-                    waited_for_compaction = True
+                if (
+                    stmt.startswith("ALTER INDEX ")
+                    and "compaction_interval = 0" in stmt
+                    and index_bucket
+                    and tablespace_prefix
+                ):
                     _wait_for_compaction_quiescence(index_bucket, tablespace_prefix)
                 started = time.monotonic()
                 label = _safe_statement_label(stmt)
