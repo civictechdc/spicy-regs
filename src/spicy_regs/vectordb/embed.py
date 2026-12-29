@@ -634,23 +634,22 @@ def _iter_source_rows(
     """Stream source rows with column projection to avoid materializing 27M Python dicts."""
     pf = pq.ParquetFile(input_path)
     cols = _spec_columns(spec, set(pf.schema_arrow.names))
-    if sample is not None and sample < pf.metadata.num_rows:
-        del pf
+    total_rows = pf.metadata.num_rows
+    del pf
+    if sample is not None and sample < total_rows:
         df = pl.read_parquet(input_path, columns=cols).sample(n=sample, seed=42)
         return len(df), df.iter_rows(named=True)
 
-    total_rows = pf.metadata.num_rows
-
     def _gen() -> Iterable[dict[str, Any]]:
-        nonlocal pf
+        reader = pq.ParquetFile(input_path)
         try:
-            for batch in pf.iter_batches(batch_size=50_000, columns=cols):
+            for batch in reader.iter_batches(batch_size=50_000, columns=cols):
                 names = batch.schema.names
                 col_lists = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
                 for idx in range(batch.num_rows):
                     yield {names[c]: col_lists[c][idx] for c in range(len(names))}
         finally:
-            pf = None
+            del reader
 
     return total_rows, _gen()
 
