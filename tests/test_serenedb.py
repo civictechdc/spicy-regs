@@ -429,7 +429,10 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     )
     joined = "\n".join(stmts)
     assert "CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret" in joined
+    assert "SET preserve_insertion_order = false" in joined
+    assert "SET enable_external_file_cache = off" in joined
     assert "SET compaction_interval = 0" in joined
+    assert "SET threads = 2" in joined
     assert "URL_STYLE 'path', USE_SSL true, REGION 'auto'" in joined
     assert "stem_words('en') WITH (frequency, position)" in joined
     assert "offset" not in joined  # omitting offset halves disk
@@ -444,7 +447,9 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "VACUUM (COMPACT_INDEX) idx_comments" not in joined
     assert "compaction_max_segments_bytes = 2147483648" in joined
     assert "ALTER INDEX idx_comments SET (compaction_interval = 0)" in joined
+    assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 500)" in joined
     assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 0)" in joined
+    assert stmts.index("ALTER INDEX idx_comments SET (compaction_interval = 0)") < stmts.index("SET threads = 2")
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
     assert "embedding ivf (metric = 'cosine', quant = 'sq8')" in joined
     assert "REVOKE TEMP ON DATABASE postgres FROM PUBLIC" in joined

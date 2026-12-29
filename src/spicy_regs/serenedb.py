@@ -1738,6 +1738,10 @@ def _build_bootstrap_ddl(
             "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
         )
 
+    # Session-only build memory optimizations (not persisted into the catalog so
+    # RO serving replicas keep external file caching enabled at runtime).
+    stmts.append("SET preserve_insertion_order = false")
+    stmts.append("SET enable_external_file_cache = off")
     stmts.append("SET compaction_interval = 0")
     stmts.append(
         "CREATE TEXT SEARCH DICTIONARY english_pos AS "
@@ -1823,7 +1827,24 @@ def _build_bootstrap_ddl(
             # compaction stays disabled (compaction_interval = 0).
             stmts.append(f"VACUUM (COMPACT_INDEX) {spec.index_name}")
 
+    # Freeze FTS tiered indexes (e.g. idx_comments) BEFORE starting the large
+    # 26M-vector IVF build so background FTS compaction never competes for RAM.
+    for idx_name in tiered_indexes:
+        stmts.append(f"ALTER INDEX {idx_name} SET (compaction_interval = 0)")
+
     if include_vector_index and embeddings_glob:
+        # Build 26M+ SQ8 IVF segments with bounded concurrency & compaction off,
+        # then enable tiered 2 GiB compaction after scan/build buffers free up so
+        # the full vector index fits comfortably inside 16 GB GitHub runners.
+        vec_compaction_with = (
+            " WITH ("
+            "compaction_interval = 0, "
+            "compaction_max_segments = 16, "
+            "compaction_max_segments_bytes = 2147483648, "
+            "segment_memory_max = 268435456"
+            ")"
+        )
+        stmts.append("SET threads = 2")
         stmts.append(
             f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
             "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
@@ -1840,14 +1861,10 @@ def _build_bootstrap_ddl(
             ") INCLUDE ("
             "chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
             "posted_date, title, snippet, submission_count"
-            f"){tiered_compaction_with}{ts_clause}"
+            f"){vec_compaction_with}{ts_clause}"
         )
-        tiered_indexes.append(VECTOR_CHUNKS_INDEX)
-
-    # Disable background compaction on tiered indexes after all corpora finish
-    # building so stateless RO serving replicas never issue 403 R2 writes.
-    for idx_name in tiered_indexes:
-        stmts.append(f"ALTER INDEX {idx_name} SET (compaction_interval = 0)")
+        stmts.append(f"ALTER INDEX {VECTOR_CHUNKS_INDEX} SET (compaction_interval = 500)")
+        stmts.append(f"ALTER INDEX {VECTOR_CHUNKS_INDEX} SET (compaction_interval = 0)")
 
     if use_ephemeral_rw:
         stmts.extend(

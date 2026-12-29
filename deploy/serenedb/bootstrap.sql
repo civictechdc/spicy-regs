@@ -28,8 +28,10 @@ CREATE SECRET r2_build_s3 (
     REGION 'auto'
 );
 
--- Disable background compaction on immutable read-only R2-tablespace indexes
--- so stateless serving replicas never issue 403 PUT/DELETE compaction calls.
+-- Session-only build memory optimizations (not persisted into the catalog)
+-- plus default compaction_interval = 0 for smaller single-segment indexes.
+SET preserve_insertion_order = false;
+SET enable_external_file_cache = off;
 SET compaction_interval = 0;
 
 CREATE TEXT SEARCH DICTIONARY english_pos AS
@@ -72,7 +74,12 @@ CREATE INDEX idx_comments ON public."comments" USING inverted (
 WITH (compaction_interval = 500, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 1073741824)
 TABLESPACE r2_idx;
 
--- Multi-chunk deduplicated 384d vector + lexical index
+-- Freeze background compaction on comments before building the 26M+ vector index
+ALTER INDEX idx_comments SET (compaction_interval = 0);
+
+-- Multi-chunk deduplicated 384d vector + lexical index (built with bounded
+-- concurrency and deferred tiered compaction to stay within 16 GB runner RAM)
+SET threads = 2;
 CREATE OR REPLACE VIEW public."vec_chunks" AS
     SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
            posted_date, title, chunk_text, snippet, submission_count,
@@ -86,11 +93,11 @@ CREATE INDEX idx_vec_chunks ON public."vec_chunks" USING inverted (
 ) INCLUDE (
     chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id,
     posted_date, title, snippet, submission_count
-) WITH (compaction_interval = 500, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 1073741824)
+) WITH (compaction_interval = 0, compaction_max_segments = 16, compaction_max_segments_bytes = 2147483648, segment_memory_max = 268435456)
 TABLESPACE r2_idx;
 
--- Freeze background compaction on tiered indexes after compaction settles
-ALTER INDEX idx_comments SET (compaction_interval = 0);
+-- Run tiered compaction after scan/build buffers free up, then freeze
+ALTER INDEX idx_vec_chunks SET (compaction_interval = 500);
 ALTER INDEX idx_vec_chunks SET (compaction_interval = 0);
 
 -- Drop ephemeral RW build secret and persist ONLY read-only R2 credentials
