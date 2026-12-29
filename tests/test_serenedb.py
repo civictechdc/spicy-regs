@@ -429,10 +429,11 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     )
     joined = "\n".join(stmts)
     assert "CREATE PERSISTENT SECRET IF NOT EXISTS r2_s3_secret" in joined
-    assert "SET preserve_insertion_order = false" in joined
-    assert "SET enable_external_file_cache = off" in joined
+    assert "SET enable_external_file_cache = off" not in joined
     assert "SET compaction_interval = 0" in joined
     assert "SET threads = 2" in joined
+    assert "SET sdb_ivf_sample_factor = 0.05" in joined
+    assert "segment_docs_max = 250000" in joined
     assert "URL_STYLE 'path', USE_SSL true, REGION 'auto'" in joined
     assert "stem_words('en') WITH (frequency, position)" in joined
     assert "offset" not in joined  # omitting offset halves disk

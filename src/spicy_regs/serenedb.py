@@ -1738,10 +1738,9 @@ def _build_bootstrap_ddl(
             "URL_STYLE 'path', USE_SSL true, REGION 'auto')"
         )
 
-    # Session-only build memory optimizations (not persisted into the catalog so
-    # RO serving replicas keep external file caching enabled at runtime).
-    stmts.append("SET preserve_insertion_order = false")
-    stmts.append("SET enable_external_file_cache = off")
+    # Keep default enable_external_file_cache = on (Iceberg MOR positional-delete
+    # scans rely on external file cache spilling to temp/) and preserve_insertion_order
+    # (already off by default in SereneDB 26.12.1).
     stmts.append("SET compaction_interval = 0")
     stmts.append(
         "CREATE TEXT SEARCH DICTIONARY english_pos AS "
@@ -1833,18 +1832,20 @@ def _build_bootstrap_ddl(
         stmts.append(f"ALTER INDEX {idx_name} SET (compaction_interval = 0)")
 
     if include_vector_index and embeddings_glob:
-        # Build 26M+ SQ8 IVF segments with bounded concurrency & compaction off,
-        # then enable tiered 2 GiB compaction after scan/build buffers free up so
-        # the full vector index fits comfortably inside 16 GB GitHub runners.
+        # Build 26M+ SQ8 IVF segments with bounded concurrency, smaller k-means
+        # sample factor, 250k-doc/128 MiB segment caps, and compaction off, then
+        # run deferred tiered 2 GiB compaction after scan/build buffers free up.
         vec_compaction_with = (
             " WITH ("
             "compaction_interval = 0, "
             "compaction_max_segments = 16, "
             "compaction_max_segments_bytes = 2147483648, "
-            "segment_memory_max = 268435456"
+            "segment_memory_max = 134217728, "
+            "segment_docs_max = 250000"
             ")"
         )
         stmts.append("SET threads = 2")
+        stmts.append("SET sdb_ivf_sample_factor = 0.05")
         stmts.append(
             f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
             "SELECT chunk_id, corpus, parent_id, chunk_index, agency_code, docket_id, "
