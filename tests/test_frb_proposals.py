@@ -115,6 +115,48 @@ def test_parse_cover_page_reads_only_labelled_fields():
     assert frb.parse_cover_page(legacy, "FR-0000-0010-01-C02") == {"commenter": "Tinee Carraker"}
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Header added by the Board.
+        ("From: Patriot Bank, Nora Ohara\nSubject: Pay\nComments:\nI disagree.", "Patriot Bank, Nora Ohara"),
+        ("From: Northeast Community Bank , Jo Doe \nSubject: Reg LL\nComments:", "Northeast Community Bank, Jo Doe"),
+        # Printed email.
+        ("From: Jo Doe\nTo: regs.comments@federalreserve.gov\nSubject: R-1723", "Jo Doe"),
+        ("From: jo@example.com\nTo: regs.comments@federalreserve.gov\nSubject: R-1723", None),
+        # Labels and values extracted as separate columns: the name is not next to its label.
+        ("From:\nTo:\nS bject:\nDate:\nJo Doe\nregs.comments@federalreserve.gov", None),
+        # "From:" inside a letter is not a header.
+        ("Dear Ms. Misback:\nFrom: Jo Doe\nSubject: R-1723", None),
+        ("From: the desk of Jo Doe\nDear Ms. Misback:", None),
+    ],
+)
+def test_parse_from_header(text, expected):
+    assert frb.parse_cover_page(text, "FR-0000-0005-01-C13").get("commenter") == expected
+
+
+def test_reparse_names_stored_comments_and_changes_nothing_else(tmp_path):
+    header = "From: Jo Doe\nSubject: Pay\nComments:\nText"
+    base = {"proposal_id": "FR-0000-0005-01", "fetched_at": "2026-12-28T00:00:00Z", "comment_date": "2011-05-01"}
+    stored = [
+        {**base, "comment_id": "FR-0000-0005-01-C01", "comment_number": 1, "text_content": header},
+        {**base, "comment_id": "FR-0000-0005-01-C02", "comment_number": 2, "text_content": "Dear Sirs"},
+        {**base, "comment_id": "FR-0000-0005-01-C03", "comment_number": 3, "text_content": header, "commenter": "Kept"},
+    ]
+    before = bfrb._merge_comments(tmp_path, stored, None)
+    rows = bfrb._reparse_unnamed(before)
+    assert rows == [{"comment_id": "FR-0000-0005-01-C01", "commenter": "Jo Doe"}]
+
+    con = duckdb.connect()
+    query = f"SELECT commenter, * EXCLUDE (commenter) FROM read_parquet('{before}') ORDER BY comment_number"
+    old = con.execute(query).fetchall()
+    bfrb._merge_comments(tmp_path, rows, before)
+    new = con.execute(query).fetchall()
+    assert [r[0] for r in new] == ["Jo Doe", None, "Kept"]
+    assert [r[1:] for r in new] == [r[1:] for r in old]
+    assert bfrb._reparse_unnamed(before) == []
+
+
 def test_parse_filename_date():
     cid = "FR-2026-0005-01-C04"
     assert frb.parse_filename_date(f"{cid}-080220261119.pdf", cid) == "2026-08-02"

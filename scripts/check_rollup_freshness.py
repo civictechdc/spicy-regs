@@ -106,6 +106,9 @@ EXTERNAL_DATE_CHECKS = (
     # catches a case-page stall that the index refresh would hide.
     DateCheck("crb_proceedings", "fetched_at", 4),
     DateCheck("crb_filings", "filing_date", 45),
+    # Every Federal Reserve run re-reads the open and recently closed proposals
+    # plus a rotation of older ones, which rewrites fetched_at.
+    DateCheck("frb_proposals", "fetched_at", 4),
 )
 
 DATE_CHECKS = BASE_TABLE_CHECKS + EXTERNAL_DATE_CHECKS
@@ -149,10 +152,7 @@ SKIPPED = {
     # which are watched in EXTERNAL_DATE_CHECKS.
     "pcaob_comments": "bursty public comments; parent pcaob_rulemakings table is watched",
     "fec_rulemaking_documents": "bursty documents; parent fec_rulemakings table is watched",
-    # Federal Reserve. Promote frb_proposals to a DateCheck on fetched_at once
-    # the first publish lands: every run re-reads the open and recent proposals.
-    "frb_proposals": "not yet published to R2; first backfill pending",
-    "frb_comments": "not yet published to R2; first backfill pending",
+    "frb_comments": "bursty public comments; parent frb_proposals table is watched",
 }
 
 

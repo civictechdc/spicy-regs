@@ -29,6 +29,7 @@ from spicy_regs.sources.frb_proposals import (
     comment_document_url,
     comments_url,
     details_url,
+    parse_cover_page,
 )
 from spicy_regs.transforms.pdf_text import extract_pdf_text
 
@@ -197,6 +198,33 @@ def _known(priors: dict[str, Path | None]) -> FrbKnownState:
     return known
 
 
+def _reparse_unnamed(prior: Path | None) -> list[dict[str, Any]]:
+    """Name stored comments whose text the current parser can read but an earlier one could not.
+
+    Comments are downloaded once, so without this a parser fix would never reach
+    existing rows. Columns left null keep their stored value when merged.
+    """
+    if prior is None:
+        return []
+    con = duckdb.connect()
+    try:
+        unnamed = con.execute(
+            f"""
+            SELECT comment_id, text_content FROM read_parquet('{_sql_path(prior)}')
+            WHERE commenter IS NULL AND text_content IS NOT NULL
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    rows = []
+    for comment_id, text in unnamed:
+        if commenter := parse_cover_page(text, comment_id).get("commenter"):
+            rows.append({"comment_id": comment_id, "commenter": commenter})
+    if rows:
+        logger.info("FRB: named {:,} stored comments from their text", len(rows))
+    return rows
+
+
 # --------------------------------------------------------------------------- #
 # Merging
 # --------------------------------------------------------------------------- #
@@ -334,7 +362,9 @@ def build_frb_proposals(
         else:
             comment_rows.append(_shape_comment(doc, fetched_at))
 
-    comments_out = _merge_comments(output_dir, comment_rows, priors[COMMENTS_OUTPUT])
+    # First, so anything read from the site in this run takes precedence.
+    named = _reparse_unnamed(priors[COMMENTS_OUTPUT])
+    comments_out = _merge_comments(output_dir, named + comment_rows, priors[COMMENTS_OUTPUT])
     proposals_out = _merge_proposals(output_dir, proposal_rows, priors[PROPOSALS_OUTPUT], comments_out)
 
     new_state = {**reader.export_state(), "updated_at": fetched_at}

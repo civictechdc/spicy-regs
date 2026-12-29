@@ -66,7 +66,7 @@ def test_quiet_agencies_are_watched_by_crawl_time_not_agency_dates():
 
 
 def test_stalled_agency_crawls_fail_after_four_days():
-    tables = ("pcaob_rulemakings", "fec_rulemakings", "crb_proceedings")
+    tables = ("pcaob_rulemakings", "fec_rulemakings", "crb_proceedings", "frb_proposals")
     rows = [(t, "fetched_at", "2026-12-26T22:30:00Z", 100) for t in tables]
     assert evaluate_date_rows(rows, date(2026, 12, 30)) == []
     failures = evaluate_date_rows(rows, date(2026, 12, 31))

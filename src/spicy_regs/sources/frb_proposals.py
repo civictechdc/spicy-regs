@@ -275,6 +275,10 @@ def find_proposal_ids(page: str) -> list[ProposalId]:
 
 _COVER_FIELD_RE = re.compile(r"^(Organization Name|Organization Type|Name|Submitted Date):", re.MULTILINE)
 _LEGACY_HEADER_RE = re.compile(r"\AProposal:.*?\nComment ID:\s*\d+\s*\nFrom:[ \t]*([^\n]+)\nSubject:", re.DOTALL)
+# 2011-2021 letters open with "From:" followed by "Subject:" (added by the Board)
+# or "To:" (a printed email). Some PDFs extract the labels as one column and the
+# values as another; those have nothing after "From:" and are left alone.
+_FROM_HEADER_RE = re.compile(r"\A\s*From:[ \t]*([^\n]+)\n\s*(?:Subject|To):")
 
 
 def parse_cover_page(text: str | None, comment_id: str) -> dict[str, str | None]:
@@ -288,6 +292,11 @@ def parse_cover_page(text: str | None, comment_id: str) -> dict[str, str | None]
     legacy = _LEGACY_HEADER_RE.match(text[:3000])
     if legacy:
         return {"commenter": _text(legacy.group(1))}
+    sender = _FROM_HEADER_RE.match(text[:3000])
+    if sender:
+        name = _text(sender.group(1))
+        # A bare email address is contact information, not a name.
+        return {"commenter": re.sub(r"\s+,", ",", name)} if name and "@" not in name else {}
 
     head = text[:6000]
     marker = re.search(rf"^Comment ID:\s*{re.escape(comment_id)}\s*$", head, re.MULTILINE)
