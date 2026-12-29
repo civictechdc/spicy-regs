@@ -222,6 +222,37 @@ def test_embed_parquet_raises_on_truncated_encoder_response(tmp_path):
         embed.embed_parquet(in_path, out_path, "dockets", lambda _: [[1.0, 0.0, 0.0, 0.0]], dims=4, batch_size=2)
 
 
+def test_embed_parquet_sorts_batches_by_descending_length_preserving_output_order(tmp_path):
+    in_path = tmp_path / "dockets.parquet"
+    out_path = tmp_path / "out.parquet"
+    pl.DataFrame(
+        {
+            "docket_id": ["D-short1", "D-long1", "D-short2", "D-long2"],
+            "agency_code": ["EPA", "EPA", "EPA", "EPA"],
+            "title": ["S1", "L1", "S2", "L2"],
+            "abstract": ["tiny", "A" * 400, "small", "B" * 350],
+            "modify_date": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04"],
+        }
+    ).write_parquet(in_path)
+
+    seen_batches: list[list[str]] = []
+
+    def fake_encode(texts: list[str]) -> list[list[float]]:
+        seen_batches.append(list(texts))
+        return [[float(len(t)), 0.0, 0.0, 0.0] for t in texts]
+
+    embed.embed_parquet(in_path, out_path, "dockets", fake_encode, dims=4, batch_size=2)
+    assert len(seen_batches) == 2
+    # Batch 0 receives both long texts; batch 1 receives both short texts.
+    assert min(len(t) for t in seen_batches[0]) > max(len(t) for t in seen_batches[1])
+
+    # Output Parquet still matches original chunk order and exact per-chunk vectors.
+    rows = pq.read_table(out_path).to_pylist()
+    assert [r["parent_id"] for r in rows] == ["D-short1", "D-long1", "D-short2", "D-long2"]
+    for row in rows:
+        assert row["embedding"][0] == pytest.approx(float(len(row["chunk_text"])))
+
+
 def test_backfill_embeddings_discovery_resume_and_cleanup(tmp_path, monkeypatch):
     import importlib.util
     import sys
