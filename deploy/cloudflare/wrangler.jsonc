@@ -1,5 +1,5 @@
 {
-  // Cloudflare Containers deploy for Spicy Regs MCP v2 (/v2/mcp):
+  // Cloudflare Containers deploy for Spicy Regs MCP (/mcp, with /v2/mcp alias):
   // co-located SereneDB 26.12.1 (R2-tablespace read-only replica on 127.0.0.1:7890)
   // + FastMCP (:8080) + Cloudflare Workers AI (@cf/baai/bge-small-en-v1.5).
   //
@@ -20,12 +20,11 @@
   "ai": {
     "binding": "AI"
   },
-  // Parallel blue/green route during /v2/mcp validation (keeps Cloud Run /mcp live):
-  // workers_dev is disabled so all v2 traffic goes strictly through mcp.spicy-regs.dev,
-  // enforcing Cloudflare WAF rate limits (30 req/10s) and edge Cache API on /v2/_internal/embed.
+  // Production custom-domain route (all mcp.spicy-regs.dev traffic goes through
+  // Cloudflare Containers + WAF rate limits + edge Cache API; workers_dev disabled).
   "workers_dev": false,
   "routes": [
-    { "pattern": "mcp.spicy-regs.dev/v2/*", "zone_name": "spicy-regs.dev" }
+    { "pattern": "mcp.spicy-regs.dev/*", "zone_name": "spicy-regs.dev" }
   ],
   "containers": [
     {

@@ -1,11 +1,12 @@
-// Worker entrypoint fronting the Spicy Regs MCP v2 containers (Cloudflare Containers)
+// Worker entrypoint fronting the Spicy Regs MCP containers (Cloudflare Containers)
 // and providing the authenticated, globally-budgeted Workers AI query-embedding endpoint.
 //
 // Routing:
-//   - /v2/mcp (and /v2/mcp/*), /, /icon.png -> load-balanced FastMCP + SereneDB containers
-//   - POST /v2/_internal/embed -> shared-secret protected Workers AI (@cf/baai/bge-small-en-v1.5)
-//     with 512-char cap, 24h edge Cache API caching, and a global SQLite Durable Object
-//     UTC daily neuron budget shared across all replicas and idle sleeps.
+//   - /mcp (and /mcp/*), /v2/mcp (alias -> /mcp), /, /icon.png -> load-balanced
+//     FastMCP + SereneDB containers
+//   - POST /_internal/embed (and legacy /v2/_internal/embed) -> shared-secret protected
+//     Workers AI (@cf/baai/bge-small-en-v1.5) with 512-char cap, 24h edge Cache API
+//     caching, and a global SQLite Durable Object UTC daily neuron budget.
 import { Container, getRandom, type StopParams } from "@cloudflare/containers";
 import { DurableObject } from "cloudflare:workers";
 
@@ -86,7 +87,7 @@ export class McpContainer extends Container<WorkerSecretsEnv> {
   constructor(ctx: DurableObjectState<{}>, env: WorkerSecretsEnv) {
     super(ctx, env);
     const vars: Record<string, string> = {
-      SPICY_REGS_MCP_PATH: "/v2/mcp",
+      SPICY_REGS_MCP_PATH: "/mcp",
       SPICY_REGS_SQL_BACKEND: env.SPICY_REGS_SQL_BACKEND || "serenedb",
       SPICY_REGS_DAILY_NEURON_BUDGET: env.SPICY_REGS_DAILY_NEURON_BUDGET || String(DEFAULT_DAILY_NEURON_BUDGET),
       SPICY_REGS_STATEMENT_TIMEOUT: "60s",
@@ -268,19 +269,28 @@ export default {
   async fetch(request: Request, env: WorkerSecretsEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
-    if (pathname === "/v2/_internal/embed") {
+    if (pathname === "/v2/_internal/embed" || pathname === "/_internal/embed") {
       return handleInternalEmbed(request, env, ctx);
     }
     if (
+      pathname === "/mcp" ||
+      pathname.startsWith("/mcp/") ||
       pathname === "/v2/mcp" ||
       pathname.startsWith("/v2/mcp/") ||
       pathname === "/" ||
       pathname === "/icon.png"
     ) {
-      // Normalize trailing slash on /v2/mcp/ so POST requests never suffer a 307 redirect.
+      // Normalize trailing slashes and rewrite the /v2/mcp transition alias onto
+      // canonical /mcp so POST requests never suffer a 307 redirect.
+      let targetPath = pathname;
+      if (pathname === "/mcp/" || pathname === "/v2/mcp" || pathname === "/v2/mcp/") {
+        targetPath = "/mcp";
+      } else if (pathname.startsWith("/v2/mcp/")) {
+        targetPath = "/mcp/" + pathname.slice("/v2/mcp/".length);
+      }
       const forwarded =
-        pathname === "/v2/mcp/"
-          ? new Request(new URL("/v2/mcp" + url.search, url.origin).toString(), request)
+        targetPath !== pathname
+          ? new Request(new URL(targetPath + url.search, url.origin).toString(), request)
           : request;
       const rawInstances = Number(env.MCP_CONTAINER_INSTANCES || DEFAULT_CONTAINER_INSTANCES);
       const instances =
