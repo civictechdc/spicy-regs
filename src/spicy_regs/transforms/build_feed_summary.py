@@ -5,6 +5,8 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from loguru import logger
 
+from spicy_regs.transforms.own_docket_agencies import create_own_docket_view
+
 
 def build_feed_summary(output_dir: Path) -> Path:
     """Build pre-computed feed summary with docket info, comment counts, and comment end dates.
@@ -16,6 +18,10 @@ def build_feed_summary(output_dir: Path) -> Path:
 
     Joins dockets + comments (counts) + documents (max comment_end_date)
     into a single small Parquet file sorted by modify_date DESC.
+
+    Agencies that run their own dockets outside regulations.gov (SEC, FCC, ...)
+    are appended from their own tables when those are present; see
+    ``own_docket_agencies``.
     """
     import duckdb
 
@@ -80,8 +86,13 @@ def build_feed_summary(output_dir: Path) -> Path:
         """
         doc_cols = "da.comment_end_date, da.date_created,"
 
+    own_dockets = ""
+    if create_own_docket_view(con, output_dir):
+        own_dockets = "UNION ALL BY NAME SELECT * FROM own_dockets"
+
     query = f"""
     COPY (
+        SELECT * FROM (
         SELECT
             d.docket_id,
             d.agency_code,
@@ -97,7 +108,9 @@ def build_feed_summary(output_dir: Path) -> Path:
         ) d
         {comment_join}
         {doc_join}
-        ORDER BY d.modify_date DESC
+        {own_dockets}
+        )
+        ORDER BY modify_date DESC NULLS LAST
     ) TO '{summary_file}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000);
     """
 

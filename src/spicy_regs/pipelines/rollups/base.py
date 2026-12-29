@@ -18,6 +18,9 @@ re-run or backfilled on its own, and a failure is isolated to a single artifact.
 (``dockets``, ``documents``, ``comments_index``, ``federal_register``) — never
 another rollup's output — so pipelines stay independently schedulable with no
 cross-pipeline race.
+
+Tables ingested from an agency's own site (``sec_rulemakings``, ``fcc_filings``, ...)
+count as base tables even though a rollup workflow publishes them.
 """
 
 from abc import abstractmethod
