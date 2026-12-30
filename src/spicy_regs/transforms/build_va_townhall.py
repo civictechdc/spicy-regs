@@ -1,8 +1,10 @@
-"""Transform: build ``state_actions``, ``state_stages`` and ``state_comments`` from Virginia's Town Hall.
+"""Transform: build Virginia's ``state_va_actions``, ``state_va_stages`` and ``state_va_comments`` from Town Hall.
 
-These are the first state-level rulemaking tables. Each has a ``jurisdiction``
-column (``VA`` for now) so later states can add rows to the same tables. They
-are kept apart from ``dockets`` / ``documents`` / ``comments`` because those
+These tables hold Virginia and nothing else. Every state gets its own files and
+its own job, so one state's run can never overwrite another's rows, and each can
+keep the columns its source has. The ``jurisdiction`` column is always ``VA``; it
+labels the rows when a query puts several states together. State tables are kept
+apart from ``dockets`` / ``documents`` / ``comments`` because those
 assume federal keys (``agency_code``, ``docket_id``, RIN), and existing queries
 and MCP tools should keep working unchanged.
 
@@ -49,10 +51,19 @@ from spicy_regs.sources.va_townhall import (
     VaTownHallReader,
 )
 
-ACTIONS_OUTPUT = "state_actions.parquet"
-STAGES_OUTPUT = "state_stages.parquet"
-COMMENTS_OUTPUT = "state_comments.parquet"
+ACTIONS_OUTPUT = "state_va_actions.parquet"
+STAGES_OUTPUT = "state_va_stages.parquet"
+COMMENTS_OUTPUT = "state_va_comments.parquet"
 OUTPUTS = (ACTIONS_OUTPUT, STAGES_OUTPUT, COMMENTS_OUTPUT)
+
+#: The shared names these tables had before each state got its own files. The
+#: first run after the rename starts from them instead of recrawling the site,
+#: and the rollup keeps publishing them until their readers have moved.
+FORMER_NAMES = {
+    ACTIONS_OUTPUT: "state_actions.parquet",
+    STAGES_OUTPUT: "state_stages.parquet",
+    COMMENTS_OUTPUT: "state_comments.parquet",
+}
 
 #: R2 key (and local file name under ``output_dir``) of the crawl cursor.
 STATE_KEY = "crawl_state/va_townhall.json"
@@ -237,6 +248,11 @@ def _prior(output_dir: Path, name: str) -> Path | None:
         return local
     prior = output_dir / f"_prior_{name}"
     if prior.exists() or r2.download(name, prior):
+        return prior
+    # r2.download returns False only for a missing file and raises on anything
+    # else, so an outage can't send a run back to the old copy.
+    if r2.download(FORMER_NAMES[name], prior):
+        logger.info("Town Hall: no prior {} yet; starting from {}", name, FORMER_NAMES[name])
         return prior
     logger.info("Town Hall: no prior {}; starting it fresh", name)
     return None
