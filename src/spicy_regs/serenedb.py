@@ -1825,6 +1825,14 @@ def _build_bootstrap_ddl(
         ")"
     )
     tiered_indexes: list[str] = []
+    # Bound FTS build concurrency too. With the default thread count (one per
+    # core, 4 on a 16 GB runner) idx_comments ran out of memory at the engine's
+    # 12.4 GiB limit in 3 of 5 builds on 2026-12-29/30 (runs 52609727341,
+    # 52614420101, 52663848217) while the same statement passed in the others,
+    # so its peak sits right at the limit. Two threads, as the vector build
+    # below already uses, leave headroom for its 1 GiB segments and tiered
+    # compaction running alongside.
+    stmts.append("SET threads = 2")
     for name in selected_corpora:
         if name not in SEARCH_CORPORA:
             raise ValueError(f"Unknown search corpus: {name!r}")

@@ -450,7 +450,11 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     assert "ALTER INDEX idx_comments SET (compaction_interval = 0)" in joined
     assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 500)" in joined
     assert "ALTER INDEX idx_vec_chunks SET (compaction_interval = 0)" in joined
-    assert stmts.index("ALTER INDEX idx_comments SET (compaction_interval = 0)") < stmts.index("SET threads = 2")
+    assert stmts.index("ALTER INDEX idx_comments SET (compaction_interval = 0)") < stmts.index(
+        "SET sdb_ivf_sample_factor = 0.05"
+    )
+    comments_index = next(i for i, s in enumerate(stmts) if s.startswith("CREATE INDEX idx_comments"))
+    assert "SET threads = 2" in stmts[:comments_index]  # FTS build runs with bounded concurrency too
     assert "union_by_name=true, filename=true" in joined
     assert r"regexp_extract(filename, 'agency_code=([^/]+)\.parquet$', 1)" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined
