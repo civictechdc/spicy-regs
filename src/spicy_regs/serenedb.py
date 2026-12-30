@@ -43,6 +43,7 @@ VECTOR_CHUNKS_INDEX = "idx_vec_chunks"
 
 _SAFE_IDENT_RE = re.compile(r"\A[a-z][a-z0-9_]{0,62}\Z")
 _SAFE_DATE_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+_STATE_CODE_RE = re.compile(r"\A[A-Z]{2}\Z")
 _SAFE_CODE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.\- /()]{0,127}\Z")
 _DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$")
 _WRAPPABLE_LEADING_KEYWORDS = frozenset({"SELECT", "WITH", "FROM", "VALUES", "TABLE"})
@@ -119,6 +120,10 @@ class CorpusSearchSpec:
     include_cols: tuple[str, ...]
     agency_col: str | None = None
     fixed_agency: str | None = None
+    # Set only on state corpora: the USPS code of the state or DC. Kept apart
+    # from agency_col because the codes collide with federal agencies: VA is
+    # also Veterans Affairs and DC is also the Denali Commission.
+    jurisdiction_col: str | None = None
     docket_col: str | None = None
     date_col: str | None = None
     title_col: str | None = None
@@ -206,7 +211,7 @@ SEARCH_CORPORA: dict[str, CorpusSearchSpec] = {
             "posted_date",
             "url",
         ),
-        agency_col="jurisdiction",
+        jurisdiction_col="jurisdiction",
         date_col="posted_date",
         title_col="title",
         url_col="url",
@@ -1267,6 +1272,63 @@ def _validate_code(value: str | None, name: str) -> str | None:
     return cleaned
 
 
+@dataclass(frozen=True)
+class JurisdictionScope:
+    """Which records a search covers: federal ones, state ones, or both."""
+
+    federal: bool
+    states: bool
+    codes: tuple[str, ...] = ()  # USPS codes; empty means every state
+
+    @property
+    def label(self) -> str:
+        if self.federal:
+            return "all" if self.states else "federal"
+        return ",".join(self.codes) or "states"
+
+
+def resolve_jurisdiction(value: str | None, corpus: str = "all") -> JurisdictionScope:
+    """Parse a ``jurisdiction`` argument.
+
+    Searches are federal unless the caller asks for a state, so state records
+    never turn up in a federal answer by surprise. Naming a state corpus counts
+    as asking.
+    """
+    cleaned = (value or "").strip()
+    spec = SEARCH_CORPORA.get(corpus)
+    if not cleaned:
+        cleaned = "states" if spec is not None and spec.jurisdiction_col else "federal"
+    keyword = cleaned.lower()
+    if keyword == "federal":
+        scope = JurisdictionScope(federal=True, states=False)
+    elif keyword == "states":
+        scope = JurisdictionScope(federal=False, states=True)
+    elif keyword == "all":
+        scope = JurisdictionScope(federal=True, states=True)
+    else:
+        codes = tuple(dict.fromkeys(part.strip().upper() for part in cleaned.split(",")))
+        if not all(_STATE_CODE_RE.fullmatch(code) for code in codes):
+            raise ValueError(
+                f"jurisdiction must be 'federal', 'states', 'all', or USPS codes such as 'VA' or 'VA,DC', got {value!r}"
+            )
+        scope = JurisdictionScope(federal=False, states=True, codes=codes)
+    if spec is not None and not _in_scope(spec, scope):
+        kind = "state" if spec.jurisdiction_col else "federal"
+        raise ValueError(f"Corpus '{spec.name}' holds only {kind} records, so jurisdiction={value!r} matches nothing")
+    return scope
+
+
+def _in_scope(spec: CorpusSearchSpec, scope: JurisdictionScope) -> bool:
+    return scope.states if spec.jurisdiction_col else scope.federal
+
+
+def _check_agency_scope(agency: str | None, scope: JurisdictionScope) -> None:
+    if agency and not scope.federal:
+        raise ValueError(
+            "agency_code matches federal agencies only and can't filter state records; use jurisdiction to pick a state"
+        )
+
+
 def _corpus_filter_status(
     spec: CorpusSearchSpec,
     *,
@@ -1297,6 +1359,10 @@ def _corpus_filter_status(
     return "match", None
 
 
+def _placeholders(values: Sequence[Any]) -> str:
+    return ", ".join(["%s"] * len(values))
+
+
 def build_fts_query(
     spec: CorpusSearchSpec,
     query: str,
@@ -1306,6 +1372,7 @@ def build_fts_query(
     docket_id: str | None = None,
     since_date: str | None = None,
     until_date: str | None = None,
+    jurisdictions: Sequence[str] = (),
     limit: int = 20,
 ) -> tuple[str, list[Any]]:
     """Build a parameterized covering BM25 / ``ts_phrase`` query against ``idx_<corpus>``."""
@@ -1337,9 +1404,12 @@ def build_fts_query(
     where_clauses = ["(" + " OR ".join(fts_terms) + ")"]
     if agency and spec.agency_col:
         where_clauses.append(f'"{spec.agency_col}" = %s')
-        params.append(agency.upper() if spec.agency_col in ("agency_code", "jurisdiction") else agency)
+        params.append(agency.upper() if spec.agency_col == "agency_code" else agency)
     elif agency and spec.fixed_agency and agency.upper() != spec.fixed_agency:
         where_clauses.append("FALSE")
+    if jurisdictions and spec.jurisdiction_col:
+        where_clauses.append(f'"{spec.jurisdiction_col}" IN ({_placeholders(jurisdictions)})')
+        params.extend(jurisdictions)
     if docket and spec.docket_col:
         where_clauses.append(f'"{spec.docket_col}" = %s')
         params.append(docket)
@@ -1374,6 +1444,7 @@ def build_semantic_query(
     docket_id: str | None = None,
     since_date: str | None = None,
     until_date: str | None = None,
+    jurisdiction: str | None = None,
     limit: int = 20,
     rrf_candidates: int = DEFAULT_RRF_CANDIDATES,
 ) -> tuple[str, list[Any]]:
@@ -1400,12 +1471,27 @@ def build_semantic_query(
     docket = _validate_code(docket_id, "docket_id")
     since = _validate_date(since_date, "since_date")
     until = _validate_date(until_date, "until_date")
+    scope = resolve_jurisdiction(jurisdiction, corpus)
+    _check_agency_scope(agency, scope)
 
     filter_clauses: list[str] = []
     filter_params: list[Any] = []
+    state_corpora = [spec.name for spec in SEARCH_CORPORA.values() if spec.jurisdiction_col]
     if corpus != "all":
         filter_clauses.append("corpus = %s")
         filter_params.append(corpus)
+    elif not scope.federal:
+        filter_clauses.append(f"corpus IN ({_placeholders(state_corpora)})")
+        filter_params.extend(state_corpora)
+    elif not scope.states or agency:
+        # The chunks index stores a state row's jurisdiction in agency_code, so
+        # an agency filter has to leave state rows out: 'VA' would match Virginia.
+        for name in state_corpora:
+            filter_clauses.append("corpus <> %s")
+            filter_params.append(name)
+    if scope.codes:
+        filter_clauses.append(f"agency_code IN ({_placeholders(scope.codes)})")
+        filter_params.extend(scope.codes)
     if agency:
         filter_clauses.append("agency_code = %s")
         filter_params.append(agency.upper())
@@ -1525,6 +1611,7 @@ def search_corpus(
     docket_id: str | None = None,
     since_date: str | None = None,
     until_date: str | None = None,
+    jurisdiction: str | None = None,
     limit: int = 20,
     jsonify: Callable[[Any], Any] = lambda v: v,
 ) -> dict[str, Any]:
@@ -1541,8 +1628,14 @@ def search_corpus(
     docket = _validate_code(docket_id, "docket_id")
     since = _validate_date(since_date, "since_date")
     until = _validate_date(until_date, "until_date")
+    scope = resolve_jurisdiction(jurisdiction, corpus)
+    _check_agency_scope(agency, scope)
 
-    targets = list(SEARCH_CORPORA.values()) if corpus == "all" else [SEARCH_CORPORA[corpus]]
+    targets = (
+        [spec for spec in SEARCH_CORPORA.values() if _in_scope(spec, scope)]
+        if corpus == "all"
+        else [SEARCH_CORPORA[corpus]]
+    )
     per_target_limit = limit if len(targets) == 1 else min(limit, max(5, math.ceil(limit / 2)))
 
     hits: list[dict[str, Any]] = []
@@ -1555,6 +1648,7 @@ def search_corpus(
             return {
                 "engine": "serenedb",
                 "corpus": corpus,
+                "jurisdiction": scope.label,
                 "phrase": phrase,
                 "query": cleaned_query,
                 "result_count": 0,
@@ -1574,6 +1668,7 @@ def search_corpus(
             docket_id=docket,
             since_date=since,
             until_date=until,
+            jurisdictions=scope.codes,
             limit=per_target_limit,
         )
         try:
@@ -1595,6 +1690,7 @@ def search_corpus(
     result: dict[str, Any] = {
         "engine": "serenedb",
         "corpus": corpus,
+        "jurisdiction": scope.label,
         "phrase": phrase,
         "query": cleaned_query,
         "result_count": len(hits),
@@ -1626,6 +1722,7 @@ def semantic_search(
     docket_id: str | None = None,
     since_date: str | None = None,
     until_date: str | None = None,
+    jurisdiction: str | None = None,
     limit: int = 20,
     jsonify: Callable[[Any], Any] = lambda v: v,
 ) -> dict[str, Any]:
@@ -1634,6 +1731,9 @@ def semantic_search(
         return {"error": f"Unknown corpus '{corpus}'", "available_corpora": sorted(SEARCH_CORPORA)}
     if mode not in ("hybrid", "vector", "fts"):
         return {"error": "mode must be 'hybrid', 'vector', or 'fts'"}
+    # Checked before the query is embedded, so a bad argument costs no AI budget.
+    scope = resolve_jurisdiction(jurisdiction, corpus)
+    _check_agency_scope(_validate_code(agency_code, "agency_code"), scope)
 
     def _degrade(reason: str) -> dict[str, Any]:
         fallback_result = search_corpus(
@@ -1645,6 +1745,7 @@ def semantic_search(
             docket_id=docket_id,
             since_date=since_date,
             until_date=until_date,
+            jurisdiction=jurisdiction,
             limit=limit,
             jsonify=jsonify,
         )
@@ -1678,6 +1779,7 @@ def semantic_search(
         docket_id=docket_id,
         since_date=since_date,
         until_date=until_date,
+        jurisdiction=jurisdiction,
         limit=limit,
     )
     try:
@@ -1690,9 +1792,16 @@ def semantic_search(
         raise
     cols = [d[0] for d in res.description] if res.description else []
     rows = [{col: jsonify(val) for col, val in zip(cols, row)} for row in res.fetchall()]
+    for item in rows:
+        spec = SEARCH_CORPORA.get(str(item.get("corpus")))
+        if spec is not None and spec.jurisdiction_col:
+            # Report Virginia as a jurisdiction, not as the agency code of Veterans Affairs.
+            item["jurisdiction"] = item.get("agency_code")
+            item["agency_code"] = None
     return {
         "engine": "serenedb",
         "corpus": corpus,
+        "jurisdiction": scope.label,
         "mode": effective_mode,
         "query": _normalize_query(query),
         "embed_cache_hit": cache_hit,

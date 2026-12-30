@@ -94,6 +94,9 @@ publishing on regulations.gov:
 Virginia only so far, from the Virginia Regulatory Town Hall. Each table has a
 `jurisdiction` column so later states can share it.
 
+The MCP searches (`search_corpus`, `semantic_search`) return federal records
+only, unless you set `jurisdiction` to a USPS code such as `VA`, or to `all`.
+
 | Table | Grain | Key |
 | --- | --- | --- |
 | [`state_actions`](tables/state_actions.md) | one row per state regulatory action (the state counterpart of a docket) | `jurisdiction`, `action_id` |

@@ -1128,6 +1128,28 @@ def test_option_b_search_and_semantic_fallback_through_mcp(monkeypatch):
     assert "EPA-1" in str(sem)
 
 
+def test_search_tools_are_federal_unless_a_jurisdiction_is_given(monkeypatch):
+    monkeypatch.setenv("SERENEDB_DSN", "postgresql://spicy_mcp_ro:pw@127.0.0.1:7890/postgres")
+    stub = _StubSereneClient(["comment_id", "bm25_score"], [])
+    zero_budget = mcp_server.serenedb.QueryEmbedder(lambda _: [0.0] * 384, daily_neuron_budget=0)
+    monkeypatch.setattr(mcp_server.serenedb, "get_client", lambda: stub)
+    monkeypatch.setattr(mcp_server.serenedb, "get_embedder", lambda: zero_budget)
+    server = mcp_server.build_server()
+
+    for tool in ("search_corpus", "semantic_search"):
+        stub.queries.clear()
+        asyncio.run(server.call_tool(tool, {"query": "nurses", "agency_code": "VA"}))
+        assert stub.queries
+        assert not any("idx_state_comments" in sql for sql, _, _ in stub.queries)
+
+        stub.queries.clear()
+        asyncio.run(server.call_tool(tool, {"query": "nurses", "jurisdiction": "VA"}))
+        assert ["idx_state_comments" in sql for sql, _, _ in stub.queries] == [True]
+
+        mixed = asyncio.run(server.call_tool(tool, {"query": "nurses", "jurisdiction": "VA", "agency_code": "VA"}))
+        assert "federal agencies only" in str(mixed)
+
+
 def test_mcp_server_import_pulls_no_etl_deps():
     """Importing spicy_regs.mcp_server must stay free of ETL deps (boto3/loguru/polars/pyarrow).
 
