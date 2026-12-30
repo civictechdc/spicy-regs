@@ -110,7 +110,7 @@ def discover_jobs(
                     corpus=corpus,
                     label=corpus,
                     source_key=source_key,
-                    dest_key=f"{clean_prefix}/{corpus}/part-0.parquet",
+                    dest_key=f"{clean_prefix}/{CORPUS_SPECS[corpus].corpus}/part-0.parquet",
                     source_bytes=int(meta.get("ContentLength", 0)),
                 )
             )

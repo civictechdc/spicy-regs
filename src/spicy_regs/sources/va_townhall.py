@@ -641,7 +641,7 @@ class TownHallClient:
 
 
 class StoredStage(NamedTuple):
-    """The parts of a stored ``state_stages`` row the crawl decides on."""
+    """The parts of a stored ``state_va_stages`` row the crawl decides on."""
 
     fetched_at: str | None
     comment_count: int | None

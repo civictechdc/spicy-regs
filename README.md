@@ -113,9 +113,9 @@ context are all joinable in one place:
 - *Campaign finance & elections:* `fec_rulemakings`, `fec_rulemaking_documents`
 - *Copyright & royalties:* `crb_proceedings`, `crb_filings`
 
-**State rulemaking** — `state_actions`, `state_stages`, `state_comments`:
-actions, stages and full-text public comments from the Virginia Regulatory Town
-Hall, keyed by `jurisdiction` so later states can share the tables.
+**State rulemaking** — separate files for each state. Virginia:
+`state_va_actions`, `state_va_stages`, `state_va_comments` (actions, stages and
+full-text public comments from the Virginia Regulatory Town Hall).
 
 Cross-source join keys: **RIN**, **CFR citation**, **UEI**, **`agency_code`**.
 RIN is a real key on the Federal Register / Unified Agenda side

@@ -29,7 +29,7 @@ Core regulations.gov tables + rollups:
 Complementary federal sources (each also queryable by name via the MCP server):
 
 - Rulemaking lifecycle: `federal_register.parquet`, `unified_agenda.parquet`, `oira_reviews.parquet`, `oira_meetings.parquet`, `state_program_approvals.parquet`, `congress_bills.parquet`, `cfr_sections.parquet`
-- State rulemaking: `state_actions.parquet`, `state_stages.parquet`, `state_comments.parquet`
+- State rulemaking, separate files per state. Virginia: `state_va_actions.parquet`, `state_va_stages.parquet`, `state_va_comments.parquet`
 - Organizations & influence: `sam_entities.parquet`, `lobbying_filings.parquet`, `fec_committees.parquet`, `org_committee_links.parquet`
 - Outcomes & context: `usaspending_recipients.parquet`, `court_dockets.parquet`, `gao_reports.parquet`, `crs_reports.parquet`
 
@@ -48,7 +48,7 @@ See the [Data Dictionary](https://civictechdc.github.io/spicy-regs/) for each ta
 Downstream consumers that want pinned, torn-read-safe Parquet URLs with SHA-256 verification can resolve content-addressed objects from two control manifests (served with `Cache-Control: public, no-cache, must-revalidate`):
 
 - **Per-agency comment shards (`comments/agency/manifest.json`, format `spicy-regs-immutable-shards/1`):** maps each `agency_code` to an immutable shard at `comments/agency/agency_code=<CODE>/part-<sha12>.parquet` (widening `12 -> 16 -> 64` hex on prefix collision) with `relative_path` (`agency_code=<CODE>/part-<sha>.parquet`), `sha256`, `rows`, `bytes`, `max_modify_date`, and optional full-bucket `legacy_key` (`comments/agency/agency_code=<CODE>/part-0.parquet`, omitted when `write_legacy_alias=False`). Superseded shards stay live under `retired` for a 7-day grace window (`delete_after`) before cleanup.
-- **Single-file table generations (`generations/<table>/manifest.json`, format `spicy-regs-table-generation/1`):** maps each published table (`dockets`, `documents`, `comments`, `comments_index`, `state_comments`, `fcc_filings`, and all `RollupPipeline` Parquet outputs) to `current.key` (`generations/<table>/<table>-<sha12>.parquet`, widening `12 -> 16 -> 64` hex on collision) with `sha256`, `rows`, `bytes`, `published_at`, optional `legacy_key` (`<table>.parquet`), and a 7-day `history` retention window.
+- **Single-file table generations (`generations/<table>/manifest.json`, format `spicy-regs-table-generation/1`):** maps each published table (`dockets`, `documents`, `comments`, `comments_index`, `state_va_comments`, `fcc_filings`, and all `RollupPipeline` Parquet outputs) to `current.key` (`generations/<table>/<table>-<sha12>.parquet`, widening `12 -> 16 -> 64` hex on collision) with `sha256`, `rows`, `bytes`, `published_at`, optional `legacy_key` (`<table>.parquet`), and a 7-day `history` retention window.
 
 Immutable objects are published with `Cache-Control: public, max-age=31536000, immutable`. Legacy mutable paths (`<table>.parquet` and `comments/agency/agency_code=<CODE>/part-0.parquet`) continue to be updated when content changes and remain served with `public, no-cache, must-revalidate` during transition.
 
