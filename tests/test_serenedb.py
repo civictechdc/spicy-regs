@@ -376,16 +376,168 @@ def test_search_corpus_filter_scoping_and_crb_docket_and_fcc_until():
     assert "2026-06-01T23:59:59Z" in fcc_params
 
     # Fan-out with agency_code="EPA" skips federal_register and non-EPA fixed-agency corpora
-    cur = _FakeCursor([(["id", "bm25_score"], []) for _ in range(4)])
+    cur = _FakeCursor([(["id", "bm25_score"], []) for _ in range(3)])
     client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
     res = serenedb.search_corpus(client, "PFAS", corpus="all", agency_code="EPA", limit=10)
     queried_indexes = [sql.split("FROM ")[1].split(" ")[0] for sql, _ in cur.executed]
-    assert set(queried_indexes) == {"idx_comments", "idx_dockets", "idx_documents", "idx_state_comments"}
+    assert set(queried_indexes) == {"idx_comments", "idx_dockets", "idx_documents"}
     assert "federal_register" in res["skipped_corpora"]
 
     # limit > 100 is rejected even on corpus="all"
     with pytest.raises(ValueError, match="limit must be between 1 and 100"):
         serenedb.search_corpus(client, "PFAS", corpus="all", limit=200)
+
+
+# --- Federal by default, states on request ----------------------------------
+
+STATE_INDEX = "idx_state_comments"
+FEDERAL_INDEXES = {spec.index_name for spec in serenedb.SEARCH_CORPORA.values() if not spec.jurisdiction_col}
+
+
+def _run_search_corpus(**kwargs: Any) -> tuple[dict[str, Any], dict[str, tuple[str, tuple[Any, ...]]]]:
+    """Run a fan-out search against empty indexes; return the result and each index's (sql, params)."""
+    cur = _FakeCursor([])
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    result = serenedb.search_corpus(client, "work plan", **kwargs)
+    return result, {sql.split("FROM ")[1].split(" ")[0]: (sql, params or ()) for sql, params in cur.executed}
+
+
+def test_search_corpus_is_federal_by_default():
+    result, queried = _run_search_corpus()
+    assert set(queried) == FEDERAL_INDEXES
+    assert STATE_INDEX not in queried
+    assert result["jurisdiction"] == "federal"
+
+
+@pytest.mark.parametrize(
+    ("code", "federal_agency", "place"),
+    [("VA", "Veterans Affairs", "Virginia"), ("DC", "Denali Commission", "District of Columbia")],
+)
+def test_two_letter_code_means_the_agency_or_the_place_but_never_both(code, federal_agency, place):
+    # As an agency_code it matches the federal agency and never reads the state index.
+    _, queried = _run_search_corpus(agency_code=code)
+    assert set(queried) == {"idx_comments", "idx_dockets", "idx_documents"}, federal_agency
+    assert all('"agency_code" = %s' in sql and code in params for sql, params in queried.values())
+
+    # Even when the caller asks for every jurisdiction.
+    result, queried = _run_search_corpus(agency_code=code, jurisdiction="all")
+    assert STATE_INDEX not in queried
+    assert "state_comments" in result["skipped_corpora"]
+
+    # As a jurisdiction it matches the place and never reads a federal index.
+    result, queried = _run_search_corpus(jurisdiction=code.lower())
+    assert set(queried) == {STATE_INDEX}, place
+    sql, params = queried[STATE_INDEX]
+    assert '"jurisdiction" IN (%s)' in sql
+    assert code in params
+    assert result["jurisdiction"] == code
+
+
+def test_search_corpus_jurisdiction_keywords_and_lists():
+    result, queried = _run_search_corpus(jurisdiction="VA, dc, VA")
+    assert '"jurisdiction" IN (%s, %s)' in queried[STATE_INDEX][0]
+    assert result["jurisdiction"] == "VA,DC"
+
+    result, queried = _run_search_corpus(jurisdiction="states")
+    assert set(queried) == {STATE_INDEX}
+    assert '"jurisdiction" IN' not in queried[STATE_INDEX][0]
+    assert result["jurisdiction"] == "states"
+
+    result, queried = _run_search_corpus(jurisdiction="all")
+    assert set(queried) == FEDERAL_INDEXES | {STATE_INDEX}
+    assert result["jurisdiction"] == "all"
+
+
+def test_naming_a_state_corpus_still_searches_every_state():
+    result, queried = _run_search_corpus(corpus="state_comments")
+    assert set(queried) == {STATE_INDEX}
+    assert result["jurisdiction"] == "states"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"jurisdiction": "Virginia"}, "USPS codes"),
+        ({"jurisdiction": "VA,"}, "USPS codes"),
+        ({"jurisdiction": "VA", "agency_code": "VA"}, "federal agencies only"),
+        ({"corpus": "state_comments", "agency_code": "VA"}, "federal agencies only"),
+        ({"corpus": "comments", "jurisdiction": "VA"}, "only federal records"),
+        ({"corpus": "state_comments", "jurisdiction": "federal"}, "only state records"),
+    ],
+)
+def test_contradictory_jurisdiction_arguments_are_rejected(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        _run_search_corpus(**kwargs)
+    with pytest.raises(ValueError, match=message):
+        serenedb.build_semantic_query("work plan", _unit_vec(), **kwargs)
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "vector", "fts"])
+@pytest.mark.parametrize("code", ["VA", "DC"])
+def test_semantic_query_scopes_by_jurisdiction(mode, code):
+    halves = 2 if mode == "hybrid" else 1  # hybrid filters both the BM25 and the vector half
+
+    def build(**kwargs: Any) -> tuple[str, list[Any]]:
+        sql, params = serenedb.build_semantic_query("work plan", _unit_vec(), mode=mode, **kwargs)
+        assert sql.count("%s") == len(params)
+        return sql, params
+
+    sql, params = build()
+    assert sql.count("corpus <> %s") == halves
+    assert params.count("state_comments") == halves
+
+    # The chunks index keeps a state row's jurisdiction in agency_code, so an
+    # agency filter must exclude state rows whatever the jurisdiction.
+    for jurisdiction in (None, "federal", "all"):
+        sql, params = build(agency_code=code, jurisdiction=jurisdiction)
+        assert sql.count("agency_code = %s") == halves
+        assert sql.count("corpus <> %s") == halves
+        assert params.count(code) == params.count("state_comments") == halves
+
+    sql, params = build(jurisdiction=code)
+    assert sql.count("corpus IN (%s)") == sql.count("agency_code IN (%s)") == halves
+    assert params.count(code) == params.count("state_comments") == halves
+    assert "corpus <> %s" not in sql
+
+    sql, params = build(jurisdiction="all")
+    assert "state_comments" not in params
+
+
+def test_semantic_search_reports_state_rows_by_jurisdiction_not_agency():
+    cols = ["chunk_id", "corpus", "parent_id", "agency_code", "title", "bm25_score"]
+    cur = _FakeCursor(
+        [
+            (
+                cols,
+                [
+                    ("d:1", "dockets", "VA-2016-VHA-0011", "VA", "Nurses", 9.0),
+                    ("s:1", "state_comments", "65275", "VA", "Nurse practitioners", 8.0),
+                ],
+            )
+        ]
+    )
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    embedder = serenedb.QueryEmbedder(lambda _: _unit_vec(), daily_neuron_budget=100)
+
+    result = serenedb.semantic_search(client, embedder, "nurses", mode="fts", jurisdiction="all")
+
+    federal, state = result["results"]
+    assert federal["agency_code"] == "VA"
+    assert "jurisdiction" not in federal
+    assert state["jurisdiction"] == "VA"
+    assert state["agency_code"] is None
+
+
+def test_semantic_search_fallback_keeps_the_jurisdiction():
+    cur = _FakeCursor([])
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    embedder = serenedb.QueryEmbedder(lambda _: _unit_vec(), daily_neuron_budget=0)
+
+    result = serenedb.semantic_search(client, embedder, "nurses", jurisdiction="VA")
+
+    assert result["semantic_fallback"] == "bm25_daily_budget_reached"
+    assert result["jurisdiction"] == "VA"
+    assert [STATE_INDEX in sql for sql, _ in cur.executed] == [True]
 
 
 def test_semantic_search_degrades_cleanly_when_vector_index_missing(monkeypatch):

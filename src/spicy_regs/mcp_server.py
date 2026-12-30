@@ -852,7 +852,9 @@ def _json_list(raw: Any) -> list[Any]:
 
 INSTRUCTIONS_SERENEDB = (
     INSTRUCTIONS + " Full-text and semantic search are enabled via SereneDB: prefer search_comments, "
-    "search_corpus, and semantic_search over ILIKE scans on comment or PDF text."
+    "search_corpus, and semantic_search over ILIKE scans on comment or PDF text. "
+    "Those searches cover federal records only. To search state records, set jurisdiction on "
+    "search_corpus or semantic_search to a USPS code such as 'VA', or to 'all' for federal and state together."
 )
 
 
@@ -1135,6 +1137,7 @@ def _register_tools(mcp: FastMCP) -> None:
             since_date: str = "",
             until_date: str = "",
             limit: int = 20,
+            jurisdiction: str = "",
         ) -> dict[str, Any]:
             """Full-text BM25 or exact-phrase search across indexed federal and state regulatory corpora.
 
@@ -1142,6 +1145,11 @@ def _register_tools(mcp: FastMCP) -> None:
             federal_register, state_comments, fcc_filings, sec_comments,
             fdic_comments, pcaob_comments, fec_rulemaking_documents, crb_filings.
             Use phrase=True for exact phrase matching.
+
+            Results are federal only unless jurisdiction asks for more: a USPS
+            code such as 'VA' (or 'VA,DC') for those places, 'states' for every
+            state, or 'all' for federal and state together. agency_code matches
+            federal agencies only, so 'VA' there means Veterans Affairs.
             """
             try:
                 client = serenedb.get_client()
@@ -1155,6 +1163,7 @@ def _register_tools(mcp: FastMCP) -> None:
                         docket_id=docket_id or None,
                         since_date=since_date or None,
                         until_date=until_date or None,
+                        jurisdiction=jurisdiction or None,
                         limit=limit,
                         jsonify=_jsonify,
                     )
@@ -1172,6 +1181,7 @@ def _register_tools(mcp: FastMCP) -> None:
             since_date: str = "",
             until_date: str = "",
             limit: int = 20,
+            jurisdiction: str = "",
         ) -> dict[str, Any]:
             """Hybrid semantic + keyword (BM25 + 384d vector RRF) search across multi-chunk rules, documents, and deduplicated comments.
 
@@ -1179,6 +1189,11 @@ def _register_tools(mcp: FastMCP) -> None:
             similarity), 'vector' (pure semantic similarity), or 'fts' (BM25
             only). If the daily AI embedding budget is reached or the encoder
             is unavailable, automatically degrades to BM25 full-text search.
+
+            Results are federal only unless jurisdiction asks for more: a USPS
+            code such as 'VA' (or 'VA,DC') for those places, 'states' for every
+            state, or 'all' for federal and state together. agency_code matches
+            federal agencies only, so 'VA' there means Veterans Affairs.
             """
             try:
                 client = serenedb.get_client()
@@ -1194,6 +1209,7 @@ def _register_tools(mcp: FastMCP) -> None:
                         docket_id=docket_id or None,
                         since_date=since_date or None,
                         until_date=until_date or None,
+                        jurisdiction=jurisdiction or None,
                         limit=limit,
                         jsonify=_jsonify,
                     )
