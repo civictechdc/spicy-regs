@@ -619,6 +619,22 @@ def test_build_merges_over_prior_tables_newest_row_wins(tmp_path, no_r2):
     assert len(_rows(tmp_path / COMMENTS_OUTPUT)) == 3
 
 
+def test_first_run_after_the_rename_starts_from_the_shared_tables(tmp_path, monkeypatch):
+    asked = []
+
+    def download(key, path):
+        asked.append(key)
+        if key != "state_stages.parquet":
+            return False
+        path.write_bytes(b"prior")
+        return True
+
+    monkeypatch.setattr(build.r2, "download", download)
+    prior = build._prior(tmp_path, STAGES_OUTPUT)
+    assert prior is not None and prior.read_bytes() == b"prior"
+    assert asked == ["state_va_stages.parquet", "state_stages.parquet"]
+
+
 def test_build_resumes_cursor_from_state_file(tmp_path, no_r2, monkeypatch):
     (tmp_path / STATE_KEY).parent.mkdir(parents=True)
     (tmp_path / STATE_KEY).write_text(
@@ -667,7 +683,8 @@ def test_rollup_uploads_tables_then_state_then_raises_on_error(tmp_path, monkeyp
 
     with pytest.raises(RuntimeError, match="boom"):
         rollup.VaTownHallRollup(output_dir=tmp_path, skip_upload=False).run()
-    assert uploads == [ACTIONS_OUTPUT, STAGES_OUTPUT, COMMENTS_OUTPUT, STATE_KEY]
+    former = ["state_actions.parquet", "state_stages.parquet", "state_comments.parquet"]
+    assert uploads == [ACTIONS_OUTPUT, STAGES_OUTPUT, COMMENTS_OUTPUT, *former, STATE_KEY]
 
 
 def test_max_minutes_env(monkeypatch):

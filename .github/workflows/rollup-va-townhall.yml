@@ -1,4 +1,4 @@
-name: Rollup — va_townhall (state_actions, state_stages, state_comments)
+name: Rollup — va_townhall (state_va_actions, state_va_stages, state_va_comments)
 
 # Crawls the Virginia Regulatory Town Hall at its 5-second Crawl-delay. Each run
 # refreshes open forums and in-progress stages, then spends the rest of its

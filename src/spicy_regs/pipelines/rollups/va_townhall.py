@@ -1,4 +1,4 @@
-"""Rollup pipeline: Virginia Regulatory Town Hall ingest (state_actions, state_stages, state_comments).
+"""Rollup pipeline: Virginia Regulatory Town Hall ingest (state_va_actions, state_va_stages, state_va_comments).
 
 Like ``unified_agenda``, this rollup *ingests* an external source rather than
 reading base tables from R2, so ``inputs`` is empty. Unlike the other rollups it
@@ -22,6 +22,7 @@ from spicy_regs.pipelines.rollups.base import RollupPipeline, make_rollup_app
 from spicy_regs.sources import immutable_publish, r2
 from spicy_regs.transforms.build_va_townhall import (
     DEFAULT_MAX_MINUTES,
+    FORMER_NAMES,
     STAGES_OUTPUT,
     STATE_KEY,
     VaTownHallBuild,
@@ -58,6 +59,10 @@ class VaTownHallRollup(RollupPipeline):
             ingested_at = datetime.now(timezone.utc).isoformat()
             for path in result.tables:
                 immutable_publish.publish_table_generation(path, path.stem, ingested_at=ingested_at)
+            # The website and an outside catalog still read the shared names.
+            for path in result.tables:
+                former = Path(FORMER_NAMES[path.name]).stem
+                immutable_publish.publish_table_generation(path, former, ingested_at=ingested_at)
             r2.upload_file(result.state_file, remote_key=STATE_KEY, ingested_at=ingested_at)
 
         if result.error:
