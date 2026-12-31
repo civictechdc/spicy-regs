@@ -126,4 +126,5 @@ exclude = [
 constraint-dependencies = [
     "filelock>=4.3.0; python_full_version >= '3.11'",
     "pillow>=13.0.0; python_full_version >= '3.11'",
+    "pyarrow>=26.0.1,<27; python_full_version >= '3.11'",
 ]
