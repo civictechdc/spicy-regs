@@ -7,6 +7,7 @@ from spicy_regs.transforms.build_congress_bills import build_congress_bills
 from spicy_regs.transforms.build_crb_proceedings import build_crb_proceedings
 from spicy_regs.transforms.build_crs_reports import build_crs_reports
 from spicy_regs.transforms.build_courtlistener import build_courtlistener
+from spicy_regs.transforms.build_dc_register import build_dc_register
 from spicy_regs.transforms.build_discovery_signals import build_discovery_signals
 from spicy_regs.transforms.build_docket_daily_comment_volume import build_docket_daily_comment_volume
 from spicy_regs.transforms.build_docket_rins import build_docket_rins
@@ -84,6 +85,7 @@ __all__ = [
     "build_oira_reviews",
     "build_oira_meetings",
     "build_va_townhall",
+    "build_dc_register",
     "build_usaspending_recipients",
     "build_search_index",
     "INDEX_FILENAME",

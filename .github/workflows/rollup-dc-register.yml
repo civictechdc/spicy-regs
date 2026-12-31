@@ -1,0 +1,35 @@
+name: Rollup — dc_register (state_dc_notices)
+
+# Reads rulemaking notices from the weekly DC Register at one request every 5
+# seconds. The first run covers issues since October 2, 2026 and takes about 15
+# minutes. After that a run re-reads the last three issues for corrections and
+# fetches only new notices, about a dozen requests.
+on:
+  schedule:
+    # 11:40 UTC (6:40 / 7:40 am Eastern). Issues are dated Friday and can go up
+    # on Thursday; Monday catches a late one.
+    - cron: '40 11 * * 1,4,5,6'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same prior table and race on the upload.
+concurrency:
+  group: rollup-dc-register
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-dc-register
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
+      timeout_minutes: 45
