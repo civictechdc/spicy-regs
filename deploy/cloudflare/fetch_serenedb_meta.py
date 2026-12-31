@@ -6,6 +6,9 @@ from the private ``R2_SERENEDB_BUCKET`` using stdlib AWS SigV4 + ``httpx``,
 verifies manifest fields, download size cap, and SHA-256 checksum, then safely
 extracts via ``zstd -dc`` + ``tarfile(..., filter="data")`` into a staging
 directory before atomically populating ``SERENEDB_DATA_DIR``.
+
+``--watch`` runs beside the server and exits 0 once ``latest.json`` names another
+version, so ``start-v2.sh`` can stop the container and let it boot on that one.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -30,6 +34,9 @@ import httpx
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 MAX_META_ARCHIVE_BYTES = 50 * 1024 * 1024  # 50 MiB ceiling (typical meta.tar.zst is 5-50 KiB)
+DEFAULT_WATCH_SECONDS = 300.0
+#: Tells the next boot to fetch again even if the disk outlived the container.
+STALE_MARKER = ".stale"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -179,6 +186,18 @@ def _safe_extract_tar_zst(archive_path: Path, staging_dir: Path) -> None:
         raise RuntimeError(f"zstd decompression failed (rc={rc}): {stderr.strip()}")
 
 
+def _read_manifest(
+    endpoint: str, bucket: str, access_key: str, secret_key: str, manifest_key: str = "serenedb/latest.json"
+) -> dict[str, object]:
+    raw_manifest = _r2_get_bytes(endpoint, bucket, manifest_key, access_key, secret_key, max_bytes=1024 * 1024)
+    manifest = json.loads(raw_manifest.decode("utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("format") != "spicy-regs-serenedb-index/1":
+        raise RuntimeError(
+            f"Unsupported manifest format: {manifest.get('format') if isinstance(manifest, dict) else None!r}"
+        )
+    return manifest
+
+
 def bootstrap_data_dir(
     *,
     data_dir: Path,
@@ -189,13 +208,7 @@ def bootstrap_data_dir(
     manifest_key: str = "serenedb/latest.json",
 ) -> dict[str, object]:
     """Fetch latest.json + meta.tar.zst, verify SHA-256, and atomically populate ``data_dir``."""
-    raw_manifest = _r2_get_bytes(endpoint, bucket, manifest_key, access_key, secret_key, max_bytes=1024 * 1024)
-    manifest = json.loads(raw_manifest.decode("utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("format") != "spicy-regs-serenedb-index/1":
-        raise RuntimeError(
-            f"Unsupported manifest format: {manifest.get('format') if isinstance(manifest, dict) else None!r}"
-        )
-
+    manifest = _read_manifest(endpoint, bucket, access_key, secret_key, manifest_key)
     meta_key = _validate_meta_key(str(manifest.get("meta_key", "")))
     expected_sha = str(manifest.get("meta_sha256", "")).lower()
     if not _SHA256_RE.fullmatch(expected_sha):
@@ -234,24 +247,64 @@ def bootstrap_data_dir(
     return manifest
 
 
-def main() -> int:
-    data_dir = Path(os.environ.get("SERENEDB_DATA_DIR", "/var/lib/serenedb"))
-    if (data_dir / ".ready").exists() or ((data_dir / "PG_VERSION").exists() and (data_dir / "global").exists()):
-        print(f"fetch_serenedb_meta: {data_dir} already initialized; skipping fetch", flush=True)
-        return 0
-
+def _settings() -> tuple[str, str, str, str] | None:
+    """``(endpoint, bucket, access_key, secret_key)`` from the environment, or None if any is missing."""
     endpoint = os.environ.get("R2_ENDPOINT", "").strip()
     bucket = os.environ.get("R2_SERENEDB_BUCKET", "spicy-regs-serenedb").strip()
     access_key = (os.environ.get("R2_RO_ACCESS_KEY_ID") or os.environ.get("R2_ACCESS_KEY_ID") or "").strip()
     secret_key = (os.environ.get("R2_RO_SECRET_ACCESS_KEY") or os.environ.get("R2_SECRET_ACCESS_KEY") or "").strip()
-
     if not (endpoint and bucket and access_key and secret_key):
         print(
             "fetch_serenedb_meta: R2_ENDPOINT / R2_SERENEDB_BUCKET / R2_RO_* credentials missing",
             file=sys.stderr,
         )
-        return 2
+        return None
+    return endpoint, bucket, access_key, secret_key
 
+
+def watch(data_dir: Path, settings: tuple[str, str, str, str], interval: float = DEFAULT_WATCH_SECONDS) -> str:
+    """Block until ``latest.json`` names a version other than the loaded one, and return that version.
+
+    Waits vary by up to half the interval so replicas started together don't
+    restart together. A failed check only waits for the next one: serving an
+    older index beats stopping because R2 had a bad minute.
+    """
+    loaded = (data_dir / ".ready").read_text(encoding="utf-8").strip()
+    while True:
+        time.sleep(interval * random.uniform(1.0, 1.5))
+        try:
+            latest = str(_read_manifest(*settings).get("version") or "")
+        except Exception as exc:
+            print(f"fetch_serenedb_meta: version check failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            continue
+        if latest and latest != loaded:
+            (data_dir / STALE_MARKER).touch()
+            print(f"fetch_serenedb_meta: {latest} replaces {loaded or 'an unknown version'}", flush=True)
+            return latest
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    data_dir = Path(os.environ.get("SERENEDB_DATA_DIR", "/var/lib/serenedb"))
+
+    if args == ["--watch"]:
+        settings = _settings()
+        if settings is None:
+            return 2
+        watch(data_dir, settings, float(os.environ.get("SERENEDB_WATCH_SECONDS") or DEFAULT_WATCH_SECONDS))
+        return 0
+
+    initialized = (data_dir / ".ready").exists() or (
+        (data_dir / "PG_VERSION").exists() and (data_dir / "global").exists()
+    )
+    if initialized and not (data_dir / STALE_MARKER).exists():
+        print(f"fetch_serenedb_meta: {data_dir} already initialized; skipping fetch", flush=True)
+        return 0
+
+    settings = _settings()
+    if settings is None:
+        return 2
+    endpoint, bucket, access_key, secret_key = settings
     manifest = bootstrap_data_dir(
         data_dir=data_dir,
         endpoint=endpoint,

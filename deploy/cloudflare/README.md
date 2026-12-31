@@ -11,7 +11,7 @@ Runs **Spicy Regs MCP (`https://mcp.spicy-regs.dev/mcp`, with `/v2/mcp` kept as 
 
 - `Dockerfile.v2` — co-located SereneDB 26.12.1 + FastMCP image (used by `wrangler.jsonc`).
 - `Dockerfile` — legacy v1 DuckDB-only image (still used by `deploy/cloudrun/deploy.sh` for `/mcp`).
-- `start-v2.sh` & `fetch_serenedb_meta.py` — `<1s` private-R2 metadata boot + loopback process supervisor.
+- `start-v2.sh` & `fetch_serenedb_meta.py` — `<1s` private-R2 metadata boot + loopback process supervisor. `fetch_serenedb_meta.py --watch` checks `serenedb/latest.json` about every five minutes (`SERENEDB_WATCH_SECONDS`) and stops the container when an index build publishes a new version, so the next request boots it on that version. Idle sleep alone is not enough: a replica can stay awake for hours on an old index.
 - `wrangler.jsonc` — Container (`standard-3`, `max_instances: 10`), Durable Object binding, and Workers `AI` binding.
 - `worker/index.ts` — load-balances `/mcp`, `/v2/mcp` (alias → `/mcp`), `/`, `/icon.png` across containers via `getRandom(...)` and serves `/v2/_internal/embed` (`/_internal/embed`) backed by `EmbedBudget`.
 
