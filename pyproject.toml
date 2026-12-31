@@ -16,6 +16,7 @@ dependencies = [
     "loguru",
     "mcp>=1.10.0",
     "pypdf",
+    "olefile",  # text of Word 97-2003 .doc notices (sources/state_register.py)
     "pyyaml",  # data dictionary descriptions (src/spicy_regs/data_dictionary.py)
 ]
 

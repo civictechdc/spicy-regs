@@ -19,14 +19,17 @@ from __future__ import annotations
 import html
 import io
 import re
+import struct
 import time
 import zipfile
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from itertools import pairwise
 from typing import NamedTuple
 from xml.etree import ElementTree
 
 import httpx
+import olefile
 from loguru import logger
 
 USER_AGENT = "spicy-regs/1.0 (+https://github.com/civictechdc/spicy-regs)"
@@ -160,17 +163,90 @@ def docx_text(data: bytes) -> str:
     return "\n".join(lines).strip()
 
 
+# Offsets into the header of a Word 97-2003 file's "WordDocument" stream. They
+# are the same in every version since Word 97 (MS-DOC, section 2.5).
+_DOC_MAGIC = 0xA5EC
+_DOC_WORD_97 = 0xC1
+_DOC_FLAGS, _DOC_TEXT_LENGTH, _DOC_PIECES = 0x0A, 0x4C, 0x1A2
+_DOC_ENCRYPTED, _DOC_TABLE_1 = 0x0100, 0x0200
+
+# A field is "\x13 instructions \x14 what the reader sees \x15", and can hold others.
+_DOC_FIELD_CODE = re.compile(r"\x13[^\x13\x14\x15]*(?:\x14([^\x13\x14\x15]*))?\x15")
+# Paragraph, table cell and page or section ends; line breaks and tabs; hyphens.
+_DOC_CHARACTERS = str.maketrans({"\r": "\n", "\x07": "\n", "\x0c": "\n", "\x0b": " ", "\t": " ", "\x1e": "-"})
+_DOC_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1f]")
+
+
+def doc_text(data: bytes) -> str:
+    """The text of a Word 97-2003 ``.doc`` file, one line per paragraph.
+
+    Headers, footers and footnotes are left out, as :func:`docx_text` leaves
+    them out. Unlike there, text deleted with tracked changes on but not yet
+    accepted is kept: the format records that only in its styling.
+    """
+    try:
+        with olefile.OleFileIO(io.BytesIO(data)) as ole:
+            main = ole.openstream("WordDocument").read()
+            magic, version = struct.unpack_from("<HH", main)
+            if magic != _DOC_MAGIC or version < _DOC_WORD_97:
+                raise UnreadableDocument("a Word file from before Word 97")
+            (flags,) = struct.unpack_from("<H", main, _DOC_FLAGS)
+            if flags & _DOC_ENCRYPTED:
+                raise UnreadableDocument("a password-protected Word file")
+            table = ole.openstream("1Table" if flags & _DOC_TABLE_1 else "0Table").read()
+        text = _doc_pieces(main, table)
+    except (OSError, struct.error) as exc:
+        raise UnreadableDocument(f"not a readable Word document: {exc}") from exc
+    # Innermost first, so a link inside a table of contents is unwrapped too.
+    while (unwrapped := _DOC_FIELD_CODE.sub(lambda m: m.group(1) or "", text)) != text:
+        text = unwrapped
+    return _DOC_CONTROLS.sub("", text.translate(_DOC_CHARACTERS)).strip()
+
+
+def _doc_pieces(main: bytes, table: bytes) -> str:
+    """Put a ``.doc`` file's body together from the pieces its piece table lists.
+
+    Word saves text as it was edited, in runs scattered through the stream. The
+    piece table gives their order, and whether each is stored at one byte or two
+    to a character.
+    """
+    (length,) = struct.unpack_from("<i", main, _DOC_TEXT_LENGTH)
+    start, size = struct.unpack_from("<II", main, _DOC_PIECES)
+    end = start + size
+    while start < end and table[start : start + 1] == b"\x01":  # formatting, listed ahead of the pieces
+        start += 3 + struct.unpack_from("<H", table, start + 1)[0]
+    if table[start : start + 1] != b"\x02":
+        raise UnreadableDocument("a Word file with no piece table")
+    (size,) = struct.unpack_from("<I", table, start + 1)
+    count = (size - 4) // 12
+    bounds = struct.unpack_from(f"<{count + 1}i", table, start + 5)
+    parts = []
+    for n, (first, last) in enumerate(pairwise(bounds)):
+        chars = min(last, length) - first  # past ``length`` come footnotes and headers
+        if chars <= 0:
+            break
+        (where,) = struct.unpack_from("<I", table, start + 5 + 4 * (count + 1) + 8 * n + 2)
+        if where & 0x40000000:
+            where = (where & 0x3FFFFFFF) // 2
+            parts.append(main[where : where + chars].decode("cp1252", errors="replace"))
+        else:
+            parts.append(main[where : where + 2 * chars].decode("utf-16-le", errors="replace"))
+    return "".join(parts)
+
+
 def document_text(data: bytes) -> str:
     """The text of a notice's document, by what the bytes are rather than their label."""
     if data.startswith(b"PK\x03\x04"):
         text = docx_text(data)
+    elif data.startswith(olefile.MAGIC):
+        text = doc_text(data)
     elif data.startswith(b"%PDF-"):
         # Imported here: the transforms package imports the readers.
         from spicy_regs.transforms.pdf_text import extract_pdf_text
 
         text = extract_pdf_text(data).text
     else:
-        raise UnreadableDocument(f"neither a .docx nor a PDF (starts with {data[:8]!r})")
+        raise UnreadableDocument(f"not a Word file or a PDF (starts with {data[:8]!r})")
     if not text.strip():
         raise UnreadableDocument("no text in the document")
     return text

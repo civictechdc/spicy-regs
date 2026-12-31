@@ -5,14 +5,16 @@ The shared columns are described in :mod:`spicy_regs.transforms.state_notices`
 and the site in :mod:`spicy_regs.sources.dc_register`.
 
 The table is its own cursor: a run re-reads the last few issues stored, carries
-on to the newest one, and fetches only notices that are new or have changed.
+on to the newest one, and fetches only notices that are new or have changed. It
+also goes back to recent notices whose document it could not read before.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import pyarrow as pa
 from loguru import logger
@@ -33,6 +35,10 @@ from spicy_regs.transforms.state_notices import (
 
 JURISDICTION = "DC"
 OUTPUT = "state_dc_notices.parquet"
+
+#: How long to keep going back for a document that could not be read. Long
+#: enough to outlast its comment period, and an end to retrying a bad file.
+RETRY_UNREAD_DAYS = 120
 
 SCHEMA = notice_schema(
     ("notice_category", pa.string()),  # the Register's own label
@@ -92,27 +98,41 @@ def _shape(doc: dict, fetched_at: str) -> dict:
     }
 
 
-def _stored(prior: Path | None) -> tuple[dict[str, StoredNotice], int | None]:
-    """The notices in the prior table, and the newest issue it reached."""
+class Stored(NamedTuple):
+    """What the prior table already holds."""
+
+    known: dict[str, StoredNotice]
+    newest_issue_id: int | None
+    #: Issues with a notice whose document could not be read, to try again.
+    retry_issue_ids: frozenset[int]
+
+
+def _stored(prior: Path | None, today: date) -> Stored:
     if prior is None:
-        return {}, None
+        return Stored({}, None, frozenset())
     import duckdb
 
     rows = duckdb.sql(
-        f"SELECT notice_id, title, document_url, document_read, register_issue_id FROM read_parquet('{prior}')"
+        "SELECT notice_id, title, document_url, document_read, register_issue_id, register_date "
+        f"FROM read_parquet('{prior}')"
     ).fetchall()
-    return {r[0]: StoredNotice(r[1], r[2], r[3]) for r in rows}, max((r[4] for r in rows), default=None)
+    cutoff = (today - timedelta(days=RETRY_UNREAD_DAYS)).isoformat()
+    return Stored(
+        known={r[0]: StoredNotice(r[1], r[2], r[3]) for r in rows},
+        newest_issue_id=max((r[4] for r in rows), default=None),
+        retry_issue_ids=frozenset(r[4] for r in rows if r[2] and not r[3] and (r[5] or "") >= cutoff),
+    )
 
 
 def build_dc_register(output_dir: Path, *, reader: DcRegisterReader | None = None) -> NoticesBuild:
     """Read new DC Register notices and merge them into ``state_dc_notices``."""
     output_dir.mkdir(parents=True, exist_ok=True)
     prior = prior_notices(output_dir, OUTPUT)
+    now = datetime.now(timezone.utc)
     if reader is None:
-        known, newest = _stored(prior)
-        reader = DcRegisterReader(known=known, newest_issue_id=newest)
+        reader = DcRegisterReader(**_stored(prior, now.date())._asdict())
 
-    fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fetched_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = [_shape(doc, fetched_at) for doc in reader.iter_records()]
     if not rows and prior is None:
         # Never publish an empty first table.
