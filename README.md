@@ -115,7 +115,10 @@ context are all joinable in one place:
 
 **State rulemaking** — separate files for each state. Virginia:
 `state_va_actions`, `state_va_stages`, `state_va_comments` (actions, stages and
-full-text public comments from the Virginia Regulatory Town Hall).
+full-text public comments from the Virginia Regulatory Town Hall). District of Columbia:
+`state_dc_notices` (proposed, final and emergency rules from the DC Register,
+with comment deadlines). Maryland: `state_md_notices` (the same from the Maryland
+Register, plus withdrawals and docket numbers).
 
 Cross-source join keys: **RIN**, **CFR citation**, **UEI**, **`agency_code`**.
 RIN is a real key on the Federal Register / Unified Agenda side

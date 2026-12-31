@@ -113,6 +113,11 @@ EXTERNAL_DATE_CHECKS = (
     # and can't hide behind another state. Virginia's nightly run refetches
     # stages whose comment forum is open, which rewrites fetched_at.
     DateCheck("state_va_stages", "fetched_at", 4),
+    # The DC Register comes out weekly and nearly every issue has a rule in it.
+    # A run with nothing new rewrites no rows, so watch the issue date.
+    DateCheck("state_dc_notices", "register_date", 21),
+    # Maryland's daily run reads the latest issues again, which rewrites fetched_at.
+    DateCheck("state_md_notices", "fetched_at", 4),
 )
 
 DATE_CHECKS = BASE_TABLE_CHECKS + EXTERNAL_DATE_CHECKS

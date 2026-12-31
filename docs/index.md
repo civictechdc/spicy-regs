@@ -92,8 +92,9 @@ publishing on regulations.gov:
 ### State rulemaking
 
 Each state has its own files, named `state_<code>_...`, so one state never mixes
-with another or with the federal tables. Virginia is the only one so far, from the
-Virginia Regulatory Town Hall. To query several states at once, combine them:
+with another or with the federal tables. Virginia comes from the Virginia Regulatory
+Town Hall, and DC and Maryland from their Registers. DC's and Maryland's tables share
+their first 13 columns. To query several states at once, combine them:
 `SELECT ... FROM state_va_stages UNION ALL BY NAME SELECT ... FROM ...`. The
 `jurisdiction` column says which state each row came from.
 
@@ -105,6 +106,8 @@ only, unless you set `jurisdiction` to a USPS code such as `VA`, or to `all`.
 | [`state_va_actions`](tables/state_va_actions.md) | one row per Virginia regulatory action (the state counterpart of a docket) | `action_id` |
 | [`state_va_stages`](tables/state_va_stages.md) | one row per action stage (NOIRA, Proposed, Final, ...) | `stage_id` |
 | [`state_va_comments`](tables/state_va_comments.md) | one row per public comment in Virginia, with full text | `comment_id` |
+| [`state_dc_notices`](tables/state_dc_notices.md) | one row per rulemaking notice in the DC Register, October 2026 on | `notice_id` |
+| [`state_md_notices`](tables/state_md_notices.md) | one row per rulemaking notice in the Maryland Register, June 2026 on | `notice_id` |
 
 ### Organizations & influence
 
