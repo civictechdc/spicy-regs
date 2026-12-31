@@ -22,6 +22,7 @@ from spicy_regs.transforms.build_org_committee_links import build_org_committee_
 from spicy_regs.transforms.build_frb_proposals import build_frb_proposals
 from spicy_regs.transforms.build_gao_reports import build_gao_reports
 from spicy_regs.transforms.build_lobbying_filings import build_lobbying_filings
+from spicy_regs.transforms.build_md_register import build_md_register
 from spicy_regs.transforms.build_oira import build_oira_meetings, build_oira_reviews
 from spicy_regs.transforms.build_pcaob_rulemakings import build_pcaob_rulemakings
 from spicy_regs.transforms.build_rulemaking_lifecycles import build_rulemaking_lifecycles
@@ -86,6 +87,7 @@ __all__ = [
     "build_oira_meetings",
     "build_va_townhall",
     "build_dc_register",
+    "build_md_register",
     "build_usaspending_recipients",
     "build_search_index",
     "INDEX_FILENAME",

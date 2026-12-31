@@ -6,6 +6,7 @@ from spicy_regs.sources.dc_register import DcRegisterReader
 from spicy_regs.sources.derived_text import DerivedCommentText
 from spicy_regs.sources.fcc_ecfs import FccEcfsFilingsReader, FccEcfsProceedingsReader
 from spicy_regs.sources.federal_register import FederalRegisterReader
+from spicy_regs.sources.md_register import MdRegisterReader
 from spicy_regs.sources.mirrulations import MirrulationsReader
 from spicy_regs.sources.oira import OiraMeetingsReader, OiraReviewsReader
 from spicy_regs.sources.parquet import StagingWriter
@@ -24,6 +25,7 @@ __all__ = [
     "OiraMeetingsReader",
     "VaTownHallReader",
     "DcRegisterReader",
+    "MdRegisterReader",
     "FederalRegisterReader",
     "FccEcfsProceedingsReader",
     "FccEcfsFilingsReader",
