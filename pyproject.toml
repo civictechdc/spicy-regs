@@ -127,6 +127,8 @@ exclude = [
 constraint-dependencies = [
     "filelock>=4.3.0; python_full_version >= '3.11'",
     "pillow>=13.0.0; python_full_version >= '3.11'",
+    # Capped below 27: pyarrow 27 defaults the Parquet writer to V2 data pages.
+    "pyarrow>=26.0.1,<27; python_full_version >= '3.11'",
     "tornado>=6.6.1; python_full_version >= '3.11'",
     "transformers>=5.25.0; python_full_version >= '3.11'",
 ]
