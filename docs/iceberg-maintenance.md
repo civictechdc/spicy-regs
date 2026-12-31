@@ -2,6 +2,18 @@
 
 Runbook for inspecting and maintaining the `spicy-regs` Iceberg tables (`comments`, `dockets`) on **Cloudflare Basin Catalog** (formerly R2 Data Catalog; `wrangler basin catalog` commands also work via the legacy `wrangler r2 bucket catalog` alias).
 
+## Before deploying the comment target document field
+
+For an existing catalog, have the catalog operator add the nullable string
+column `comment_on_document_id` to `comments` before deploying the updated
+ETL and mirror jobs. Verify the column is visible to DuckDB. New catalogs
+get the column at creation, but `CREATE TABLE IF NOT EXISTS` leaves existing
+schemas unchanged. Finish old staging batches before switching versions.
+
+Existing rows remain null until reprocessed. The incremental merge skips
+unchanged `modify_date` values, so historical coverage needs a separate
+backfill keyed by `comment_id`.
+
 ## 1. Inspect Catalog Health (Read-Only)
 
 Run the read-only profiler (issues zero writes; requires DuckDB `>= 1.5`, so pass `--with 'duckdb>=1.5.5'` while the project lockfile pins DuckDB `1.4.x`):

@@ -203,6 +203,7 @@ COMMENT_SCHEMA = {
     "attachments_json": pl.Utf8,
     "text_content": pl.Utf8,
     "text_extraction_status": pl.Utf8,
+    "comment_on_document_id": pl.Utf8,
 }
 
 DOCUMENT_SCHEMA = {

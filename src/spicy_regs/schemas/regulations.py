@@ -50,6 +50,7 @@ def _extract_comment(d: dict) -> dict:
         # the backfill for attachments not yet extracted upstream.
         "text_content": None,
         "text_extraction_status": None,
+        "comment_on_document_id": attrs.get("commentOnDocumentId"),
     }
 
 
@@ -169,6 +170,7 @@ COMMENT = RecordType(
         # ("ok"/"empty"/"encrypted"/"error"/None if not yet run).
         "text_content": pl.Utf8,
         "text_extraction_status": pl.Utf8,
+        "comment_on_document_id": pl.Utf8,
     },
     dedup_key="comment_id",
     extract=_extract_comment,
