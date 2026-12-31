@@ -1,0 +1,33 @@
+name: Rollup — md_register (state_md_notices)
+
+# Reads the Maryland Register from dsd.maryland.gov: the index page, any issue
+# not stored yet, and the latest three again for corrections. Four requests on a
+# normal day, 16 on the first run. Issues come out every two weeks, but a daily
+# check picks a new one up the same day and notices a site change early.
+on:
+  schedule:
+    # 10:20 UTC (5:20 or 6:20 am Eastern).
+    - cron: '20 10 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_upload:
+        description: 'Skip R2 upload (dry run)'
+        required: false
+        default: false
+        type: boolean
+
+# Two overlapping runs would read the same prior table and race on the upload.
+concurrency:
+  group: rollup-md-register
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    uses: ./.github/workflows/_rollup.yml
+    secrets: inherit
+    with:
+      command: run-rollup-md-register
+      skip_upload: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_upload || false }}
