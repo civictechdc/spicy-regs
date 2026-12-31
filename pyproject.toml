@@ -118,3 +118,12 @@ exclude = [
     "notebooks",
     ".venv",
 ]
+
+[tool.uv]
+# Security fixes for these packages need Python 3.11+, while the project still
+# supports 3.10. Constrain only the 3.11+ resolution so production (Python 3.12)
+# gets the patched releases and 3.10 keeps the newest release that installs there.
+constraint-dependencies = [
+    "filelock>=4.3.0; python_full_version >= '3.11'",
+    "pillow>=13.0.0; python_full_version >= '3.11'",
+]
