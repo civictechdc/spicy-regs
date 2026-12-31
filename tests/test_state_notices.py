@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import struct
 import zipfile
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from spicy_regs.pipelines.rollups import state_notices as rollup
+from spicy_regs.sources import state_register
 from spicy_regs.sources.state_register import (
     BEFORE_PUBLICATION,
     CONFLICTING_DATES,
@@ -149,7 +151,95 @@ def test_document_text_reads_word_files_by_paragraph():
     )
 
 
-@pytest.mark.parametrize("data", [b"\xd0\xcf\x11\xe0 an old .doc", b"<html>sorry</html>", b"PK\x03\x04 broken", docx()])
+def test_document_text_reads_word_97_files():
+    """The fixture is a made-up notice worded like the Housing Authority's, saved as .doc by LibreOffice."""
+    text = document_text((Path(__file__).parent / "fixtures/dc_register/housing_notice.doc").read_bytes())
+    lines = text.splitlines()
+    assert lines[:2] == ["THE DISTRICT OF COLUMBIA HOUSING AUTHORITY", "NOTICE OF SECOND PROPOSED RULEMAKING"]
+    assert "Code § 6-203" in text and "DCHA’s own changes" in text
+    assert "Subsection" in lines and "5202.7" in lines  # table cells
+    assert "by email to comments@example.gov. Copies" in text  # the link's text, not its address
+    deadline = find_comment_deadline(text, "2026-12-25")
+    assert deadline and (deadline.end_date, deadline.days, deadline.flag) == ("2027-01-24", 30, None)
+
+
+def _doc_streams(*pieces: tuple[str, bool], length: int | None = None) -> tuple[bytes, bytes]:
+    """The two streams of a .doc whose text is saved as ``(text, one byte per character)`` pieces."""
+    main = bytearray(0x200)
+    bounds, descriptors = [0], b""
+    for text, compressed in pieces:
+        where = len(main) * 2 | 0x40000000 if compressed else len(main)
+        main += text.encode("cp1252" if compressed else "utf-16-le")
+        bounds.append(bounds[-1] + len(text))
+        descriptors += struct.pack("<HIH", 0, where, 0)
+    plc = struct.pack(f"<{len(bounds)}i", *bounds) + descriptors
+    table = b"\x01\x02\x00xx" + b"\x02" + struct.pack("<I", len(plc)) + plc  # formatting comes first
+    struct.pack_into("<HH", main, 0, 0xA5EC, 0xC1)
+    struct.pack_into("<i", main, 0x4C, bounds[-1] if length is None else length)
+    struct.pack_into("<II", main, 0x1A2, 0, len(table))
+    return bytes(main), table
+
+
+class FakeOle:
+    def __init__(self, main: bytes, table: bytes) -> None:
+        self.streams = {"WordDocument": main, "0Table": table}
+
+    def __enter__(self) -> FakeOle:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        pass
+
+    def openstream(self, name: str) -> io.BytesIO:
+        if name not in self.streams:
+            raise OSError(f"no stream {name}")
+        return io.BytesIO(self.streams[name])
+
+
+def _read_doc(monkeypatch, main: bytes, table: bytes) -> str:
+    monkeypatch.setattr(state_register.olefile, "OleFileIO", lambda _data: FakeOle(main, table))
+    return document_text(state_register.olefile.MAGIC)
+
+
+def test_doc_pieces_are_joined_in_order_without_footnotes_or_field_codes(monkeypatch):
+    body = [
+        ("The agency’s rule\r", True),
+        ("see \x13 TOC \x14part \x13 HYPERLINK x \x14one\x15\x15\x02,", True),
+        (" non\x1ebreaking “§”\r", False),
+    ]
+    length = sum(len(t) for t, _ in body)
+    text = _read_doc(monkeypatch, *_doc_streams(*body, ("a footnote", True), length=length))
+    assert text == "The agency’s rule\nsee part one, non-breaking “§”"
+    assert "footnote" not in text
+
+
+@pytest.mark.parametrize(
+    ("offset", "value", "reason"),
+    [
+        (0x02, 0x65, "before Word 97"),
+        (0x0A, 0x0100, "password"),
+        (0x0A, 0x0200, "1Table"),
+        (0x1A2, 0x7FFF, "piece table"),
+    ],
+)
+def test_doc_files_that_cannot_be_read_say_why(monkeypatch, offset, value, reason):
+    main, table = _doc_streams(("Comments are due.", True))
+    main = bytearray(main)
+    struct.pack_into("<H", main, offset, value)
+    with pytest.raises(UnreadableDocument, match=reason):
+        _read_doc(monkeypatch, bytes(main), table)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\xd0\xcf\x11\xe0 an old .doc",
+        state_register.olefile.MAGIC + b" cut short",
+        b"<html>sorry</html>",
+        b"PK\x03\x04 broken",
+        docx(),
+    ],
+)
 def test_document_text_refuses_what_it_cannot_read(data):
     with pytest.raises(UnreadableDocument):
         document_text(data)
