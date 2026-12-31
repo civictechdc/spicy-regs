@@ -979,3 +979,72 @@ def test_state_index_and_chunks_keep_their_names_so_the_rename_needs_no_rebuild(
     spec = serenedb.SEARCH_CORPORA["state_va_comments"]
     assert spec.index_name == "idx_state_comments"
     assert spec.chunk_corpus == CORPUS_SPECS["state_va_comments"].corpus == "state_comments"
+
+
+def _load_fetch_serenedb_meta():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "fetch_serenedb_meta",
+        Path(__file__).resolve().parent.parent / "deploy" / "cloudflare" / "fetch_serenedb_meta.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_watch_returns_only_when_a_new_index_version_is_published(tmp_path, monkeypatch):
+    import json
+
+    mod = _load_fetch_serenedb_meta()
+    (tmp_path / ".ready").write_text("v1\n")
+
+    def manifest(version):
+        return json.dumps({"format": "spicy-regs-serenedb-index/1", "version": version}).encode()
+
+    # Same version, R2 trouble, a manifest this image can't read, no version, then a new one.
+    replies = iter([manifest("v1"), RuntimeError("R2 is down"), b'{"format": "other"}', manifest(""), manifest("v2")])
+
+    def fake_get(*args, **kwargs):
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    waits = []
+    monkeypatch.setattr(mod, "_r2_get_bytes", fake_get)
+    monkeypatch.setattr(mod.time, "sleep", waits.append)
+
+    assert mod.watch(tmp_path, ("https://r2.example", "b", "ak", "sk"), 100.0) == "v2"
+    assert len(waits) == 5 and all(100 <= wait <= 150 for wait in waits)
+    assert (tmp_path / mod.STALE_MARKER).exists()
+
+
+def test_boot_fetches_again_only_after_the_watcher_marked_the_index_stale(tmp_path, monkeypatch):
+    mod = _load_fetch_serenedb_meta()
+    (tmp_path / ".ready").write_text("v1\n")
+    monkeypatch.setenv("SERENEDB_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("R2_ENDPOINT", "https://r2.example")
+    monkeypatch.setenv("R2_RO_ACCESS_KEY_ID", "ak")
+    monkeypatch.setenv("R2_RO_SECRET_ACCESS_KEY", "sk")
+    fetched = []
+
+    def fake_bootstrap(**kwargs):
+        fetched.append(kwargs["data_dir"])
+        return {"version": "v2", "meta_bytes": 1}
+
+    monkeypatch.setattr(mod, "bootstrap_data_dir", fake_bootstrap)
+
+    assert mod.main([]) == 0 and not fetched
+    (tmp_path / mod.STALE_MARKER).touch()
+    assert mod.main([]) == 0 and fetched == [tmp_path]
+
+
+def test_watch_without_credentials_fails_so_the_server_keeps_running(tmp_path, monkeypatch):
+    mod = _load_fetch_serenedb_meta()
+    monkeypatch.setenv("SERENEDB_DATA_DIR", str(tmp_path))
+    for name in ("R2_ENDPOINT", "R2_RO_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID"):
+        monkeypatch.delenv(name, raising=False)
+    assert mod.main(["--watch"]) == 2
