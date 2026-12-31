@@ -66,6 +66,8 @@ nav:
       - state_va_actions: tables/state_va_actions.md
       - state_va_stages: tables/state_va_stages.md
       - state_va_comments: tables/state_va_comments.md
+      - state_dc_notices: tables/state_dc_notices.md
+      - state_md_notices: tables/state_md_notices.md
       - sam_entities: tables/sam_entities.md
       - lobbying_filings: tables/lobbying_filings.md
       - fec_committees: tables/fec_committees.md

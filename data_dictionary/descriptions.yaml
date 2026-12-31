@@ -548,6 +548,75 @@ tables:
       url: "Town Hall page for the comment."
       fetched_at: "UTC time this row was last fetched (ISO 8601)."
 
+  state_dc_notices:
+    summary: >-
+      Rulemaking notices from the weekly District of Columbia Register, one row
+      per proposed, final or emergency notice since October 2, 2026. DC publishes
+      no ID that ties a proposal to its final rule, so compare agency and DCMR
+      chapter to follow one. Comments go to the agency named in the notice, not
+      to regulations.gov, and DC does not publish them. Council acts, hearing
+      notices and other Register sections are not included. Read from
+      dcregs.dc.gov, licensed CC BY 3.0. Sorted by `register_date` descending.
+      Built by `build_dc_register`.
+    columns:
+      jurisdiction: "Always `DC`. Not the Denali Commission, whose federal `agency_code` is also `DC`."
+      notice_id: "The Register's own notice ID, e.g. `N147662`. Unique in this table."
+      notice_type: "`proposed`, `final`, `emergency`, `emergency_and_proposed`, or `other` for a rulemaking category not seen before."
+      agency: "Agency as the Register writes it, often inverted: `Health, Department of`."
+      title: "The notice's subject line, which starts with the agency and usually names the DCMR chapters, e.g. `Health, Department of - Notice of Proposed Rulemaking - Amending 16 DCMR Ch. 36, etc. - ...`."
+      comment_end_date: "Last day for comments (YYYY-MM-DD), read from the notice's text. When the notice gives a number of days, they are counted from `register_date` and not moved off a weekend or holiday, so the date is never later than the real deadline. NULL for final and emergency rules, when no deadline was found, and when `document_read` is false. Comments go to the agency named in the notice, never to regulations.gov."
+      comment_end_date_flag: "Why `comment_end_date` may be wrong: `before_publication`, `too_far_out` (more than a year away) or `conflicting_dates` (the text gives more than one). NULL when it looks fine."
+      emergency_expires_date: "Date an emergency rule lapses (YYYY-MM-DD), when the notice names one. DC emergency rules last at most 120 days."
+      register_volume: "DC Register volume."
+      register_issue: "DC Register issue number."
+      register_date: "DC Register issue date (YYYY-MM-DD)."
+      url: "Page for the notice on dcregs.dc.gov."
+      fetched_at: "UTC time this row was fetched (ISO 8601). A notice is fetched again only when the Register changes its title or document."
+      notice_category: "The Register's own category label, e.g. `Proposed Rulemaking`."
+      section_number: "First DCMR section the notice affects, e.g. `14-6201`. NULL when the Register lists none."
+      dcmr_titles_json: 'JSON array of the DCMR titles affected, e.g. `["14 - HOUSING"]`.'
+      dcmr_chapters_json: 'JSON array of the DCMR chapters affected, e.g. `["17-37 - BARBER AND COSMETOLOGY"]`.'
+      comment_days: "Days allowed for comments, when the notice gives a number and not a date."
+      comment_deadline_text: "The words `comment_end_date` was read from, e.g. `no later than thirty (30) days after publication`."
+      document_url: "Download link for the notice's document, usually a Word file."
+      document_read: "Whether the document's text could be read. When false, a NULL `comment_end_date` means unknown, not that no deadline was stated."
+      register_issue_id: "The Register site's ID for the issue. The job uses it to find where to continue."
+
+  state_md_notices:
+    summary: >-
+      Rulemaking notices from the Maryland Register, published every two weeks,
+      one row per proposed, final, emergency or withdrawn rule since June 2026.
+      Holds the facts of each notice and short excerpts, not the rule's text.
+      Maryland law (State Government Article 7-206.2) bars reselling what the
+      Register's website holds. Comments go to the agency named in the notice,
+      not to regulations.gov, and are not included. Sorted by `register_date`
+      descending. Built by `build_md_register`.
+    columns:
+      jurisdiction: "Always `MD`."
+      notice_id: "Volume, issue, docket number and suffix, e.g. `53-26-26-241-P`. Unique in this table."
+      notice_type: "`proposed`, `final`, `emergency`, `emergency_extension`, `withdrawal`, `change` (a correction to an earlier proposal) or `other`. A rule proposed again with changes is `proposed`, and its `docket_suffix` starts with `R`."
+      agency: "Department or agency, from the COMAR title the notice is printed under."
+      title: "Name of the chapter or regulation, as the Register prints it. Several names are joined with `; `."
+      comment_end_date: "Last day for comments (YYYY-MM-DD), with a wrong year put right where the fix is plain (see `comment_end_date_flag`). NULL when the notice states none; final rules usually do not. Comments go to the agency named in the notice, never to regulations.gov."
+      comment_end_date_flag: "`year_corrected` when the notice printed last year for a deadline in the new year and it was put right. Otherwise why the date may be wrong: `before_publication` or `too_far_out` (more than a year away). NULL when it looks fine."
+      emergency_expires_date: "Date an emergency rule expires (YYYY-MM-DD), when the notice names one."
+      register_volume: "Maryland Register volume."
+      register_issue: "Maryland Register issue number."
+      register_date: "Maryland Register issue date (YYYY-MM-DD)."
+      url: "The issue's page on dsd.maryland.gov, with a link to the notice's place on it when it has one. The State keeps the latest 15 issues online, so links to older ones stop working."
+      fetched_at: "UTC time this row was last fetched (ISO 8601). The latest three issues are read again on every run."
+      docket_number: "Docket number, e.g. `26-241`. It stays with a rule from proposal to adoption, so use it to join a proposal to its outcome."
+      docket_suffix: "Which notice this is: `P` proposed, `R` proposed again, `F` final, `E` emergency, `W` withdrawal, with extras such as `P-I` (incorporates documents by reference)."
+      subtitle: "COMAR subtitle, usually the board or office responsible."
+      comar_chapters_json: 'JSON array of COMAR chapters affected, e.g. `["COMAR 26.11.08"]`. A prefix of the citations in `state_program_approvals.state_citations_json`.'
+      action: "The sentence saying what the agency did or proposes, up to 1,000 characters."
+      purpose: "Start of the statement of purpose, up to 1,000 characters. Proposals only."
+      comment_end_date_printed: "The comment deadline exactly as the notice printed it (YYYY-MM-DD), before any correction."
+      hearing: "What the notice says about a public hearing, up to 500 characters. NULL when none is held or scheduled."
+      effective_date: "Date the rule takes effect (YYYY-MM-DD), when the notice gives one."
+      emergency_start_date: "Date an emergency rule took effect (YYYY-MM-DD)."
+      prior_issues_json: 'JSON array of earlier Register issues the notice cites, as `volume:issue`, e.g. `["53:22"]`.'
+
   sam_entities:
     summary: >-
       One row per registered federal entity, ingested from the SAM.gov Entity

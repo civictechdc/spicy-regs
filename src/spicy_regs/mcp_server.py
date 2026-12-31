@@ -54,6 +54,8 @@ TABLES = (
     "state_va_actions",
     "state_va_stages",
     "state_va_comments",
+    "state_dc_notices",
+    "state_md_notices",
     "sam_entities",
     "lobbying_filings",
     "fec_committees",
@@ -854,7 +856,8 @@ INSTRUCTIONS_SERENEDB = (
     INSTRUCTIONS + " Full-text and semantic search are enabled via SereneDB: prefer search_comments, "
     "search_corpus, and semantic_search over ILIKE scans on comment or PDF text. "
     "Those searches cover federal records only. State records are in separate tables per state, "
-    "such as state_va_stages for Virginia. To search them by words, set jurisdiction on "
+    "such as state_va_stages for Virginia, state_dc_notices for DC and state_md_notices for Maryland. To search Virginia's comments by "
+    "words, set jurisdiction on "
     "search_corpus or semantic_search to a USPS code such as 'VA', or to 'all' for federal and state together."
 )
 

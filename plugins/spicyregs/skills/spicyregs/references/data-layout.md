@@ -29,7 +29,7 @@ Core regulations.gov tables + rollups:
 Complementary federal sources (each also queryable by name via the MCP server):
 
 - Rulemaking lifecycle: `federal_register.parquet`, `unified_agenda.parquet`, `oira_reviews.parquet`, `oira_meetings.parquet`, `state_program_approvals.parquet`, `congress_bills.parquet`, `cfr_sections.parquet`
-- State rulemaking, separate files per state. Virginia: `state_va_actions.parquet`, `state_va_stages.parquet`, `state_va_comments.parquet`
+- State rulemaking, separate files per state. Virginia: `state_va_actions.parquet`, `state_va_stages.parquet`, `state_va_comments.parquet`. DC: `state_dc_notices.parquet`. Maryland: `state_md_notices.parquet`
 - Organizations & influence: `sam_entities.parquet`, `lobbying_filings.parquet`, `fec_committees.parquet`, `org_committee_links.parquet`
 - Outcomes & context: `usaspending_recipients.parquet`, `court_dockets.parquet`, `gao_reports.parquet`, `crs_reports.parquet`
 
