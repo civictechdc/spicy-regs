@@ -126,4 +126,6 @@ exclude = [
 constraint-dependencies = [
     "filelock>=4.3.0; python_full_version >= '3.11'",
     "pillow>=13.0.0; python_full_version >= '3.11'",
+    "tornado>=6.6.1; python_full_version >= '3.11'",
+    "transformers>=5.25.0; python_full_version >= '3.11'",
 ]
