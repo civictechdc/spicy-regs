@@ -7,7 +7,7 @@
 # --no-deps and add just the runtime trio, keeping the image small and cold
 # starts fast. This is why the container can be the single source of truth once
 # Vercel is retired.
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # duckdb needs no system libs; keep the image minimal. Unbuffered stdout so the
 # platform captures logs live.
