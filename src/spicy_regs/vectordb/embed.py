@@ -89,7 +89,7 @@ _SENTENCE_BREAK_RE = re.compile(r"(?<=[.!?])\s+")
 class CorpusEmbedSpec:
     """Extraction rules for turning a published Parquet table into embeddable chunks."""
 
-    corpus: str
+    corpus: str  # label stored on every chunk; differs from the table name only for state_va_comments
     id_col: str
     body_cols: tuple[str, ...]
     title_col: str | None = None
@@ -138,7 +138,9 @@ CORPUS_SPECS: dict[str, CorpusEmbedSpec] = {
         docket_col="regulations_dot_gov_docket_id",
         date_col="publication_date",
     ),
-    "state_comments": CorpusEmbedSpec(
+    "state_va_comments": CorpusEmbedSpec(
+        # The label these chunks were first embedded under. serenedb.SEARCH_CORPORA
+        # filters on it, so changing one means changing both and re-embedding.
         corpus="state_comments",
         id_col="comment_id",
         body_cols=("comment",),
@@ -386,12 +388,12 @@ def build_deduped_chunks(
                 prev["submission_count"] += meta["submission_count"]
                 continue
             id_digest = hashlib.sha256(
-                f"{corpus}|{meta['agency_code'] or ''}|{meta['docket_id'] or ''}|{chash}".encode("utf-8")
+                f"{spec.corpus}|{meta['agency_code'] or ''}|{meta['docket_id'] or ''}|{chash}".encode("utf-8")
             ).hexdigest()[:24]
             chunks_by_scope[scope_key] = {
-                "chunk_id": f"{corpus}:{id_digest}",
+                "chunk_id": f"{spec.corpus}:{id_digest}",
                 "chunk_hash": chash,
-                "corpus": corpus,
+                "corpus": spec.corpus,
                 "parent_id": meta["parent_id"],
                 "chunk_index": chunk_idx,
                 "agency_code": meta["agency_code"],

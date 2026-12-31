@@ -62,9 +62,9 @@ TABLES: tuple[str, ...] = (
     "oira_meetings",
     "federal_register",
     "state_program_approvals",
-    "state_actions",
-    "state_stages",
-    "state_comments",
+    "state_va_actions",
+    "state_va_stages",
+    "state_va_comments",
     "sam_entities",
     "lobbying_filings",
     "fec_committees",
@@ -113,9 +113,9 @@ MCP_QUERYABLE: frozenset[str] = frozenset(
         "oira_meetings",
         "federal_register",
         "state_program_approvals",
-        "state_actions",
-        "state_stages",
-        "state_comments",
+        "state_va_actions",
+        "state_va_stages",
+        "state_va_comments",
         "sam_entities",
         "lobbying_filings",
         "fec_committees",
@@ -348,7 +348,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
     ],
     # Built by build_va_townhall from the Virginia Regulatory Town Hall crawl.
     # Mirrors ACTION_SCHEMA / STAGE_SCHEMA / COMMENT_SCHEMA there.
-    "state_actions": [
+    "state_va_actions": [
         ("jurisdiction", "VARCHAR"),
         ("action_id", "BIGINT"),
         ("title", "VARCHAR"),
@@ -366,7 +366,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("url", "VARCHAR"),
         ("fetched_at", "VARCHAR"),
     ],
-    "state_stages": [
+    "state_va_stages": [
         ("jurisdiction", "VARCHAR"),
         ("stage_id", "BIGINT"),
         ("action_id", "BIGINT"),
@@ -386,7 +386,7 @@ DERIVED_SCHEMAS: dict[str, list[tuple[str, str]]] = {
         ("url", "VARCHAR"),
         ("fetched_at", "VARCHAR"),
     ],
-    "state_comments": [
+    "state_va_comments": [
         ("jurisdiction", "VARCHAR"),
         ("comment_id", "BIGINT"),
         ("forum_type", "VARCHAR"),

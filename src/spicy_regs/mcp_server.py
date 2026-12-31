@@ -51,9 +51,9 @@ TABLES = (
     "oira_meetings",
     "federal_register",
     "state_program_approvals",
-    "state_actions",
-    "state_stages",
-    "state_comments",
+    "state_va_actions",
+    "state_va_stages",
+    "state_va_comments",
     "sam_entities",
     "lobbying_filings",
     "fec_committees",
@@ -853,7 +853,8 @@ def _json_list(raw: Any) -> list[Any]:
 INSTRUCTIONS_SERENEDB = (
     INSTRUCTIONS + " Full-text and semantic search are enabled via SereneDB: prefer search_comments, "
     "search_corpus, and semantic_search over ILIKE scans on comment or PDF text. "
-    "Those searches cover federal records only. To search state records, set jurisdiction on "
+    "Those searches cover federal records only. State records are in separate tables per state, "
+    "such as state_va_stages for Virginia. To search them by words, set jurisdiction on "
     "search_corpus or semantic_search to a USPS code such as 'VA', or to 'all' for federal and state together."
 )
 
@@ -1142,7 +1143,7 @@ def _register_tools(mcp: FastMCP) -> None:
             """Full-text BM25 or exact-phrase search across indexed federal and state regulatory corpora.
 
             corpus may be 'all' or one of: comments, dockets, documents,
-            federal_register, state_comments, fcc_filings, sec_comments,
+            federal_register, state_va_comments, fcc_filings, sec_comments,
             fdic_comments, pcaob_comments, fec_rulemaking_documents, crb_filings.
             Use phrase=True for exact phrase matching.
 

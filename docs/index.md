@@ -91,17 +91,20 @@ publishing on regulations.gov:
 
 ### State rulemaking
 
-Virginia only so far, from the Virginia Regulatory Town Hall. Each table has a
-`jurisdiction` column so later states can share it.
+Each state has its own files, named `state_<code>_...`, so one state never mixes
+with another or with the federal tables. Virginia is the only one so far, from the
+Virginia Regulatory Town Hall. To query several states at once, combine them:
+`SELECT ... FROM state_va_stages UNION ALL BY NAME SELECT ... FROM ...`. The
+`jurisdiction` column says which state each row came from.
 
 The MCP searches (`search_corpus`, `semantic_search`) return federal records
 only, unless you set `jurisdiction` to a USPS code such as `VA`, or to `all`.
 
 | Table | Grain | Key |
 | --- | --- | --- |
-| [`state_actions`](tables/state_actions.md) | one row per state regulatory action (the state counterpart of a docket) | `jurisdiction`, `action_id` |
-| [`state_stages`](tables/state_stages.md) | one row per action stage (NOIRA, Proposed, Final, ...) | `jurisdiction`, `stage_id` |
-| [`state_comments`](tables/state_comments.md) | one row per public comment, with full text | `jurisdiction`, `comment_id` |
+| [`state_va_actions`](tables/state_va_actions.md) | one row per Virginia regulatory action (the state counterpart of a docket) | `action_id` |
+| [`state_va_stages`](tables/state_va_stages.md) | one row per action stage (NOIRA, Proposed, Final, ...) | `stage_id` |
+| [`state_va_comments`](tables/state_va_comments.md) | one row per public comment in Virginia, with full text | `comment_id` |
 
 ### Organizations & influence
 

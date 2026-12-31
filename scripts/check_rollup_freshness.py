@@ -109,6 +109,10 @@ EXTERNAL_DATE_CHECKS = (
     # Every Federal Reserve run re-reads the open and recently closed proposals
     # plus a rotation of older ones, which rewrites fetched_at.
     DateCheck("frb_proposals", "fetched_at", 4),
+    # Each state has its own files and its own job, so each gets its own check
+    # and can't hide behind another state. Virginia's nightly run refetches
+    # stages whose comment forum is open, which rewrites fetched_at.
+    DateCheck("state_va_stages", "fetched_at", 4),
 )
 
 DATE_CHECKS = BASE_TABLE_CHECKS + EXTERNAL_DATE_CHECKS
@@ -137,13 +141,12 @@ SKIPPED = {
     # Promote to a DateCheck on publication_date (EPA publishes SIP actions most
     # weeks) once the first publish lands.
     "state_program_approvals": "not yet published to R2; first build pending",
-    # Virginia Town Hall. Promote state_stages to a DateCheck on fetched_at (the
-    # daily refresh rewrites it) once the first publish lands. state_comments is
-    # bursty (forums go quiet for weeks) and state_actions changes only when a
-    # stage is refetched, so neither has a date that must keep advancing.
-    "state_actions": "not yet published to R2; first backfill pending",
-    "state_stages": "not yet published to R2; first backfill pending",
-    "state_comments": "not yet published to R2; first backfill pending",
+    # Virginia's comments are bursty (forums go quiet for weeks) and an action
+    # changes only when a stage is refetched, so neither has a date that must
+    # keep advancing. The same job writes all three, and state_va_stages is
+    # watched in EXTERNAL_DATE_CHECKS.
+    "state_va_actions": "written by the same job as state_va_stages, which is watched",
+    "state_va_comments": "bursty public comments; state_va_stages is watched",
     # SEC and FDIC public comments are bursty (dockets go quiet for weeks);
     # their parent *_rulemakings tables are watched in EXTERNAL_DATE_CHECKS.
     "sec_comments": "bursty public comments; parent sec_rulemakings table is watched",

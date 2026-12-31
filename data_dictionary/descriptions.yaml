@@ -465,18 +465,18 @@ tables:
         Successful checks are due again after 30 days. Input and parser changes trigger earlier checks.
         Each run fetches at most 200 bodies, oldest due first and newest publication first on ties.
 
-  state_actions:
+  state_va_actions:
     summary: >-
-      State regulatory actions, one row per action. An action is a state
+      Virginia regulatory actions, one row per action. An action is a state
       rulemaking (the state counterpart of a regulations.gov docket) and moves
-      through stages listed in `state_stages`. Virginia only so far, crawled
+      through stages listed in `state_va_stages`. Crawled
       from the Virginia Regulatory Town Hall (townhall.virginia.gov), back to
       1999. The crawl is resumable: until the first backfill finishes, older
-      actions are still missing. Sorted by `jurisdiction`, then `action_id`
+      actions are still missing. Sorted by `action_id`
       descending. Built by `build_va_townhall`.
     columns:
-      jurisdiction: "USPS code of the state (`VA`). Part of the key, so later states can share the table."
-      action_id: "Town Hall action ID. Unique within `jurisdiction`; joins `state_stages.action_id`."
+      jurisdiction: "Always `VA`. Labels the rows when a query puts several states together."
+      action_id: "Town Hall action ID; joins `state_va_stages.action_id`."
       title: "Action title as the agency named it."
       summary: "The agency's summary of the action."
       agency: "Agency that owns the regulation, e.g. `Department of Health Professions`."
@@ -492,29 +492,29 @@ tables:
       url: "Town Hall page for the action."
       fetched_at: "UTC time this row was last fetched (ISO 8601)."
 
-  state_stages:
+  state_va_stages:
     summary: >-
-      Stages of state regulatory actions, one row per stage: NOIRA (notice of
+      Stages of Virginia regulatory actions, one row per stage: NOIRA (notice of
       intended regulatory action), Proposed, Final, Fast-Track, Emergency and
       similar. A stage is the state counterpart of a regulations.gov document:
       it carries the comment period, the Virginia Register publication and the
-      agency's documents. Virginia only so far, from the Virginia Regulatory
+      agency's documents. From the Virginia Regulatory
       Town Hall. In-progress stages are refetched at least weekly, and every
       stage whose comment forum is open or recently closed is refetched daily;
       older stages keep the values from their last fetch (`fetched_at`). Sorted
-      by `jurisdiction`, then `stage_id` descending. Built by `build_va_townhall`.
+      by `stage_id` descending. Built by `build_va_townhall`.
     columns:
-      jurisdiction: "USPS code of the state (`VA`)."
-      stage_id: "Town Hall stage ID. Unique within `jurisdiction`; joins `state_comments.stage_id`."
-      action_id: "Action the stage belongs to (joins `state_actions.action_id`)."
+      jurisdiction: "Always `VA`."
+      stage_id: "Town Hall stage ID; joins `state_va_comments.stage_id`."
+      action_id: "Action the stage belongs to (joins `state_va_actions.action_id`)."
       stage_type: "Stage type as Town Hall labels it, e.g. `NOIRA`, `Proposed`, `Final`, `Fast-Track`, `Emergency/NOIRA`."
       status: "Town Hall's status line for the stage, e.g. `Stage complete. This regulation became effective on 11/05/2026.` or `Comment period is underway and will end on 12/18/2026.`"
       agency: "Agency that owns the regulation."
       board: "Board or other body that adopts the regulation."
-      chapter_citation: "Virginia Administrative Code chapter, normalized to `18VAC125-20` (see `state_actions.chapter_citation`)."
+      chapter_citation: "Virginia Administrative Code chapter, normalized to `18VAC125-20` (see `state_va_actions.chapter_citation`)."
       comment_start_date: "Start of the public comment period (YYYY-MM-DD). Town Hall prints only the end date; under the Virginia Administrative Process Act the period opens on publication in the Virginia Register, so this is `register_date`. NULL when the stage has no comment period."
       comment_end_date: "End of the public comment period (YYYY-MM-DD). NULL when the stage has no comment period (Final stages usually do not)."
-      comment_count: "Number of comments the stage page reported when fetched. Can trail `state_comments` for a stage that has not been refetched."
+      comment_count: "Number of comments the stage page reported when fetched. Can trail `state_va_comments` for a stage that has not been refetched."
       register_volume: "Virginia Register of Regulations volume the stage was published in."
       register_issue: "Virginia Register issue number."
       register_date: "Virginia Register publication date (YYYY-MM-DD)."
@@ -523,21 +523,21 @@ tables:
       url: "Town Hall page for the stage."
       fetched_at: "UTC time this row was last fetched (ISO 8601)."
 
-  state_comments:
+  state_va_comments:
     summary: >-
-      Public comments on state regulatory actions, with full text, one row per
-      comment. Virginia only so far, from the Virginia Regulatory Town Hall,
+      Public comments on Virginia regulatory actions, with full text, one row per
+      comment. From the Virginia Regulatory Town Hall,
       whose Public Comment Policy makes comments public records. Comments are
       posted to a forum: a stage's comment period (`forum_type = 'stage'`), a
-      general notice, or a petition for rulemaking. Sorted by `jurisdiction`,
-      `forum_type`, then `forum_id` descending, so `WHERE stage_id = ?` and
+      general notice, or a petition for rulemaking. Sorted by `forum_type`,
+      then `forum_id` descending, so `WHERE stage_id = ?` and
       `WHERE forum_id = ?` prune row groups. Built by `build_va_townhall`.
     columns:
-      jurisdiction: "USPS code of the state (`VA`)."
-      comment_id: "Town Hall comment ID. Unique within `jurisdiction`."
+      jurisdiction: "Always `VA`."
+      comment_id: "Town Hall comment ID."
       forum_type: "`stage` (a stage's comment period), `general_notice` or `petition`."
       forum_id: "ID of the stage, general notice or petition the comment was posted to."
-      stage_id: "Stage the comment is on (joins `state_stages.stage_id`); NULL for general-notice and petition forums."
+      stage_id: "Stage the comment is on (joins `state_va_stages.stage_id`); NULL for general-notice and petition forums."
       commenter: "Commenter's name: the part of `commenter_raw` before the first comma, keeping name suffixes and credentials such as `Jr.` or `PhD`. Often `Anonymous`, and sometimes an organization name."
       organization: "Organization, from the part of `commenter_raw` after the first comma. Town Hall prints name and organization in one field, so this split is a best effort: a commenter who typed a comma in their name, or a role such as `parent`, lands here too. NULL when there was no comma."
       commenter_raw: "Commenter field exactly as Town Hall prints it (`Name, Organization`)."
