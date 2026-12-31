@@ -1,6 +1,6 @@
 {
     "name": "spicy-regs",
-    "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
+    "image": "mcr.microsoft.com/devcontainers/python:1-3.13-bookworm",
     "features": {
         "ghcr.io/devcontainers/features/github-cli:1": {}
     },
