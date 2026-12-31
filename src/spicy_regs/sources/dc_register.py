@@ -23,7 +23,8 @@ What the site does, as observed in 2026-12:
 - Lists hold a "Subject" that starts with the agency's name. The notice page
   gives the agency and the DCMR titles and chapters as separate fields.
 - The comment deadline appears only in the notice's document, which is a Word
-  file, and usually as a number of days after publication.
+  file, and usually as a number of days after publication. Most are ``.docx``;
+  the Housing Authority still sends the older ``.doc``.
 
 Access
 ------
@@ -39,7 +40,7 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import NamedTuple
@@ -194,7 +195,7 @@ def parse_notice(page: str, notice_id: str) -> NoticePage:
 
 @dataclass
 class DcRegisterReader(Reader):
-    """Yields one dict per new or changed rulemaking notice, oldest issue first.
+    """Yields one dict per new or changed rulemaking notice, oldest issue first, then retries.
 
     If the site goes down or refuses us, the read stops, :attr:`error` says why,
     and what was already yielded stands. The next run picks up from the newest
@@ -205,6 +206,8 @@ class DcRegisterReader(Reader):
     known: Mapping[str, StoredNotice] = field(default_factory=dict)
     #: The newest issue already stored, or None on the first run.
     newest_issue_id: int | None = None
+    #: Older issues holding a notice whose document could not be read, to try again.
+    retry_issue_ids: Collection[int] = ()
     today: date = field(default_factory=date.today)
     error: str | None = None
     issues_read: int = 0
@@ -222,10 +225,10 @@ class DcRegisterReader(Reader):
         issue_id = FIRST_ISSUE_ID
         if self.newest_issue_id is not None:
             issue_id = max(FIRST_ISSUE_ID, self.newest_issue_id - REREAD_ISSUES + 1)
+        older = sorted(i for i in self.retry_issue_ids if i < issue_id)
         empty = 0
         while empty < MAX_EMPTY_ISSUES:
-            page = self.client.get(f"{BASE_URL}DCR/Issues/IssueDetailPage.aspx?issueID={issue_id}").text
-            issue = parse_issue(page, issue_id)
+            issue = self._issue_page(issue_id)
             if issue.categories:
                 empty = 0
                 self.issues_read += 1
@@ -235,7 +238,13 @@ class DcRegisterReader(Reader):
             else:
                 empty += 1
             issue_id += 1
+        for retry_id in older:  # last, so trouble here can't hold up new notices
+            yield from self._issue(retry_id, self._issue_page(retry_id))
         logger.info("DC Register: read {} issues in {} requests", self.issues_read, self.client.requests)
+
+    def _issue_page(self, issue_id: int) -> IssuePage:
+        page = self.client.get(f"{BASE_URL}DCR/Issues/IssueDetailPage.aspx?issueID={issue_id}").text
+        return parse_issue(page, issue_id)
 
     def _issue(self, issue_id: int, issue: IssuePage) -> Iterator[dict]:
         for category_id, category in issue.categories:

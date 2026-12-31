@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import importlib
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -189,6 +189,17 @@ def test_later_runs_fetch_only_new_or_changed_notices():
     assert "issueID=1211" in site.urls[0]
 
 
+def test_an_older_issue_is_reopened_only_for_a_document_not_read_before():
+    site = FakeSite()
+    known = {"N1": StoredNotice("Rule N1", _url("N1"), True), "N2": StoredNotice("Rule N2", _url("N2"), False)}
+    kwargs = {"known": known, "newest_issue_id": 1215}  # so the usual re-read starts at 1213
+    assert [d["notice_id"] for d in _reader(site, **kwargs).iter_records()] == ["N3"]
+    assert not any("1211" in u for u in site.urls)
+
+    docs = list(_reader(FakeSite(), retry_issue_ids={1211, 1213}, **kwargs).iter_records())
+    assert [d["notice_id"] for d in docs] == ["N3", "N2"]
+
+
 def test_a_block_stops_the_read_and_keeps_what_was_read():
     site = FakeSite()
     site.broken["1213"] = RegisterBlocked("refused")
@@ -252,6 +263,17 @@ def test_second_build_starts_from_the_stored_table(tmp_path, no_r2, monkeypatch)
     assert result.new_rows == 1  # only N2, whose document could not be read
     assert not any("NoticeId=N1" in u or "NoticeId=N3" in u for u in site.urls)
     assert pq.read_metadata(result.table).num_rows == 3
+
+
+def test_unread_documents_are_tried_again_for_a_while(tmp_path, no_r2):
+    table = build_dc_register(tmp_path, reader=_reader(FakeSite())).table
+    build = importlib.import_module("spicy_regs.transforms.build_dc_register")
+    published = date(2026, 10, 2)
+    last_day = published + timedelta(days=build.RETRY_UNREAD_DAYS)
+    stored = build._stored(table, last_day)
+    assert stored.newest_issue_id == 1213 and set(stored.known) == {"N1", "N2", "N3"}
+    assert stored.retry_issue_ids == {1211}
+    assert build._stored(table, last_day + timedelta(days=1)).retry_issue_ids == frozenset()
 
 
 def test_an_incomplete_read_is_reported_and_an_empty_first_table_is_refused(tmp_path, no_r2):
