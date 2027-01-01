@@ -246,6 +246,19 @@ jobs:
                   with psycopg.connect(ro_dsn, autocommit=False, connect_timeout=3) as conn:
                       assert conn.execute("SELECT 1").fetchone() == (1,)
                       assert conn.execute("SHOW default_transaction_read_only").fetchone() == ("on",)
+                      # The builder ran SET GLOBAL memory_limit for the build only. A replica
+                      # booted from the archive must be back on its own default, or the
+                      # 8 GiB connector containers would start with the builder's limit.
+                      replica_limit = conn.execute("SHOW memory_limit").fetchone()[0]
+                      print(f"Replica memory_limit: {replica_limit}")
+                      import re as _re
+                      m = _re.fullmatch(r"\s*([\d.]+)\s*([KMGT]i?B)\s*", str(replica_limit))
+                      if m:
+                          scale = {"KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
+                                   "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40}[m.group(2)]
+                          assert abs(float(m.group(1)) * scale - 9e9) > 0.05e9, (
+                              f"replica kept the builder's memory_limit ({replica_limit})"
+                          )
                       conn.rollback()
                       break
               except Exception as exc:
