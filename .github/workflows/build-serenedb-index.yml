@@ -87,8 +87,17 @@ jobs:
       - name: Free runner disk and show headroom
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          # The 26M-vector IVF build peaks close to the runner's RAM. Runners vary
+          # by a few hundred MB, and on a smaller one (15.7 GB on Jan 1) SereneDB
+          # was killed mid-build. Extra swap lets the peak spill to disk instead
+          # of crashing the server; it is only touched when RAM runs out.
+          sudo fallocate -l 12G /mnt/serenedb-swap || sudo dd if=/dev/zero of=/mnt/serenedb-swap bs=1M count=12288
+          sudo chmod 600 /mnt/serenedb-swap
+          sudo mkswap /mnt/serenedb-swap
+          sudo swapon /mnt/serenedb-swap
           df -h /
           free -m
+          swapon --show
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -273,6 +282,18 @@ jobs:
             fi
             uv run --extra serenedb python scripts/build_serenedb_index.py "${PUBLISH_ARGS[@]}"
           fi
+
+      - name: Show why SereneDB stopped
+        if: ${{ failure() }}
+        run: |
+          # A crashed builder otherwise leaves only "server closed the connection"
+          # in the log. Record whether the kernel killed it for memory.
+          for c in serenedb-builder serenedb-smoke; do
+            docker inspect -f "$c: status={{.State.Status}} exit={{.State.ExitCode}} oom_killed={{.State.OOMKilled}}" "$c" 2>/dev/null || true
+            docker logs --tail 80 "$c" 2>&1 || true
+          done
+          free -m
+          sudo dmesg 2>/dev/null | grep -iE "out of memory|oom-kill|killed process" | tail -n 20 || true
 
       - name: Cleanup builder and smoke containers on failure
         if: ${{ always() }}
