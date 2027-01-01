@@ -635,6 +635,12 @@ def test_render_bootstrap_sql_contains_all_phase0_verified_invariants():
     )
     comments_index = next(i for i, s in enumerate(stmts) if s.startswith("CREATE INDEX idx_comments"))
     assert "SET threads = 2" in stmts[:comments_index]  # FTS build runs with bounded concurrency too
+    # The builder caps its own memory before any index work starts.
+    assert stmts.index("SET GLOBAL memory_limit = '9GB'") < comments_index
+    # The 26M-vector build runs on one thread, set after the FTS builds.
+    vec_index = next(i for i, s in enumerate(stmts) if s.startswith("CREATE INDEX idx_vec_chunks"))
+    assert "SET threads = 1" in stmts[comments_index:vec_index]
+    assert stmts.index("SET threads = 1") > stmts.index("SET threads = 2")
     assert "union_by_name=true, filename=true" in joined
     assert r"regexp_extract(filename, 'agency_code=([^/]+)\.parquet$', 1)" in joined
     assert "CAST(embedding AS FLOAT[384]) AS embedding" in joined

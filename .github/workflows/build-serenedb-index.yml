@@ -87,14 +87,6 @@ jobs:
       - name: Free runner disk and show headroom
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
-          # The 26M-vector IVF build peaks close to the runner's RAM. Runners vary
-          # by a few hundred MB, and on a smaller one (15.7 GB on Jan 1) SereneDB
-          # was killed mid-build. Extra swap lets the peak spill to disk instead
-          # of crashing the server; it is only touched when RAM runs out.
-          sudo fallocate -l 12G /mnt/serenedb-swap || sudo dd if=/dev/zero of=/mnt/serenedb-swap bs=1M count=12288
-          sudo chmod 600 /mnt/serenedb-swap
-          sudo mkswap /mnt/serenedb-swap
-          sudo swapon /mnt/serenedb-swap
           df -h /
           free -m
           swapon --show
@@ -117,7 +109,11 @@ jobs:
           echo "BUILDER_ADMIN_PW=${BUILDER_ADMIN_PW}" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/serenedb-data"
           chmod 777 "$RUNNER_TEMP/serenedb-data"
+          # Cap the builder below the runner's RAM (15.7-16 GB) so that if SereneDB
+          # overshoots, the kernel stops only this container and the runner
+          # survives to log why. memory-swap = memory keeps the container off swap.
           docker run -d --name serenedb-builder \
+            --memory=13g --memory-swap=13g \
             -p 127.0.0.1:7890:7890 \
             -e "POSTGRES_PASSWORD=${BUILDER_ADMIN_PW}" \
             -v "$RUNNER_TEMP/serenedb-data:/var/lib/serenedb" \
@@ -157,6 +153,18 @@ jobs:
           INPUT_EMBEDDINGS_GLOB: ${{ inputs.embeddings_glob }}
           DEFAULT_EMBEDDINGS_GLOB: ${{ vars.SERENEDB_EMBEDDINGS_GLOB }}
         run: |
+          # Log memory, swap, free disk and the builder's own memory every minute,
+          # so a failed build shows what ran short.
+          (
+            while sleep 60; do
+              mem=$(free -m | awk '/^Mem:/{printf "mem_used=%sMB mem_avail=%sMB", $3, $7} /^Swap:/{printf " swap_used=%sMB", $3}')
+              disk=$(df -BG --output=avail / | tail -1 | tr -d ' ')
+              builder=$(docker stats --no-stream --format '{{.MemUsage}}' serenedb-builder 2>/dev/null || echo gone)
+              echo "[resources $(date -u +%H:%M:%S)] ${mem} disk_free=${disk} builder=${builder}"
+            done
+          ) &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
           VERSION="v$(date -u +%Y-%m-%d-%H%M%S)"
           echo "INDEX_VERSION=$VERSION" >> "$GITHUB_ENV"
           ENCODED_PW="$(python3 -c 'import os; from urllib.parse import quote; print(quote(os.environ["BUILDER_ADMIN_PW"], safe=""))')"
@@ -238,6 +246,19 @@ jobs:
                   with psycopg.connect(ro_dsn, autocommit=False, connect_timeout=3) as conn:
                       assert conn.execute("SELECT 1").fetchone() == (1,)
                       assert conn.execute("SHOW default_transaction_read_only").fetchone() == ("on",)
+                      # The builder ran SET GLOBAL memory_limit for the build only. A replica
+                      # booted from the archive must be back on its own default, or the
+                      # 8 GiB connector containers would start with the builder's limit.
+                      replica_limit = conn.execute("SHOW memory_limit").fetchone()[0]
+                      print(f"Replica memory_limit: {replica_limit}")
+                      import re as _re
+                      m = _re.fullmatch(r"\s*([\d.]+)\s*([KMGT]i?B)\s*", str(replica_limit))
+                      if m:
+                          scale = {"KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12,
+                                   "KiB": 2**10, "MiB": 2**20, "GiB": 2**30, "TiB": 2**40}[m.group(2)]
+                          assert abs(float(m.group(1)) * scale - 9e9) > 0.05e9, (
+                              f"replica kept the builder's memory_limit ({replica_limit})"
+                          )
                       conn.rollback()
                       break
               except Exception as exc:
