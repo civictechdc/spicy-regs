@@ -856,9 +856,10 @@ INSTRUCTIONS_SERENEDB = (
     INSTRUCTIONS + " Full-text and semantic search are enabled via SereneDB: prefer search_comments, "
     "search_corpus, and semantic_search over ILIKE scans on comment or PDF text. "
     "Those searches cover federal records only. State records are in separate tables per state, "
-    "such as state_va_stages for Virginia, state_dc_notices for DC and state_md_notices for Maryland. To search Virginia's comments by "
-    "words, set jurisdiction on "
-    "search_corpus or semantic_search to a USPS code such as 'VA', or to 'all' for federal and state together."
+    "such as state_va_stages for Virginia, state_dc_notices for DC and state_md_notices for Maryland. "
+    "To search state rules and Virginia's comments by words, set jurisdiction on search_corpus to a USPS code "
+    "('VA', 'DC' or 'MD'), or to 'all' for federal and state together. It matches the titles and summaries of "
+    "state rules, not their full text. semantic_search covers Virginia's comments but no state rules."
 )
 
 
@@ -1146,9 +1147,11 @@ def _register_tools(mcp: FastMCP) -> None:
             """Full-text BM25 or exact-phrase search across indexed federal and state regulatory corpora.
 
             corpus may be 'all' or one of: comments, dockets, documents,
-            federal_register, state_va_comments, fcc_filings, sec_comments,
-            fdic_comments, pcaob_comments, fec_rulemaking_documents, crb_filings.
-            Use phrase=True for exact phrase matching.
+            federal_register, fcc_filings, sec_comments, fdic_comments,
+            pcaob_comments, fec_rulemaking_documents, crb_filings,
+            state_va_actions, state_va_comments, state_dc_notices,
+            state_md_notices. Use phrase=True for exact phrase matching.
+            State rules are matched on title, agency and summary, not full text.
 
             Results are federal only unless jurisdiction asks for more: a USPS
             code such as 'VA' (or 'VA,DC') for those places, 'states' for every
@@ -1198,6 +1201,7 @@ def _register_tools(mcp: FastMCP) -> None:
             code such as 'VA' (or 'VA,DC') for those places, 'states' for every
             state, or 'all' for federal and state together. agency_code matches
             federal agencies only, so 'VA' there means Veterans Affairs.
+            State rules are not embedded: use search_corpus to find those.
             """
             try:
                 client = serenedb.get_client()

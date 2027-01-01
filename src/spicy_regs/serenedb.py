@@ -129,6 +129,9 @@ class CorpusSearchSpec:
     jurisdiction: str | None = None
     # The value of ``corpus`` in the shared chunks index, when it isn't ``name``.
     chunk_corpus: str | None = None
+    # Whether the corpus has chunks in that index. Without them only the word
+    # searches can find it, and semantic_search says so.
+    embedded: bool = True
     docket_col: str | None = None
     date_col: str | None = None
     title_col: str | None = None
@@ -222,6 +225,78 @@ SEARCH_CORPORA: dict[str, CorpusSearchSpec] = {
         ),
         jurisdiction="VA",
         date_col="posted_date",
+        title_col="title",
+        url_col="url",
+    ),
+    # The states' rules themselves. None of these tables holds a rule's full
+    # text: Virginia's and Maryland's carry a summary, DC's only its subject
+    # line and the chapters it changes.
+    "state_va_actions": CorpusSearchSpec(
+        name="state_va_actions",
+        index_name="idx_state_va_actions",
+        id_col="action_id",
+        text_cols=("title", "summary", "agency", "board", "chapter_title"),
+        exact_cols=("jurisdiction", "action_id", "chapter_citation"),
+        include_cols=(
+            "jurisdiction",
+            "action_id",
+            "title",
+            "agency",
+            "board",
+            "chapter_citation",
+            "withdrawn_date",
+            "url",
+        ),
+        jurisdiction="VA",
+        embedded=False,
+        title_col="title",
+        url_col="url",
+    ),
+    "state_dc_notices": CorpusSearchSpec(
+        name="state_dc_notices",
+        index_name="idx_state_dc_notices",
+        id_col="notice_id",
+        # The title starts with the agency's name.
+        text_cols=("title", "dcmr_titles_json", "dcmr_chapters_json"),
+        exact_cols=("jurisdiction", "notice_id", "notice_type", "register_date"),
+        include_cols=(
+            "jurisdiction",
+            "notice_id",
+            "notice_type",
+            "agency",
+            "title",
+            "comment_end_date",
+            "register_date",
+            "url",
+        ),
+        jurisdiction="DC",
+        embedded=False,
+        date_col="register_date",
+        title_col="title",
+        url_col="url",
+    ),
+    "state_md_notices": CorpusSearchSpec(
+        name="state_md_notices",
+        index_name="idx_state_md_notices",
+        id_col="notice_id",
+        text_cols=("title", "agency", "subtitle", "action", "purpose"),
+        exact_cols=("jurisdiction", "notice_id", "notice_type", "docket_number", "register_date"),
+        include_cols=(
+            "jurisdiction",
+            "notice_id",
+            "notice_type",
+            "agency",
+            "subtitle",
+            "title",
+            "docket_number",
+            "comment_end_date",
+            "register_date",
+            "url",
+        ),
+        jurisdiction="MD",
+        embedded=False,
+        docket_col="docket_number",
+        date_col="register_date",
         title_col="title",
         url_col="url",
     ),
@@ -1486,12 +1561,16 @@ def build_semantic_query(
 
     filter_clauses: list[str] = []
     filter_params: list[Any] = []
-    state_specs = [spec for spec in SEARCH_CORPORA.values() if spec.jurisdiction]
+    state_specs = [spec for spec in SEARCH_CORPORA.values() if spec.jurisdiction and spec.embedded]
     if corpus != "all":
+        if not SEARCH_CORPORA[corpus].embedded:
+            raise ValueError(f"Corpus '{corpus}' has no embeddings; use search_corpus")
         filter_clauses.append("corpus = %s")
         filter_params.append(_chunk_corpus(SEARCH_CORPORA[corpus]))
     elif not scope.federal:
         wanted = [_chunk_corpus(spec) for spec in state_specs if _in_scope(spec, scope)]
+        if not wanted:
+            raise ValueError(f"No embedded records for jurisdiction={jurisdiction!r}; use search_corpus")
         filter_clauses.append(f"corpus IN ({', '.join(['%s'] * len(wanted))})")
         filter_params.extend(wanted)
     elif not scope.states or agency:
@@ -1682,6 +1761,10 @@ def search_corpus(
             res = client.execute_query(sql, params, max_rows=per_target_limit)
         except Exception as exc:
             if len(targets) == 1:
+                if _is_missing_relation_error(exc, spec.index_name):
+                    raise ValueError(
+                        f"The search index for '{spec.name}' is not built yet; use query_sql on that table for now"
+                    ) from exc
                 raise
             logger.warning("Skipping corpus %s during fan-out search: %s", spec.name, type(exc).__name__)
             skipped.append(spec.name)
@@ -1706,6 +1789,10 @@ def search_corpus(
     if skipped:
         result["skipped_corpora"] = skipped
     return result
+
+
+def _is_missing_relation_error(exc: Exception, name: str) -> bool:
+    return name in str(exc) and (type(exc).__name__ == "UndefinedTable" or "does not exist" in str(exc).lower())
 
 
 def _is_missing_vector_index_error(exc: Exception) -> bool:
@@ -1761,6 +1848,11 @@ def semantic_search(
         fallback_result["semantic_fallback"] = reason
         return fallback_result
 
+    searched = [
+        spec for spec in SEARCH_CORPORA.values() if (spec.name == corpus if corpus != "all" else _in_scope(spec, scope))
+    ]
+    if not any(spec.embedded for spec in searched):
+        return _degrade("bm25_corpus_not_embedded")
     if not client.has_vector_index():
         return _degrade("bm25_vector_index_not_built")
 
@@ -1806,7 +1898,7 @@ def semantic_search(
             item["corpus"] = spec.name
             item["jurisdiction"] = spec.jurisdiction
             item["agency_code"] = None
-    return {
+    result: dict[str, Any] = {
         "engine": "serenedb",
         "corpus": corpus,
         "jurisdiction": scope.label,
@@ -1816,6 +1908,11 @@ def semantic_search(
         "result_count": len(rows),
         "results": rows,
     }
+    not_embedded = [spec.name for spec in searched if not spec.embedded]
+    if not_embedded and not agency_code:  # an agency filter leaves state records out anyway
+        result["skipped_corpora"] = not_embedded
+        result["skipped_hint"] = "These have no embeddings. Use search_corpus to search them by words."
+    return result
 
 
 # --- Declarative bootstrap SQL renderer (for R2 tablespace builder) ----------

@@ -1140,11 +1140,12 @@ def test_search_tools_are_federal_unless_a_jurisdiction_is_given(monkeypatch):
         stub.queries.clear()
         asyncio.run(server.call_tool(tool, {"query": "nurses", "agency_code": "VA"}))
         assert stub.queries
-        assert not any("idx_state_comments" in sql for sql, _, _ in stub.queries)
+        assert not any("idx_state_" in sql for sql, _, _ in stub.queries)
 
         stub.queries.clear()
         asyncio.run(server.call_tool(tool, {"query": "nurses", "jurisdiction": "VA"}))
-        assert ["idx_state_comments" in sql for sql, _, _ in stub.queries] == [True]
+        searched = {sql.split("FROM ")[1].split(" ")[0] for sql, _, _ in stub.queries}
+        assert searched == {"idx_state_comments", "idx_state_va_actions"}
 
         mixed = asyncio.run(server.call_tool(tool, {"query": "nurses", "jurisdiction": "VA", "agency_code": "VA"}))
         assert "federal agencies only" in str(mixed)

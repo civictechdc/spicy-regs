@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -390,26 +391,17 @@ def test_search_corpus_filter_scoping_and_crb_docket_and_fcc_until():
 
 # --- Federal by default, states on request ----------------------------------
 
-STATE_INDEX = "idx_state_comments"
+VA_INDEXES = {"idx_state_comments", "idx_state_va_actions"}
+DC_INDEX = "idx_state_dc_notices"
+MD_INDEX = "idx_state_md_notices"
+STATE_INDEXES = VA_INDEXES | {DC_INDEX, MD_INDEX}
 FEDERAL_INDEXES = {spec.index_name for spec in serenedb.SEARCH_CORPORA.values() if not spec.jurisdiction}
 
 
-DC_INDEX = "idx_state_dc_notices"
-
-
 @pytest.fixture
-def dc_corpus(monkeypatch):
-    """A second state, to show that one state's searches never reach another's."""
-    spec = serenedb.CorpusSearchSpec(
-        name="state_dc_notices",
-        index_name=DC_INDEX,
-        id_col="notice_id",
-        text_cols=("title",),
-        exact_cols=("notice_id",),
-        include_cols=("notice_id", "title"),
-        jurisdiction="DC",
-        title_col="title",
-    )
+def dc_embedded(monkeypatch):
+    """DC as it would be with chunks, to show that one state's chunks never reach another's search."""
+    spec = dataclasses.replace(serenedb.SEARCH_CORPORA["state_dc_notices"], embedded=True)
     monkeypatch.setitem(serenedb.SEARCH_CORPORA, spec.name, spec)
 
 
@@ -424,56 +416,98 @@ def _run_search_corpus(**kwargs: Any) -> tuple[dict[str, Any], dict[str, tuple[s
 def test_search_corpus_is_federal_by_default():
     result, queried = _run_search_corpus()
     assert set(queried) == FEDERAL_INDEXES
-    assert STATE_INDEX not in queried
+    assert not STATE_INDEXES & set(queried)
     assert result["jurisdiction"] == "federal"
 
 
 @pytest.mark.parametrize(
-    ("code", "federal_agency", "place"),
-    [("VA", "Veterans Affairs", "Virginia"), ("DC", "Denali Commission", "District of Columbia")],
+    ("code", "federal_agency", "own_indexes"),
+    [("VA", "Veterans Affairs", VA_INDEXES), ("DC", "Denali Commission", {DC_INDEX})],
 )
-def test_two_letter_code_means_the_agency_or_the_place_but_never_both(code, federal_agency, place, dc_corpus):
-    own_index = {"VA": STATE_INDEX, "DC": DC_INDEX}[code]
-    # As an agency_code it matches the federal agency and never reads the state index.
+def test_two_letter_code_means_the_agency_or_the_place_but_never_both(code, federal_agency, own_indexes):
+    # As an agency_code it matches the federal agency and never reads a state index.
     _, queried = _run_search_corpus(agency_code=code)
     assert set(queried) == {"idx_comments", "idx_dockets", "idx_documents"}, federal_agency
     assert all('"agency_code" = %s' in sql and code in params for sql, params in queried.values())
 
     # Even when the caller asks for every jurisdiction.
     result, queried = _run_search_corpus(agency_code=code, jurisdiction="all")
-    assert not {STATE_INDEX, DC_INDEX} & set(queried)
+    assert not STATE_INDEXES & set(queried)
     assert {"state_va_comments", "state_dc_notices"} <= set(result["skipped_corpora"])
 
-    # As a jurisdiction it reads that place's own index and nothing else, not
-    # the federal indexes and not another state's.
+    # As a jurisdiction it reads that place's own indexes and nothing else, not
+    # the federal ones and not another state's.
     result, queried = _run_search_corpus(jurisdiction=code.lower())
-    assert set(queried) == {own_index}, place
+    assert set(queried) == own_indexes
     assert result["jurisdiction"] == code
 
 
-def test_search_corpus_jurisdiction_keywords_and_lists(dc_corpus):
+def test_search_corpus_jurisdiction_keywords_and_lists():
     result, queried = _run_search_corpus(jurisdiction="VA, dc, VA")
-    assert set(queried) == {STATE_INDEX, DC_INDEX}
+    assert set(queried) == VA_INDEXES | {DC_INDEX}
     assert result["jurisdiction"] == "VA,DC"
 
     result, queried = _run_search_corpus(jurisdiction="states")
-    assert set(queried) == {STATE_INDEX, DC_INDEX}
+    assert set(queried) == STATE_INDEXES
     assert result["jurisdiction"] == "states"
 
     result, queried = _run_search_corpus(jurisdiction="all")
-    assert set(queried) == FEDERAL_INDEXES | {STATE_INDEX, DC_INDEX}
+    assert set(queried) == FEDERAL_INDEXES | STATE_INDEXES
     assert result["jurisdiction"] == "all"
 
 
-def test_naming_a_state_corpus_searches_that_state(dc_corpus):
-    result, queried = _run_search_corpus(corpus="state_va_comments")
-    assert set(queried) == {STATE_INDEX}
-    assert result["jurisdiction"] == "VA"
+def test_naming_a_state_corpus_searches_that_table_only():
+    for corpus, index, code in [
+        ("state_va_comments", "idx_state_comments", "VA"),
+        ("state_va_actions", "idx_state_va_actions", "VA"),
+        ("state_md_notices", MD_INDEX, "MD"),
+    ]:
+        result, queried = _run_search_corpus(corpus=corpus)
+        assert set(queried) == {index}
+        assert result["jurisdiction"] == code
+
+
+def test_state_rule_filters():
+    _, queried = _run_search_corpus(jurisdiction="MD", docket_id="26-241", since_date="2026-12-01")
+    sql, params = queried[MD_INDEX]
+    assert '"docket_number" = %s' in sql and '"register_date" >= %s' in sql
+    assert {"26-241", "2026-12-01"} <= set(params)
+
+    # Virginia's actions have no date of their own, so a date filter skips them and says so.
+    result, queried = _run_search_corpus(jurisdiction="VA", since_date="2026-12-01")
+    assert set(queried) == {"idx_state_comments"}
+    assert result["skipped_corpora"] == ["state_va_actions"]
+
+
+def test_state_corpora_use_columns_their_tables_have():
+    """Federal corpora share these columns with the parquet files; a typo here would fail the nightly build."""
+    from spicy_regs.data_dictionary import expected_schemas
+
+    schemas = expected_schemas()
+    for spec in serenedb.SEARCH_CORPORA.values():
+        if not spec.jurisdiction:
+            continue
+        columns = {name for name, _ in schemas[spec.name]}
+        assert {spec.id_col, *spec.text_cols, *spec.exact_cols, *spec.include_cols} <= columns, spec.name
+        assert not set(spec.text_cols) & set(spec.exact_cols), spec.name
 
 
 def test_a_state_without_records_is_an_error_not_an_empty_result():
-    with pytest.raises(ValueError, match="No searchable records for DC yet; available: VA"):
-        _run_search_corpus(jurisdiction="VA,DC")
+    with pytest.raises(ValueError, match="No searchable records for PA yet; available: DC, MD, VA"):
+        _run_search_corpus(jurisdiction="VA,PA")
+
+
+def test_an_index_not_built_yet_points_to_sql():
+    """Between a deploy and the next index build, a new corpus has no index."""
+
+    class _MissingIndex:
+        def execute_query(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError(f'relation "{DC_INDEX}" does not exist')
+
+    with pytest.raises(ValueError, match="'state_dc_notices' is not built yet; use query_sql"):
+        serenedb.search_corpus(cast(Any, _MissingIndex()), "housing", jurisdiction="DC")
+    result = serenedb.search_corpus(cast(Any, _MissingIndex()), "housing", jurisdiction="states")
+    assert DC_INDEX.removeprefix("idx_") in result["skipped_corpora"]
 
 
 @pytest.mark.parametrize(
@@ -488,7 +522,7 @@ def test_a_state_without_records_is_an_error_not_an_empty_result():
         ({"corpus": "state_va_comments", "jurisdiction": "DC"}, "only VA records"),
     ],
 )
-def test_contradictory_jurisdiction_arguments_are_rejected(kwargs, message, dc_corpus):
+def test_contradictory_jurisdiction_arguments_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         _run_search_corpus(**kwargs)
     with pytest.raises(ValueError, match=message):
@@ -497,7 +531,7 @@ def test_contradictory_jurisdiction_arguments_are_rejected(kwargs, message, dc_c
 
 @pytest.mark.parametrize("mode", ["hybrid", "vector", "fts"])
 @pytest.mark.parametrize(("code", "chunks"), [("VA", "state_comments"), ("DC", "state_dc_notices")])
-def test_semantic_query_scopes_by_jurisdiction(mode, code, chunks, dc_corpus):
+def test_semantic_query_scopes_by_jurisdiction(mode, code, chunks, dc_embedded):
     halves = 2 if mode == "hybrid" else 1  # hybrid filters both the BM25 and the vector half
 
     def build(**kwargs: Any) -> tuple[str, list[Any]]:
@@ -556,6 +590,37 @@ def test_semantic_search_reports_state_rows_by_jurisdiction_not_agency():
     assert state["agency_code"] is None
 
 
+def test_semantic_search_uses_words_where_a_state_has_no_embeddings():
+    cur = _FakeCursor([])
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+
+    def no_embedding(_query: str) -> list[float]:
+        raise AssertionError("embedded a query that only a word search can answer")
+
+    for kwargs in ({"jurisdiction": "DC"}, {"corpus": "state_dc_notices"}):
+        cur.executed.clear()
+        result = serenedb.semantic_search(client, serenedb.QueryEmbedder(no_embedding), "housing", **kwargs)
+        assert result["semantic_fallback"] == "bm25_corpus_not_embedded"
+        assert [DC_INDEX in sql for sql, _ in cur.executed] == [True]
+
+    with pytest.raises(ValueError, match="use search_corpus"):
+        serenedb.build_semantic_query("housing", _unit_vec(), jurisdiction="DC,MD")
+
+
+def test_semantic_search_names_the_state_rules_it_left_out():
+    cur = _FakeCursor([])
+    client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
+    embedder = serenedb.QueryEmbedder(lambda _: _unit_vec(), daily_neuron_budget=100)
+
+    def skipped(**kwargs: Any) -> list[str] | None:
+        return serenedb.semantic_search(client, embedder, "nurses", mode="fts", **kwargs).get("skipped_corpora")
+
+    assert skipped() is None
+    assert skipped(jurisdiction="VA") == ["state_va_actions"]
+    assert skipped(jurisdiction="all") == ["state_va_actions", "state_dc_notices", "state_md_notices"]
+    assert skipped(jurisdiction="all", agency_code="EPA") is None
+
+
 def test_semantic_search_fallback_keeps_the_jurisdiction():
     cur = _FakeCursor([])
     client = serenedb.SereneDBClient("postgresql://ro@127.0.0.1:7890/postgres", connect_fn=lambda _: _FakeConn(cur))
@@ -565,7 +630,7 @@ def test_semantic_search_fallback_keeps_the_jurisdiction():
 
     assert result["semantic_fallback"] == "bm25_daily_budget_reached"
     assert result["jurisdiction"] == "VA"
-    assert [STATE_INDEX in sql for sql, _ in cur.executed] == [True]
+    assert {sql.split("FROM ")[1].split(" ")[0] for sql, _ in cur.executed} == VA_INDEXES
 
 
 def test_semantic_search_degrades_cleanly_when_vector_index_missing(monkeypatch):

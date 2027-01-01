@@ -7,7 +7,7 @@ name: Build SereneDB R2-tablespace index
 # Flow:
 #   1. Start an ephemeral SereneDB 26.12.1 container with a random one-time
 #      postgres password (never reusing SERENEDB_RO_PASSWORD).
-#   2. Build all 42 views, 11 covering FTS indexes, optional multi-chunk 384d IVF
+#   2. Build all 42 views, 14 covering FTS indexes, optional multi-chunk 384d IVF
 #      vector index, and hardened spicy_mcp_ro role into an immutable versioned
 #      prefix inside the PRIVATE R2 bucket (R2_SERENEDB_BUCKET=spicy-regs-serenedb)
 #      using a non-persistent build secret, then persist ONLY R2_RO_* credentials,
@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       corpora:
-        description: 'Space-separated subset of FTS corpora (empty = all 11)'
+        description: 'Space-separated subset of FTS corpora (empty = all 14)'
         required: false
         default: ''
         type: string

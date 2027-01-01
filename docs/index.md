@@ -100,6 +100,8 @@ their first 13 columns. To query several states at once, combine them:
 
 The MCP searches (`search_corpus`, `semantic_search`) return federal records
 only, unless you set `jurisdiction` to a USPS code such as `VA`, or to `all`.
+`search_corpus` finds state rules by the words in their title, agency and summary,
+not their full text. `semantic_search` covers Virginia's comments but no state rules.
 
 | Table | Grain | Key |
 | --- | --- | --- |
