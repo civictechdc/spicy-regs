@@ -38,6 +38,8 @@ DEFAULT_RRF_K = 60
 DEFAULT_RRF_CANDIDATES = 50
 DEFAULT_IVF_SEARCH_NPROBE = 2
 DEFAULT_RO_ROLE = "spicy_mcp_ro"
+# Memory limit for the index builder, about 55% of a 16 GB GitHub runner.
+BUILD_MEMORY_LIMIT = "9GB"
 VECTOR_CHUNKS_VIEW = "vec_chunks"
 VECTOR_CHUNKS_INDEX = "idx_vec_chunks"
 
@@ -1885,6 +1887,11 @@ def _build_bootstrap_ddl(
     # scans rely on external file cache spilling to temp/) and preserve_insertion_order
     # (already off by default in SereneDB 26.12.1).
     stmts.append("SET compaction_interval = 0")
+    # SereneDB's default memory limit is 80% of the machine, and some index work
+    # runs past it, so on a 16 GB GitHub runner the server has been killed for
+    # memory mid-build. Its docs advise 50-60% when that happens; the build
+    # container is also capped at 13 GB by the workflow.
+    stmts.append(f"SET GLOBAL memory_limit = {_sql_quote(BUILD_MEMORY_LIMIT)}")
     stmts.append(
         "CREATE TEXT SEARCH DICTIONARY english_pos AS "
         "split_text(case := 'lower') | normalize_tokens('en_US.UTF-8', accent := false) | stem_words('en') "
@@ -1995,7 +2002,8 @@ def _build_bootstrap_ddl(
             "segment_docs_max = 250000"
             ")"
         )
-        stmts.append("SET threads = 2")
+        # One thread: two ran the 26M-vector build out of memory on Jan 1, 2027.
+        stmts.append("SET threads = 1")
         stmts.append("SET sdb_ivf_sample_factor = 0.05")
         stmts.append(
             f'CREATE OR REPLACE VIEW public."{VECTOR_CHUNKS_VIEW}" AS '
