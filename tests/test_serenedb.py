@@ -597,7 +597,8 @@ def test_semantic_search_uses_words_where_a_state_has_no_embeddings():
     def no_embedding(_query: str) -> list[float]:
         raise AssertionError("embedded a query that only a word search can answer")
 
-    for kwargs in ({"jurisdiction": "DC"}, {"corpus": "state_dc_notices"}):
+    cases: list[dict[str, Any]] = [{"jurisdiction": "DC"}, {"corpus": "state_dc_notices"}]
+    for kwargs in cases:
         cur.executed.clear()
         result = serenedb.semantic_search(client, serenedb.QueryEmbedder(no_embedding), "housing", **kwargs)
         assert result["semantic_fallback"] == "bm25_corpus_not_embedded"
