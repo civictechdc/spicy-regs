@@ -59,7 +59,7 @@ CREATE OR REPLACE VIEW public."dockets" AS
 CREATE OR REPLACE VIEW public."documents" AS
     SELECT * FROM read_parquet('s3://${R2_BUCKET_NAME}/documents.parquet');
 
--- Covering FTS inverted index example (all 11 text corpora created by render_bootstrap_sql).
+-- Covering FTS inverted index example (all 14 text corpora created by render_bootstrap_sql).
 -- Huge corpora (comments, vec_chunks) use 2 GiB-capped tiered compaction during build
 -- (staying safely under SereneDB's uint32_t::max ~4.29B per-segment term-freq limit)
 -- followed by ALTER INDEX ... SET (compaction_interval = 0) before CHECKPOINT;

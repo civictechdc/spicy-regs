@@ -380,7 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         choices=sorted(SEARCH_CORPORA),
         default=None,
-        help="Subset of FTS corpora to index (default: all 11)",
+        help="Subset of FTS corpora to index (default: all 14)",
     )
     parser.add_argument(
         "--embeddings-glob",
