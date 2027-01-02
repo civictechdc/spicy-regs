@@ -237,6 +237,19 @@ def test_comment_extract_packs_attachments_json() -> None:
     ]
 
 
+def test_comment_extract_target_document() -> None:
+    for target in ("D-1-001", "D-1-002"):
+        attrs = {"docketId": "D-1", "commentOnDocumentId": target}
+        row = COMMENT.extract({"data": {"id": "C-1", "attributes": attrs}})
+        assert row["comment_on_document_id"] == target
+
+
+def test_comment_extract_missing_or_null_target_document() -> None:
+    for attrs in ({"docketId": "D-1"}, {"docketId": "D-1", "commentOnDocumentId": None}):
+        row = COMMENT.extract({"data": {"id": "C-1", "attributes": attrs}})
+        assert row["comment_on_document_id"] is None
+
+
 def test_comment_extract_no_attachments_is_none() -> None:
     raw = {"data": {"id": "C-1", "attributes": {"docketId": "D-1"}}}
     assert COMMENT.extract(raw)["attachments_json"] is None

@@ -63,6 +63,7 @@ tables:
     columns:
       comment_id: "Unique comment identifier. Primary key / dedup key."
       docket_id: "Docket the comment was submitted to. Foreign key to `dockets.docket_id`."
+      comment_on_document_id: "Document the comment responds to. Joins to `documents.document_id`. Null when absent upstream or not yet backfilled."
       agency_code: "Receiving agency's short code."
       first_name: "Commenter's first name, when provided. Often null."
       last_name: "Commenter's last name, when provided. Often null."

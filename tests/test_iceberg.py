@@ -422,6 +422,30 @@ def test_merge_and_export_noop_without_staging(tmp_path) -> None:
 # --- comments path (catalog table + derived index) -------------------------
 
 
+def test_comment_target_document_survives_catalog_merge_and_export(tmp_path, local_catalog) -> None:
+    con = local_catalog
+    iceberg._ensure_table(con, COMMENT)
+    legacy = _comment("C-0", "D-1", "TEST", "2025-01-01")
+    legacy.pop("comment_on_document_id", None)
+    source = tmp_path / "legacy.parquet"
+    pl.DataFrame([legacy]).write_parquet(source)
+    iceberg.seed_comments_from_parquet(con, str(source), COMMENT)
+
+    staging = tmp_path / "staging"
+    rows = []
+    for i in (1, 2):
+        attrs = {"agencyId": "TEST", "docketId": "D-1", "commentOnDocumentId": f"D-1-00{i}"}
+        rows.append(COMMENT.extract({"data": {"id": f"C-{i}", "attributes": attrs}}))
+    _write_comment_staging(staging, "TEST", rows)
+    iceberg._merge(con, iceberg._staging_files(staging, COMMENT), COMMENT)
+    exported = iceberg._export_parquet_by_agency(con, COMMENT, tmp_path / "out")
+    assert pl.read_parquet(exported).sort("comment_id")["comment_on_document_id"].to_list() == [
+        None,
+        "D-1-001",
+        "D-1-002",
+    ]
+
+
 def test_build_comments_index_counts_per_partition(tmp_path, local_catalog) -> None:
     """The index derived from the catalog must hold one row per
     (agency, docket, year, month) with the right counts and schema."""

@@ -87,6 +87,7 @@ These fields are stable enough to start with, but use `--describe` for the actua
 
 - `comment_id`
 - `docket_id`
+- `comment_on_document_id` (nullable, joins to `documents.document_id`)
 - `agency_code`
 - `first_name`
 - `last_name`
