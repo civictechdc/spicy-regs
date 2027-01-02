@@ -103,7 +103,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
-from datetime import datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -169,20 +169,45 @@ def parse_report_list(html: str) -> list[str]:
     return sorted(set(_FILE_LINK_RE.findall(html)))
 
 
-def review_files(files: list[str]) -> list[str]:
+def review_files(files: list[str], *, today: date | None = None) -> list[str]:
     """Pick the review exports out of ``files``: per-year files oldest-first, then YTD, then pending.
 
-    Raises :class:`OiraUnavailable` if the YTD or under-review export is not
-    listed, since that means the report list page changed shape, not that
-    there is nothing to fetch.
+    Raises :class:`OiraUnavailable` if the under-review export or every per-year
+    file is missing, since that means the report list page changed shape, not
+    that there is nothing to fetch.
+
+    The YTD export may be missing just after New Year: reginfo.gov publishes last
+    year's own file and lists no YTD file until a review concludes in the new
+    year (the Jan 1, 2027 run failed on exactly that). That is accepted only when
+    last year's file is listed, so no review concluded last year goes unread.
     """
     years = sorted(f for f in files if _REVIEWS_YEAR_RE.match(f))
-    missing = [f for f in (REVIEWS_YTD_FILE, REVIEWS_PENDING_FILE) if f not in files]
-    if missing or not years:
+    if REVIEWS_PENDING_FILE not in files or not years:
+        missing = [f for f in (REVIEWS_YTD_FILE, REVIEWS_PENDING_FILE) if f not in files]
         raise OiraUnavailable(
             f"report list at {REPORT_LIST_URL} is missing {missing or 'per-year review files'}; has the page changed?"
         )
-    return [*years, REVIEWS_YTD_FILE, REVIEWS_PENDING_FILE]
+    logger.info(
+        "OIRA: report list has {} per-year review file(s) (latest {}); YTD listed: {}",
+        len(years),
+        years[-1],
+        REVIEWS_YTD_FILE in files,
+    )
+    if REVIEWS_YTD_FILE in files:
+        return [*years, REVIEWS_YTD_FILE, REVIEWS_PENDING_FILE]
+    last_year = (today or datetime.now(UTC).date()).year - 1
+    if f"EO_RULE_COMPLETED_{last_year}.xml" in years:
+        logger.warning(
+            "OIRA: {} is not listed yet; reading {} per-year files through {} and pending reviews",
+            REVIEWS_YTD_FILE,
+            len(years),
+            last_year,
+        )
+        return [*years, REVIEWS_PENDING_FILE]
+    raise OiraUnavailable(
+        f"report list at {REPORT_LIST_URL} is missing ['{REVIEWS_YTD_FILE}'] and has no "
+        f"EO_RULE_COMPLETED_{last_year}.xml, so reviews concluded in {last_year} would be lost; has the page changed?"
+    )
 
 
 def meeting_files(files: list[str]) -> list[str]:

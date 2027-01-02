@@ -11,6 +11,7 @@ by ``httpx.MockTransport``.
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import os
 import subprocess
@@ -259,6 +260,23 @@ def test_select_files_raise_when_exports_vanish():
         review_files(["EO_RULE_COMPLETED_YTD.xml", "EO_RULES_UNDER_REVIEW.xml"])  # no years
     with pytest.raises(OiraUnavailable):
         meeting_files(["EO_RULE_COMPLETED_YTD.xml"])
+
+
+def test_review_files_allow_missing_ytd_after_new_year():
+    # Jan 1, 2027: reginfo.gov listed no YTD file. Last year's own file covers 2026.
+    listed = ["EO_RULE_COMPLETED_2025.xml", "EO_RULE_COMPLETED_2026.xml", "EO_RULES_UNDER_REVIEW.xml"]
+    assert review_files(listed, today=date(2027, 1, 2)) == [
+        "EO_RULE_COMPLETED_2025.xml",
+        "EO_RULE_COMPLETED_2026.xml",
+        "EO_RULES_UNDER_REVIEW.xml",
+    ]
+
+
+def test_review_files_refuse_missing_ytd_without_last_years_file():
+    # Without a 2026 file, skipping YTD would drop every review concluded in 2026.
+    listed = ["EO_RULE_COMPLETED_2025.xml", "EO_RULES_UNDER_REVIEW.xml"]
+    with pytest.raises(OiraUnavailable, match="EO_RULE_COMPLETED_2026.xml"):
+        review_files(listed, today=date(2027, 1, 2))
 
 
 @pytest.mark.parametrize(
